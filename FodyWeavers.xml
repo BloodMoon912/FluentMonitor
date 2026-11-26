@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Fody weaver config. Costura embeds every copied-to-output managed assembly into
+     FluentMonitor.exe as a compressed resource and hooks AssemblyResolve to load them
+     from there at runtime — turning the 7-file output (exe + 6 DLLs) into one deployable
+     exe. Empty element = embed everything, compress it, and include the matching pdbs.
+     The loose DLLs are still copied to bin/ by the build; Costura adds the embedded copy
+     on top, and the exe is what you ship. No native DLLs in this app, so there's no
+     <Unmanaged32/64> section needed. -->
+<Weavers xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="FodyWeavers.xsd">
+  <Costura>
+    <!-- The system-XAML island toolkit assemblies are WinRT projections: the CLR resolves their
+         WinRT types from FILES ON DISK, so Costura's in-memory copies fail at type-init with
+         "TypeLoadException: Could not find Windows Runtime type
+         'Microsoft.Toolkit.Win32.UI.XamlHost.IXamlMetadataContainer'". They must sit next to the
+         exe (pack.ps1 copies them into dist, provision-local.ps1 installs them). Never embed them. -->
+    <ExcludeAssemblies>
+      Microsoft.Toolkit.Wpf.UI.XamlHost
+      Microsoft.Toolkit.Win32.UI.XamlHost.Managed
+    </ExcludeAssemblies>
+  </Costura>
+</Weavers>

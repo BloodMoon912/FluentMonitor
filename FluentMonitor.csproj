@@ -1,0 +1,157 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <!-- .NET 8 + Windows App SDK is what makes WinUI 3 (Microsoft.UI.Xaml) available in-process;
+         the OS's legacy XAML (Windows.UI.Xaml) that the islands used until now is the older
+         visual language. The Windows 10 19041 target framework is required by the App SDK. -->
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <!-- DirectN's only build is net46 (it is a thin managed wrapper over COM interfaces, so it
+         runs on .NET 8 unchanged — verified: D2D1 factory, DWrite CreateTextLayout, D3D11 device
+         and IDXGIFactory2 all succeed). NU1701 is just "restored for a different framework". -->
+    <NoWarn>$(NoWarn);NU1701;SYSLIB0014</NoWarn>
+    <!-- Must not exceed TargetPlatformVersion above. 17763 is the App SDK's own floor and keeps
+         the app running on Windows 10 1809+, which is the widest support we can promise. -->
+    <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
+    <RootNamespace>FluentMonitor</RootNamespace>
+    <AssemblyName>FluentMonitor</AssemblyName>
+    <UseWPF>true</UseWPF>
+    <!-- Assembly identity + version info. Version drives AssemblyVersion / AssemblyFileVersion
+         (and the fallback InformationalVersion), so it must stay four numeric parts; the
+         human-facing "26.11.1" lives in InformationalVersion below. AssemblyInfo.cs keeps
+         what the SDK does NOT generate (the WPF ThemeInfo attribute, ComVisible). -->
+    <Version>26.11.1.0</Version>
+    <!-- Human-facing version. Version above must stay four numeric parts (the Win32 resource
+         compiler rejects "26.11.1"), and VersionInfo.Current reads it; the SDK uses this
+         property verbatim when set, and release.yml accepts a tag
+         matching EITHER property. Artifact names come from tools/pack.ps1. -->
+    <InformationalVersion>26.11.1</InformationalVersion>
+    <!-- The SDK stamps InformationalVersion with the commit hash unless this is off —
+         关于页 shows it, it must stay a clean "26.11.1". -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <!-- Win32 FileDescription 来自 AssemblyTitle 属性（不是 NuGet 的 <Title>）。 -->
+    <AssemblyTitle>FluentMonitor</AssemblyTitle>
+    <Product>FluentMonitor</Product>
+    <Copyright>Copyright © 2026 双霖 (LineSoft)</Copyright>
+    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+    <LangVersion>latest</LangVersion>
+    <!-- x64 (not AnyCPU): the app is a 64-bit taskbar overlay end to end — SRUM, DXCore and
+         the DirectN pipeline all assume it — and AnyCPU made NuGet resolve LibreHardwareMonitorLib
+         to its **ref/net472 reference assembly** (350 KB, no IL bodies), which Costura then
+         embedded and the runtime rejected with BadImageFormatException on first load. x64 picks
+         runtimes/win-x64/lib/net472 (the real 1.2 MB assembly). Matches the released
+         FluentMonitor-<tag>-x64.exe. -->
+    <PlatformTarget>x64</PlatformTarget>
+    <Platforms>AnyCPU;x64</Platforms>
+    <!-- Elevation is self-managed (first-run consent dialog + runas self-relaunch in
+         App.RunElevationGate), so the manifest declares asInvoker — see src\app.manifest.
+         PerMonitorV2 is declared there; App's static ctor opts WPF into per-window DPI scaling. -->
+    <ApplicationManifest>src\app.manifest</ApplicationManifest>
+    <!-- exe icon: assets\logo.ico, regenerated from the source art by tools/make-icon.py. -->
+    <ApplicationIcon>assets\logo.ico</ApplicationIcon>
+    <!-- System-XAML islands (Windows.UI.Xaml, hosted by Microsoft.Toolkit.Wpf.UI.XamlHost):
+         the Toolkit's Microsoft.WinRT.Win32.targets runs a CodeTaskFactory task
+         (GenerateWinRTManifestFromAppx) that dotnet build's MSBuild cannot execute
+         (MSB4801 "CodeTaskFactory"), and we do not need the manifest it generates — our own
+         app.manifest already carries maxversiontested. This is its documented gate. -->
+    <!-- Windows App SDK: unpackaged (no MSIX identity), framework-dependent — the WinUI 3 runtime
+         comes from the machine-wide Windows App Runtime instead of being copied next to the exe.
+         That is what keeps the portable folder at a couple of dozen files instead of 400; the
+         price is that the Windows App Runtime must be installed (see README requirements). -->
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>false</WindowsAppSDKSelfContained>
+    <!-- App SDK targets still need an explicit architecture (they refuse to guess). -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- WinUI 3 (Microsoft.UI.Xaml) — the real thing: rounded/acrylic flyouts, the Windows 11
+         control styles, system theme and animations. It only exists in the Windows App SDK and
+         only on .NET 5+, which is why the app was retargeted to .NET 8.
+         Framework-dependent (WindowsAppSDKSelfContained=false) plus WindowsPackageType=None:
+         the app is unpackaged and borrows the installed Windows App Runtime. -->
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- iNKORE.UI.WPF.Modern (iUWM): modern Fluent styles, controls, Mica/Acrylic backdrops, theming. -->
+    <PackageReference Include="DirectN" Version="1.18.0" />
+    <PackageReference Include="iNKORE.UI.WPF" Version="1.2.8" />
+    <PackageReference Include="iNKORE.UI.WPF.Modern" Version="0.10.2.1" />
+    <!-- FluentWpfCore: persistent Acrylic via the legacy Accent API (stays when unfocused) + Fluent ContextMenu styling
+         + SmoothScrollViewer (touchpad/touch smooth scrolling — settings page and the five detail process lists). -->
+    <PackageReference Include="FluentWpfCore" Version="1.0.5" />
+    <!-- YamlDotNet: settings.yaml persistence (run-directory settings store, AppSettings). -->
+    <!-- System.Drawing (Icon/SystemIcons) used by the process-icon cache; on .NET 8 it lives in
+         this package instead of being part of the framework like it was on net48. -->
+    <PackageReference Include="System.Drawing.Common" Version="8.0.0" />
+    <PackageReference Include="YamlDotNet" Version="16.3.0" />
+    <!-- CPU temperature / package power. Loaded ON DEMAND only (see CpuSensorPack): the
+         embedded assemblies stay unfetched until a temperature consumer appears, so the idle
+         process carries none of it. Its ring0 path is PawnIO, which the user installs once. -->
+    <PackageReference Include="LibreHardwareMonitorLib" Version="0.9.6" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Single-file packaging (Costura.Fody): weaves at build time to embed every
+         copied-to-output managed assembly into FluentMonitor.exe as compressed resources,
+         hooking AppDomain.AssemblyResolve so they load straight out of the exe at runtime.
+         This is the mature net48 single-file path (net48 has no built-in single-file
+         publish, unlike net5+). It works for THIS WPF app where ILRepack (which merges
+         managed assemblies) would break the cross-assembly pack:// URIs — App.xaml's
+         pack://application:,,,/FluentWpfCore;component/... and the ones iNKORE uses
+         internally. Costura keeps the assemblies as REAL files (just extracted to a temp
+         cache), so those URIs resolve normally; ILRepack would leave no FluentWpfCore
+         assembly for them to load. Both packages are build-only weavers, so
+         PrivateAssets=all keeps them out of any deps manifest. See FodyWeavers.xml. -->
+    <PackageReference Include="Fody" Version="6.8.0" PrivateAssets="all" />
+    <PackageReference Include="Costura.Fody" Version="5.7.0" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- App.xaml lives under src/; promote it from the default Page glob to ApplicationDefinition
+         (the WPF SDK only auto-detects an App.xaml sitting next to the csproj). -->
+    <Page Remove="src\App.xaml" />
+    <ApplicationDefinition Include="src\App.xaml" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- UI localisation catalogues: one YAML per language, embedded (NOT copied to the output
+         directory) so single-file packaging stays single-file — Loc reads them through
+         Assembly.GetManifestResourceStream. The logical name is
+         FluentMonitor.lang.<code>.yaml; Loc matches it by suffix, see src/Localization/Loc.cs.
+         Adding a language = drop one file here + one entry in Loc.Lang/Parse. -->
+    <EmbeddedResource Include="lang\*.yaml" />
+  </ItemGroup>
+
+  <!-- No framework <Reference> items: on .NET 8 both of these come from the shared framework
+       (System.Drawing via the System.Drawing.Common package, System.Runtime.Serialization from
+       System.Private.DataContractSerialization), so naming them here only produced MSB3243/MSB3245
+       "cannot resolve reference" warnings. -->
+
+  <!-- The installer projects live in installer\ and have their own bin/obj. This project's
+       default globs would otherwise compile their generated AssemblyInfo.cs (CS0579 duplicate
+       attributes) and inherit their WinForms implicit usings (CS0104 Color ambiguous in
+       FluentStyle.cs). Keep the whole subtree out of every default glob. -->
+  <PropertyGroup>
+    <DefaultItemExcludes>$(DefaultItemExcludes);installer\**</DefaultItemExcludes>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="installer\**" />
+    <Page Remove="installer\**" />
+    <ApplicationDefinition Remove="installer\**" />
+    <Resource Remove="installer\**" />
+    <EmbeddedResource Remove="installer\**" />
+    <None Remove="installer\**" />
+  </ItemGroup>
+
+  <!-- dotnet publish does not copy the compiled PRI into the publish folder, and without
+       FluentMonitor.pri WinUI cannot resolve ms-appx:///Microsoft.UI.Xaml/Themes/themeresources.xaml
+       at runtime ("Cannot locate resource ... themeresources.xaml"), which degrades every WinUI
+       control to an unstyled block. Copy it next to the published exe. -->
+  <Target Name="CopyPriToPublish" AfterTargets="Publish">
+    <Copy SourceFiles="$(OutputPath)$(AssemblyName).pri" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" Condition="Exists('$(OutputPath)$(AssemblyName).pri')" />
+  </Target>
+
+</Project>

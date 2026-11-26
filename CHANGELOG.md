@@ -1,0 +1,118 @@
+## v26.11.1
+
+### 變更
+
+ 1. 專案自 TaskMonitor 獨立，改名 **FluentMonitor**：命名空間、組件名、視窗類名、mutex、
+    日誌前綴、排程工作名與三份語言檔全部同步。
+ 2. 版本改為 26.11.1（csproj 的 `<Version>` 仍是四段數字 26.11.1.0）。
+ 3. 圖示換新：`assets/logo.ico` 由 `tools/make-icon.py` 從 `assets/logo.png` 產生 16–256 px 多尺寸。
+ 4. README 重寫為正體中文與 English 兩份（`README.md` / `README.en.md`），圖片取自實機截圖。
+ 5. 只保留免安裝版：不再發佈安裝程式與解除安裝程式，專案內的 `installer/` 一併移除，
+    README 與發版說明改成「解壓即用」。
+ 6. 發佈改為**框架相依版**（`--self-contained false` + `WindowsAppSDKSelfContained=false`）：
+    執行時交給系統的 .NET 8 Desktop Runtime 與 Windows App Runtime 1.8，程式資料夾從 753 個檔案
+    （283 MiB）降到 **17 個檔案（22 MiB）**，zip 從 129.7 MiB 降到 **約 21 MiB**。
+ 7. 專案移到位於 `D:\Workspace\FluentMonitor` 的正式目錄，並以獨立 repo 發佈。
+
+### 新增
+
+ 1. 詳情浮窗改為真正的 WinUI 3 視窗 + 原生 Mica 材質（`MicaSurface` + 材質之上的
+    `LayerFillColorDefault` 原生層），與系統原生視窗同一色調。
+
+### 修復
+
+ 1. 詳情窗比系統原生窗暗約 11 級（材質之上缺原生層；補上後差距降到 1.5% 以內）。
+ 2. 去邊框會連帶刪掉 DWM 圓角、1 px 高光邊與陰影，且 client 尺寸少算 31 px 標題列高度；
+    改為保留邊框並用 ClientToScreen 反推視窗位置。
+ 3. 開著的詳情窗換頁時整窗消失（COMException 0x800F1000：釘選按鈕跨頁重用）。
+ 4. 右鍵選單快速連按會重複 ShowAt，且舊選單的 Closed 回呼會把新選單關掉。
+ 5. 詳情窗內容被裁切：密度迭代只走兩檔就宣告成功、最後仍夾到可用高度；改為走到最後一檔、
+    真的不足時分節呈現，換頁後再量一次。
+ 6. 右鍵選單在詳情窗（TOPMOST）覆蓋的區域被判定成外部點擊，連帶誤關或誤判命中。
+ 7. 發佈版（`dotnet publish`）沒有帶上 `FluentMonitor.pri`，WinUI 找不到
+    `ms-appx:///Microsoft.UI.Xaml/Themes/themeresources.xaml`，所有 WinUI 控制項退化成無樣式方塊
+    （右鍵選單因此變成純文字方塊）。建置流程改成把 PRI 一併複製到發佈目錄。
+ 8. 首次啟動的語言：`settings.yaml` 還寫著 `uiLanguage` 之前一律退回簡體，全新解壓的資料夾在繁中
+    系統上引導窗與提權詢問都是簡體。改為用系統 UI 語言判定（`Loc.SystemCode()`）。
+ 9. 網路詳情頁「連線」顯示簡體「有线」：`NetInfoSampler` 直接寫死字面值、繞過 `Loc`；改用
+    `Loc.T("detail.net.connection.wired")`。設定頁 Clash「測試連接」的六種結果字串同樣改走語言檔。
+10. 啟動引導窗每次開啟都在日誌留下三筆「缺少本地化 id」警告：XAML 的 `{loc:Tr}` 已解析過，
+    建構子又對已翻譯的字串呼叫一次 `Loc.T`；移除重複翻譯。
+
+## v2027.11.18.BM
+
+### 新增
+
+ 1. 多語言：簡體中文 / 繁體中文 / English，語言檔獨立為 `lang/*.yaml`，程式以 id 取字串。
+ 2. 監控歷史：CPU、記憶體、磁碟、GPU、網路等指標每分鐘聚合，可查 1 / 6 / 24 小時與 7 天。
+ 3. CPU 溫度與風扇轉速（LibreHardwareMonitor 感測包，按需載入，不拖慢啟動）。
+ 4. GPU 功耗、核心頻率、風扇轉速與顯存佔用（NVML）。
+ 5. 磁碟顯示已用／總容量，同一行只用一種單位。
+ 6. 詳情頁字體大小（小 / 標準 / 大 / 特大）。
+
+### 改進
+
+ 1. 任務列排列改為量測文字決定欄寬（不再用手工常數），預留最寬值避免每秒重設視窗。
+ 2. 同一裝置的使用率與溫度合併成一個「圖磚」：一個標題、兩列數值、整欄一個可按區、整欄高亮。
+ 3. 項目順序改到設定頁，六張卡片一張一個圖磚，一次拖動帶兩列。
+ 4. 分割線預設關閉，圖磚與獨格內部不再畫中線。
+ 5. 五個詳情頁的統計區統一為兩欄版式，放大字體不再互撞。
+
+### 變更
+
+ 1. 版本號改為 `2027.11.18.BM`（csproj 的 `<Version>` 仍為 `2027.11.18`，Win32 檔案版本必須是四段數字）。
+ 2. 移除啟動時檢查更新、更新源設定與更新提示對話框。
+ 3. 「關於」頁的倉庫與致謝連結改指向本 fork（BloodMoon912/FluentMonitor）。
+ 4. 釋出改用 `tools/pack.ps1` 打包，附 SHA-256 校驗檔與可選的 Authenticode 簽名。
+
+### 修復
+
+ 1. 主機板 SuperIO 的 CPU 風扇與溫度完全讀不到（感測器群組沒有收 `HardwareType.SuperIO`）。
+ 2. SSD 溫度顯示 94°C 之類的假值（`Warning`/`Critical` 門檻被當成量測值）。
+ 3. 磁碟分頁切換後選中項目跳回第一塊。
+ 4. 記憶體分頁集區／非分頁集區在 360 DIP 寬度被裁切。
+ 5. 右鍵選單、設定頁、關於頁與冷啟動指南仍有未在地化的簡體字串。
+# 更新日志
+
+## v2026.11.7.1
+
+### 新增
+
+ 1. 适配 Windows 11 26H2 垂直任务栏。
+ 2. 增加结束进程功能。
+ 3. 支持在任务栏/悬浮窗口直接显示 GPU 温度。
+ 4. 优化设置界面显示效果。
+ 5. 支持在多个屏幕上显示，支持同时适配不同屏幕的 DPI。
+ 6. 新增第一次启动时的引导页。
+ 7. 支持调整任务栏/悬浮窗口元素展示顺序。
+ 8. 支持关闭任务栏/悬浮窗口的分割线。
+ 9. 支持在第二次启动时提示软件已启动，并指出窗口位置。
+ 10. 新增紧凑模式，在垂直任务栏上尤其适用。
+
+### 修复
+
+ 1. 修复嵌入任务栏偶发失败。
+ 2. 修复可能导致系统 SRUM API 崩溃的问题。
+ 3. 修复设置窗口和右键菜单偶现冻结的问题。
+
+## v2026.9.30.1
+
+- chore: 发布 v2026.9.30.1
+- chore: 删除软件中Win10兼容性问题的表述
+- chore: 更新readme
+- feat: 更新检查失败重试一次
+- feat: 支持windows11垂直任务栏
+- refactor: 使用AI优化整体代码
+- chore: 优化一处设置文案
+- feat: 兼容Win10
+- feat: 悬浮模式
+- chore: README.md的refs.中加入DirectN
+- fix: 显卡设备变动导致程序崩溃 close #5
+- fix: 未开启小组件时偶现仍预留小组件 close #3
+- chore: 优化AGENTS.md和代码注释
+- chore: update taskbar window
+
+## v2026.8.2.1
+
+- chore: convert header picture to WebP
+- feat: first commit.
