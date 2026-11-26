@@ -158,12 +158,12 @@ statement is a comment at the code site named there. Companions:
 54. **详情浮窗＝真 WinUI `Window`（`DetailWindowHost`）** — 树建一次、每 tick 只改 `Text`；`Activate()`+`ForceForeground()` 之后才设边框，且保留边框（gotchas §54、§65）。
 55. **`read` 只回 ~978 行** — 别整读再整写（截断后 CS1513）；只做字串替换或分段拼回；已毁就从源码 zip 取档重套改动（gotchas §55）。
 56. **岛内 flyout 三坑** — 锚点 `IsLoaded` 恒 false、未就绪 `ShowAt` 静默 no-op、`constrain=false` 在岛内等于不显示（gotchas §56）。
-57. **材质＝`MicaSurface` + `FluentStyle.MicaLayer()`** — 根背景用 `LayerFillColorDefault`：`Transparent` 会暗 11 级、不透明底色遮死材质；失败才退 `WindowBackground()`，别用 `RemoveWindowBorder`（§57、§64）。
+57. **材质＝`MicaSurface` + 树内一层** — 根恒 `Transparent`，最底层铺材质层画刷（无材质换不透明系统画刷），树内才跟主题、只盖内容区；别树外解析/写死色码/`RemoveWindowBorder`（§57、§64）。
 58. **别去掉 WinUI 窗边框** — `SetBorderAndTitleBar(true,false)` 才留 DWM 圆角/高光/阴影；`ResizeClient` 差 31 px caption band、落点用 `ClientToScreen` 反推（§65）。
 59. **同一个控件不能换父再 Add** — `UIElementCollection.Add` 抛 `0x800F1000`，浮窗换页会自杀；每页新建实例（§66）。
-60. **详情窗主题与材质同源** — `RequestedTheme`/Mica/画刷全用 `FluentStyle.IsLight`，否则浅色变白字白底（§67）。
+60. **详情窗主题与材质同源** — 材质读根元素 `ActualTheme`，`RequestedTheme` 用 `FluentStyle.IsLight`（§67）。
 61. **选单 light-dismiss 看 `PopupWindowSiteBridge` HWND**，`ShowAt` 按 `IsOpen` 重试 40ms×8（§59）；悬浮坐标用 `MonitorFromPoint(DEFAULTTONULL)` 校验（§60）。
-62. **`dotnet build` 会假成功** — 一律 `-t:Rebuild` 且先停 app，再核 dll mtime/内含字符串；runas 不继承环境变量；WinUI 全黑先杀 `dwm`（§62–63、§61）。
+62. **`dotnet build` 会假成功** — 一律 `-t:Rebuild` 且先停 app，再核 dll mtime/内含字符串；runas 不继承环境变量；WinUI 全黑先杀 `dwm`（§62–63、§61）。
 
 **UI / theme / settings**
 
@@ -188,11 +188,11 @@ statement is a comment at the code site named there. Companions:
 37. **A native crash is invisible to managed handlers** — `CrashTrace`'s VEH is the only record; don't add a WndProc handler for one. Crashless stalls → per-thread `CheckOverlayHealth`, trace slots and `SystemSampler.Timed`.
 38. **贴边隐藏 — home owns dock + clip, slide owns position** — ≤8 DIP (左/右/上); home point selects monitor; clip region to home work area, unclip while pressed; re-hide only when the cursor is outside the visible clip. Ordinary clamp depends on out-of-bounds; slides/held buttons suspend reposition; slides never write home.
 39. **全屏时隐藏 — probe owns VISIBILITY, never position** — per-tick, DWM extended-frame bounds (MAXIMIZED never counts); `SW_HIDE`/`SW_SHOWNOACTIVATE` only; tick, heartbeat and sampling keep running; held button defers hiding; dodge suppressed while hidden.
-40. **细节窗没有亚克力** — 分层窗口时期的 `RootBorder` 自绘圆角已废，现由 §58 的真 WinUI 窗取代。
+40. **细节窗没有亚克力** — 自绘圆角已废，由 §58 的真 WinUI 窗取代（§40）。
 41. **Prewarm 永不抛出，`_stopping` 时跳过；启动时在 mutex 之后清残留 sentinel**。
-42. **经典任务栏(Win10)下覆盖层自画不透明底色** — 被 `WS_CLIPCHILDREN` 冻住的残影擦不掉、只能遮盖（`CardBrush` alpha 恒 1 全幅填充）；底色每 tick 采样 `SampleTaskbarBackdropColor`（3-tick 稳定期）；Win11 保持全透明。
+42. **经典任务栏(Win10)下覆盖层自画不透明底色** — `WS_CLIPCHILDREN` 残影只能遮盖（`CardBrush` alpha 恒 1）；底色每 tick 采样 `SampleTaskbarBackdropColor`；Win11 保持全透明（§42）。
 43. **窗口死后必须退出消息循环；僵尸要自愈** — 裸 `WM_NCDESTROY` 也 teardown+quit；foreign calls 走有界 worker（`SetParent` inline）；entry 清理 worker/trace；watchdog 5s 唤醒、45s 重启。
-48. **UAC/锁屏后 WPF 不渲染 = 多窗口 BitmapCache 缺陷** — 首个窗口前设 `ShadowAssist.UseBitmapCache=false`；触屏临时缓存也走此开关，禁止单独恢复。
+48. **UAC/锁屏后 WPF 不渲染 = 多窗口 BitmapCache 缺陷** — 首个窗口前设 `ShadowAssist.UseBitmapCache=false`；触屏缓存同此开关（§48）。
 
 ## Maintaining this file
 

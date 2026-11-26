@@ -331,6 +331,8 @@ the finalizer thread, in its own time, exactly as during normal operation. (The 
 of that night was the leaked SRUM registration behind the same trigger — §15 — but this is
 the same "don't force finalization under a live drawer" rule.)
 
+**GC 设定随 `runtimeconfig.json` 走（2026-11-26）。** 内存优先的三项来自 `FluentMonitor.csproj`：`ConcurrentGarbageCollection=false`、`TieredPGO=false`、`RuntimeHostConfigurationOption System.GC.ConserveMemory=5`；MSBuild 把它们写进 `FluentMonitor.runtimeconfig.json`，所以发布目录**必须**带着这个文件（§70 那 17 个文件之一），漏带就静默退回默认值。`ConserveMemory=5` 只是起点，要实测（流程与对照表见 `docs/memory-measurement.md`）。除错用的量测开关是 exe 旁的 `memory-trace.flag` 文件（不是环境变量，理由同 §63），开启后 `Logger.MemorySnapshot(tag)` 在启动/预热/详情开合/设置窗开合处各记一行。**工作集修剪仍然禁止**——这条不因为「要省 RAM」而改变。
+
 ## 21. 开机自启动 = a Task Scheduler logon task, never the Run key
 
 *`src/StartupTask.cs`*
@@ -1527,7 +1529,7 @@ App.ToggleExtraItem 與 menu.shown-items 子選單已移除，menu.metric.* 這�
 
 1. **框架的 `MicaBackdrop` 把 controller 的 `IsInputActive` 绑到窗口激活**：窗口不是前台就只画 `FallbackColor` `#202020`，而本进程永远提权、几乎抢不到前景 ⇒ 设置窗/详情浮窗会一直是那块平灰。实测（本机 26H2 26300、同一矩形条带取样）：未激活 = `(32,32,32) sd 0.00`；先 `SetForegroundWindow`（失败则 `AttachThreadInput` 到前景线程再设一次）之后 = `(28.7,32.3,40.2) sd (2.24,0.47,3.79)`（偏蓝、有变化）——**同为 `MicaBackdrop`，差别只在是否激活**。
 2. **`MicaSurface`（`src/UI/SystemUi/MicaSurface.cs`）自持 `SystemBackdropConfiguration` 并把 `IsInputActive` 恒设 `true`**：材质因此不随焦点掉。`GetDefaultSystemBackdropConfiguration(target, xamlRoot)` **必须传 xamlRoot**（只传 target 是 CS7036），`OnDefaultSystemBackdropConfigurationChanged` 里只更新 `Theme`。
-3. **controller 没挂上时，透明根＝纯黑**：`SystemBackdrop.OnTargetConnected` 里的 `AddSystemBackdropTarget` 抛掉/不支持时什么都不会画，而「有材质」时 root 必须是 `Transparent`（否则盖住材质）⇒ 画面全黑。所以 `MicaSurface` 公开 `Painted`，宿主在挂上后立刻读它：`false` 就把 root 换成 `FluentStyle.WindowBackground()`（`DetailWindowHost.HasMaterial`、`WinUiWindow` 的 `Panel/Control/Border.Background`）。**回调里绝不能让异常逃出去**，那会把整个窗口带死。
+3. **controller 没挂上时，透明根＝纯黑**：`SystemBackdrop.OnTargetConnected` 里的 `AddSystemBackdropTarget` 抛掉/不支持时什么都不会画，而「有材质」时 root 必须是 `Transparent`（否则盖住材质）⇒ 画面全黑。所以 `MicaSurface` 公开 `Painted`，宿主在挂上后立刻读它，并**让 root 恒为 `Transparent`**：变的是树内那一层——材质可用时用材质层画刷，不可用时（`Painted`=false、关闭透明效果、Windows 10）换成不透明系统画刷 `SolidBackgroundFillColorBaseBrush`（2026-11-26 起 `DetailWindowUi.ApplySurfaceLayer`；`WinUiWindow` 仍走 `FluentStyle.WindowBackground()`，`FluentStyle.MicaLayer()` 已删除）。**回调里绝不能让异常逃出去**，那会把整个窗口带死。
 4. **别用 `RemoveWindowBorder` 去「理顺」材质窗**：它设 `DWMWA_NCRENDERING_POLICY = DWMNCRP_DISABLED`，而材质正是画在 non-client 带上 ⇒ 一并杀掉。材质窗只走 `DwmMaterial.ApplyMaterialFrame`（暗色 20 + `DWMWA_BORDER_COLOR`=NONE + 圆角 33），**不碰 NCRENDERING**。
 5. **两条已经证伪的路线别重试**：① 裸 Win32 `WS_POPUP` + `DWMWA_SYSTEMBACKDROP_TYPE(38)=2`（`DWMWA_USE_IMMERSIVE_DARK_MODE` + `DwmExtendFrameIntoClientArea(-1)` 都回 S_OK、读回 `type38=2`/`dark20=1`）—— 画面纯黑 `(0,0,0) sd 0`；② 根透明 + 不挂材质 —— 同样纯黑。同时：同一矩形位置上**原版 WinUI 3 探针窗**能量到真 Mica，所以「本机全局没有 Mica」这个结论是错的，问题只出在宿主方式与激活状态上。
 6. **窗框那一圈 1–2 px 亮线不是我们画的**：原版 WinUI 探针窗也有，是本机 DWM 默认窗框高光；`DWMWA_BORDER_COLOR(34)` 设得进但 `DwmGetWindowAttribute` 在本机回 `0x80070057`（读不回来），别拿它当验收项。
@@ -1583,24 +1585,25 @@ light-dismiss 自己装（`DispatcherTimer` 80 ms + `GetAsyncKeyState` 边缘侦
 
 App 在 `RunElevationGate` 里用 `ProcessStartInfo{ Verb = "runas" }` 重启自己，提权链路不继承环境，于是 `TM_MICA_LIGHT=1 cmd.exe /c start "" FluentMonitor.exe` 里的变量**到不了** app（`cmd.exe /c echo %TM_MICA_LIGHT%` 有值也没用，那只是 cmd 自己）。2026-11-26 因此误判「材质主题不影响画面 ⇒ Mica 没挂上」。正确做法：`System.IO.File.Exists(Path.Combine(AppContext.BaseDirectory, "probe-xxx"))` 的文件旗标，用完删旗标（探针代码在交付前必须整个删掉）。
 
-## 64. 详情浮窗「不像原生 Mica」的真因：材质之上缺 `LayerFillColorDefault` 层
+## 64. 详情浮窗「不像原生 Mica」的真因：材质之上缺一层内容区覆盖层
 
-**适用**：`src/UI/SystemUi/FluentStyle.cs`（`MicaLayer()`）、`DetailWindowUi` 的根背景、任何 Mica 表面「材质明明挂着却灰暗扁平」的判断。
+**适用**：`src/UI/SystemUi/DetailWindowUi.cs`（`ApplySurfaceLayer` / `CreateSurfaceLayerElement`）、根 Grid 的背景、任何 Mica 表面「材质明明挂着却灰暗扁平」的判断。
 
 同一屏幕矩形 (8,488) 420×896 逐像素比对（右侧同位置摆一个 `ms-settings` 原生窗做对照）：
 
 | | 主色 | 相对原生 |
 |---|---|---|
 | 桌布本身 | 平滑渐变 | — |
-| 修正前（根直接透明） | `#1E2024`/`#1E2025`/`#1E2026` | 暗约 11 级 |
-| 加 `LayerFillColorDefault` 后 | `#26272A`/`#26272C` | 差 +3/+4/+5（≈1.5%） |
+| 修正前（根直接透明，材质裸露） | `#1E2024`/`#1E2025`/`#1E2026` | 暗约 11 级 |
+| 加上 `LayerFillColorDefault`（卡片层） | `#26272A`/`#26272C` | 差 +3/+4/+5（≈1.5%） |
 | WinUI 原生设置窗 | `#292B2F`/`#292B30`/`#292B31` | 基准 |
 
-反推：白覆盖 α≈0.047–0.049，正是 WinUI 的 `LayerFillColorDefault`（浅色 `#80FFFFFF`、深色 `#4C3A3A3A`，实测 `#4C3A3A3A`：0.298×58+0.702×30=38.4 对上实测 38–39）。要点：
+反推：白覆盖 α≈0.047–0.049，正是 `LayerFillColorDefault`（浅色 `#80FFFFFF`、深色 `#4C3A3A3A`，实测 `#4C3A3A3A`：0.298×58+0.702×30=38.4 对上实测 38–39）——所以当初补的是**卡片层**。2026-11-26 起改用原生内容区那层 `LayerOnMicaBaseAltFillColorDefault`（WinUI 1.8 `generic.xaml`：浅色 `#B3FFFFFF`（α 0.702）、深色 `#733A3A3A`（α 0.451）），比卡片层更淡；**新主色尚未与原生窗并排实测**（交付时没有 Windows 桌面会话）。要点：
 
+- **层必须在视觉树里**：`{ThemeResource …}` 只有在树内才会按 `RequestedTheme`/`ActualTheme` 解析并随主题切换更新；树外用 `XamlReader` 解析出来的是**静态快照**，主题一换就不跟。做法是每次重建新造一个 `<Border Background="{ThemeResource LayerOnMicaBaseAltFillColorDefaultBrush}"/>` 放在根 Grid 的 index 0（Z 序在所有内容之下），钉选带与顶部标题区**不盖**这一层，让纯 Mica 透出。
 - **别用「取样 sd=0 ⇒ 没材质」下结论**：暗部桌布本来就接近均匀。可靠判据是「强制浅色主题后主色变亮」和「根涂 Lime 后整窗纯绿」（XAML 上屏链路自证）。
-- 拿原生画刷而不是抄数字：`XamlReader.Load("<Grid xmlns=... RequestedTheme='Light|Dark' Background='{ThemeResource LayerFillColorDefaultBrush}'/>")` 取 `Background`；失败再退回常量。**`XamlReader` 必须写全名（`Microsoft.UI.Xaml.Markup`），写 `WUXM.XamlReader` 会 CS0234。**
-- 材质**成功**时根背景必须是这一层（不是 `Transparent` 也不是 `WindowBackground()`）：`Transparent` 得到上表的「暗 11 级」，不透明 Fluent 底色则把材质完全遮住。材质**失败**时才退回 `FluentStyle.WindowBackground()`。
+- 别再写死色码：以前成功/失败是两种外观（`#B3FFFFFF`/`#0DFFFFFF` 常量 vs 解析出的画刷）。现在唯一来源是树内 `{ThemeResource LayerOnMicaBaseAltFillColorDefaultBrush}`，`XamlReader` 取到的 `Background` 只当「读不到画刷」的兜底。**`XamlReader` 必须写全名（`Microsoft.UI.Xaml.Markup`），写 `WUXM.XamlReader` 会 CS0234。**
+- 材质**成功**时：根背景恒 `Transparent`，由这一层提供 Fluent 表面（裸露材质＝上表的「暗 11 级」，不透明底色则把材质完全遮住）。材质**失败**时：同一层换成 `SolidBackgroundFillColorBaseBrush`（不透明系统画刷，不写死色码）；`WinUiWindow`（设置窗）仍用 `FluentStyle.WindowBackground()`。
 
 ## 65. WinUI 窗去边框会连 DWM 圆角/高光/阴影一起删掉；client 尺寸还差一个 caption band
 
@@ -1629,6 +1632,8 @@ System.Runtime.InteropServices.COMException (0x800F1000): 並未偵測出安裝�
 **适用**：`DetailWindowUi.BuildShell`／`OnThemeChanged`、`MicaSurface.OnTargetConnected`、`FluentStyle.IsLight`。
 
 `_root.RequestedTheme` 曾读 WPF 的 `iNKORE.UI.WPF.Modern.ThemeManager.Current.ActualApplicationTheme`（只跟随 app 级开关），而 Mica 控制器主题与所有 Fluent 画刷读 `FluentStyle.IsLight`。强制/覆盖成浅色后：材质变亮、页面树仍是 Dark ⇒ 白色文字压在近白表面（`#F8F9FC` 占 79%），整页不可读。修法：两处都改成 `FluentStyle.IsLight`，让「材质主题 / 根层画刷 / 元素默认前景」只有一个真相源；改完浅色页实测黑字可读（`final-light.png`），深色页主色仍是 `#26272A`–`#26272C`、与改前一致（`final-dark.png`）。
+
+**2026-11-26 起材质那一侧改读 `ActualTheme`。** `MicaSurface.ThemeSource`（`DetailWindowHost` 传进来的根元素）在 `OnTargetConnected` 与 `OnDefaultSystemBackdropConfigurationChanged` 都用 `Resolution = ActualTheme`，顺序是 `ActualTheme` → 仍为 `Default` 再读 `RequestedTheme` → 再回退 `FluentStyle.IsLight`；并订阅 `ActualThemeChanged` 即时同步。`RequestedTheme` 仍由 `FluentStyle.IsLight` 写，所以「根层画刷／元素默认前景／材质」现在真的同源：换主题时 `SystemBackdropConfiguration.Theme` 与树内层一起变，浮窗不用重启。`ThemeSource` 为 null 的窗（没有根元素可参照）退回 `FluentStyle.IsLight`。
 
 ## 68. 详情页五页走查基准（2026-11-26，工作区 1376 DIP，DPI 96）
 
