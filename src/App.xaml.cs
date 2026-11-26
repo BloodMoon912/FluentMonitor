@@ -26,7 +26,7 @@ namespace FluentMonitor
     /// exit is via the overlay's right-click menu. Clicks on the overlay are marshaled
     /// here onto the UI thread to show the on-demand <see cref="UI.SystemUi.DetailWindowUi"/>.
     /// </summary>
-    public partial class App : Application
+    public partial class App : Application, Bench.IMemoryBenchHost
     {
         private readonly SamplingController _sampling = new SamplingController();
         private TaskbarOverlayManager _taskbars;
@@ -221,6 +221,14 @@ namespace FluentMonitor
 
             // The memory trace's baseline: everything startup built, before any user surface.
             Logger.MemorySnapshot("启动完成");
+
+            // Debug-only: with memory-bench.flag next to the exe the app replays a fixed open/close
+            // sequence, writes a CSV per stage and exits (tools/memory-bench.ps1 drives it). Without
+            // the flag Enabled is a cached false and nothing below is ever constructed.
+            if (Bench.MemoryBench.Enabled)
+            {
+                Bench.MemoryBench.Start(this);
+            }
         }
 
         protected override void OnExit(ExitEventArgs e)
@@ -838,6 +846,65 @@ namespace FluentMonitor
             _detail.ShowColumn(column);
             ScheduleDetailKeepOut();
         }
+
+        // ---------- 记忆体量测（debug 专用，memory-bench.flag 打开）----------
+        // The three actions below deliberately re-enter the SAME code a user's click runs, so the
+        // bench measures the real popup/settings cost instead of a parallel path that could drift.
+
+        bool Bench.IMemoryBenchHost.BenchToggleDetail()
+        {
+            if (_detail != null)
+            {
+                // Close through the overlay toggle, which is what a click on the same column does.
+                // If the anchor is gone (display removed) the toggle refuses, so fall back to the
+                // teardown itself — otherwise the bench would open a second popup instead.
+                var anchor = _detail.Anchor;
+                if (anchor != null && _taskbars != null && _taskbars.Contains(anchor))
+                {
+                    ToggleDetail(anchor, -1);
+                }
+                else
+                {
+                    CloseDetail();
+                }
+
+                return _detail == null;
+            }
+
+            List<TaskbarWindow> windows = _taskbars?.GetWatchdogWindows();
+            TaskbarWindow source = windows != null && windows.Count > 0 ? windows[0] : null;
+            if (source == null)
+            {
+                Logger.WarnOnce("memory-bench-anchor", "memory-bench：没有可用的覆盖层窗口，跳过详情浮窗步骤");
+                return false;
+            }
+
+            ToggleDetail(source, 0);
+            return _detail != null;
+        }
+
+        void Bench.IMemoryBenchHost.BenchShowSettings()
+        {
+            ShowSettings();
+        }
+
+        void Bench.IMemoryBenchHost.BenchCloseSettings()
+        {
+            // Same teardown the window's own close button runs: Dispose raises Closed, which clears
+            // the field, schedules the idle trim and takes the 设置窗口关闭 snapshot.
+            var settings = _settings;
+            _settings = null;
+            try { settings?.Dispose(); }
+            catch (Exception ex) { Logger.Warn("memory-bench：关闭设置窗口失败", ex); }
+        }
+
+        void Bench.IMemoryBenchHost.BenchQuit()
+        {
+            Logger.Info("memory-bench：量测结束，退出");
+            CloseDetail();
+            Shutdown();
+        }
+
 
         private void OnAnchorRemoved(TaskbarWindow source)
         {
