@@ -157,6 +157,7 @@ namespace FluentMonitor.UI.SystemUi
             // The memory trace (§Task B) only counts a real open; a column switch re-targets the
             // window that is already up.
             bool wasOpen = IsOpen;
+            var openWatch = System.Diagnostics.Stopwatch.StartNew();
 
             try
             {
@@ -194,6 +195,13 @@ namespace FluentMonitor.UI.SystemUi
 
                 if (!wasOpen)
                 {
+                    // Measurement only (stage 5.1): the synchronous cost of the click that creates
+                    // the window, the page, the material and the placement — the work that
+                    // deferring Prewarm() would move into the first click instead of startup.
+                    Logger.Info(string.Format(
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        "详情浮窗首次构建 {0:F1}ms（建窗+页面+测量+放置+入场）",
+                        openWatch.Elapsed.TotalMilliseconds));
                     Logger.MemorySnapshot("详情浮窗打开");
                 }
             }

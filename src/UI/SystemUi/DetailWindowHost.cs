@@ -89,6 +89,10 @@ namespace FluentMonitor.UI.SystemUi
             // SystemBackdrop only schedules the attach, and OnTargetConnected runs later (possibly
             // never). HasMaterial starts as false and every real transition is reported through
             // MaterialChanged, which is what the caller repaints on.
+            // The watch starts here, not in Show(): every open builds a new DetailWindowUi and so a
+            // new window, and the material reports itself painted while that window is still being
+            // created, i.e. before Show() runs. Measurement only.
+            _showWatch = System.Diagnostics.Stopwatch.StartNew();
             AttachMaterial();
 
             _hwnd = Win32Interop.GetWindowFromWindowId(_window.AppWindow.Id);
@@ -179,7 +183,6 @@ namespace FluentMonitor.UI.SystemUi
                 return;
             }
 
-            _showWatch = System.Diagnostics.Stopwatch.StartNew();
             _showBecameVisible = false;
 
             // Re-attach before the window is shown: Hide() released it, and doing it here means the
@@ -433,7 +436,7 @@ namespace FluentMonitor.UI.SystemUi
                 _showWatch.Stop();
                 Logger.Info(string.Format(
                     System.Globalization.CultureInfo.InvariantCulture,
-                    "详情浮窗 Show→PaintedChanged(true)={0:F1}ms（Painted 早于窗口可见：{1}）",
+                    "详情浮窗 建窗→PaintedChanged(true)={0:F1}ms（Painted 早于窗口可见：{1}）",
                     _showWatch.Elapsed.TotalMilliseconds,
                     _showBecameVisible ? "否" : "是"));
                 _showWatch = null;
