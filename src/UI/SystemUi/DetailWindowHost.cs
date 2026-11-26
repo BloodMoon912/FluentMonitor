@@ -87,6 +87,10 @@ namespace FluentMonitor.UI.SystemUi
             // never). HasMaterial starts as false and every real transition is reported through
             // MaterialChanged, which is what the caller repaints on.
             _surface = new MicaSurface();
+
+            // The controller's theme comes from the tree it paints behind, not from the process-wide
+            // flag: a live switch and a per-window RequestedTheme both change ActualTheme only (§67).
+            _surface.ThemeSource = content;
             _surface.PaintedChanged -= OnSurfacePaintedChanged;
             _surface.PaintedChanged += OnSurfacePaintedChanged;
             HasMaterial = false;

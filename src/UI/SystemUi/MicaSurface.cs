@@ -38,6 +38,44 @@ namespace FluentMonitor.UI.SystemUi
         /// </summary>
         internal event Action<MicaSurface, bool> PaintedChanged;
 
+        private FrameworkElement _themeSource;
+
+        /// <summary>
+        /// The XAML element whose actual theme drives the controller's theme. The window's own
+        /// <see cref="FrameworkElement.ActualTheme"/> is the only source that cannot disagree with the
+        /// tree it paints behind: <see cref="FluentStyle.IsLight"/> is read from the registry when the
+        /// process starts, so it never sees a per-window override or a live switch (gotchas §67).
+        /// </summary>
+        internal FrameworkElement ThemeSource
+        {
+            get
+            {
+                return _themeSource;
+            }
+
+            set
+            {
+                if (ReferenceEquals(_themeSource, value))
+                {
+                    return;
+                }
+
+                if (_themeSource != null)
+                {
+                    _themeSource.ActualThemeChanged -= OnThemeSourceChanged;
+                }
+
+                _themeSource = value;
+
+                if (_themeSource != null)
+                {
+                    _themeSource.ActualThemeChanged += OnThemeSourceChanged;
+                }
+
+                ApplyTheme();
+            }
+        }
+
         internal MicaSurface()
         {
             Logger.Info("MicaSurface：已创建（等待窗口连接）");
@@ -75,9 +113,7 @@ namespace FluentMonitor.UI.SystemUi
 
                 SystemBackdropConfiguration configuration = GetDefaultSystemBackdropConfiguration(target, xamlRoot);
                 configuration.IsInputActive = true;
-                configuration.Theme = FluentStyle.IsLight
-                    ? SystemBackdropTheme.Light
-                    : SystemBackdropTheme.Dark;
+                configuration.Theme = ResolveTheme();
 
                 controller = new MicaController();
                 controller.AddSystemBackdropTarget(target);
@@ -120,10 +156,59 @@ namespace FluentMonitor.UI.SystemUi
             ICompositionSupportsSystemBackdrop target,
             XamlRoot xamlRoot)
         {
-            if (_configuration == null) return;
-            _configuration.Theme = FluentStyle.IsLight
-                ? SystemBackdropTheme.Light
-                : SystemBackdropTheme.Dark;
+            if (_configuration == null)
+            {
+                return;
+            }
+
+            _configuration.Theme = ResolveTheme();
+        }
+
+        private void OnThemeSourceChanged(FrameworkElement sender, object args)
+        {
+            ApplyTheme();
+        }
+
+        private void ApplyTheme()
+        {
+            if (_configuration == null)
+            {
+                return;
+            }
+
+            try
+            {
+                _configuration.Theme = ResolveTheme();
+            }
+            catch (Exception ex)
+            {
+                // A throwing theme update must not escape into the XAML callback.
+                Logger.WarnOnce("mica-surface-theme", "同步 Mica 主题失败", ex);
+            }
+        }
+
+        /// <summary>
+        /// The tree's actual theme; the requested theme when the element never resolved one (an
+        /// element that is not in a loaded tree yet), and the process-wide flag only as the last
+        /// resort.
+        /// </summary>
+        private SystemBackdropTheme ResolveTheme()
+        {
+            ElementTheme theme = _themeSource?.ActualTheme ?? ElementTheme.Default;
+            if (theme == ElementTheme.Default)
+            {
+                theme = _themeSource?.RequestedTheme ?? ElementTheme.Default;
+            }
+
+            switch (theme)
+            {
+                case ElementTheme.Light:
+                    return SystemBackdropTheme.Light;
+                case ElementTheme.Dark:
+                    return SystemBackdropTheme.Dark;
+                default:
+                    return FluentStyle.IsLight ? SystemBackdropTheme.Light : SystemBackdropTheme.Dark;
+            }
         }
     }
 }
