@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 
@@ -117,44 +119,177 @@ namespace FluentMonitor
         /// count (Costura loads embedded assemblies through Assembly.Load(byte[]), which shows up
         /// here and, if it lands in private memory, in Private Bytes).</para>
         /// </summary>
+        /// <summary>The log directory (<c>logs</c> next to the exe), or null when the install dir is
+        /// not writable. The memory bench drops its CSV beside the log file.</summary>
+        internal static string LogsDirectory
+        {
+            get
+            {
+                lock (_sync) { return _dir; }
+            }
+        }
+
+        /// <summary>
+        /// One measurement row, raw (bytes and counts). <see cref="TryCapture"/> fills it,
+        /// <see cref="MemorySnapshot"/> renders it into the log and <see cref="Bench.MemoryBench"/>
+        /// writes it as CSV — raw values so the CSV carries what was measured and not a rounded
+        /// rendering of it. A failed OS query is -1, never 0, so "unknown" cannot pass as "empty".
+        /// </summary>
+        internal struct MemorySample
+        {
+            public long PrivateWorkingSet;
+            public long WorkingSet;
+            public long PrivateBytes;
+            public long ManagedHeap;
+            public long ManagedCommitted;
+            public long Gen0;
+            public long Gen1;
+            public long Gen2;
+            public long Loh;
+            public long Poh;
+            public int Gc0;
+            public int Gc1;
+            public int Gc2;
+            public int Assemblies;
+            public int MemoryOnlyAssemblies;
+            public int NativeModules;
+            public long NativeModuleBytes;
+            public string NativeTop;
+        }
+
+        /// <summary>Collect one sample from the live process. Never throws: a query that fails
+        /// leaves its field at -1 and the rest of the row is still filled.</summary>
+        internal static void TryCapture(out MemorySample sample)
+        {
+            sample = new MemorySample
+            {
+                PrivateWorkingSet = SystemInfo.TryPrivateWorkingSet(out long privateWorkingSet) ? privateWorkingSet : -1,
+                WorkingSet = -1,
+                PrivateBytes = -1,
+            };
+
+            // Unmanaged detail: image (module) size is the share Costura's embedded assemblies would
+            // show up in as private data, and the biggest modules are what a working set is made of.
+            try
+            {
+                sample.ManagedHeap = GC.GetTotalMemory(false);
+                GCMemoryInfo info = GC.GetGCMemoryInfo();
+                sample.ManagedCommitted = info.TotalCommittedBytes;
+                if (info.GenerationInfo.Length > 0) sample.Gen0 = info.GenerationInfo[0].SizeAfterBytes;
+                if (info.GenerationInfo.Length > 1) sample.Gen1 = info.GenerationInfo[1].SizeAfterBytes;
+                if (info.GenerationInfo.Length > 2) sample.Gen2 = info.GenerationInfo[2].SizeAfterBytes;
+                if (info.GenerationInfo.Length > 3) sample.Loh = info.GenerationInfo[3].SizeAfterBytes;
+                if (info.GenerationInfo.Length > 4) sample.Poh = info.GenerationInfo[4].SizeAfterBytes;
+                sample.Gc0 = GC.CollectionCount(0);
+                sample.Gc1 = GC.CollectionCount(1);
+                sample.Gc2 = GC.CollectionCount(2);
+            }
+            catch
+            {
+            }
+
+            if (SystemInfo.TryProcessMemory(out long workingSet, out long privateBytes))
+            {
+                sample.WorkingSet = workingSet;
+                sample.PrivateBytes = privateBytes;
+            }
+
+            sample.Assemblies = 0;
+            sample.MemoryOnlyAssemblies = 0;
+            try
+            {
+                Assembly[] loaded = AppDomain.CurrentDomain.GetAssemblies();
+                sample.Assemblies = loaded.Length;
+                foreach (Assembly assembly in loaded)
+                {
+                    // Costura loads embedded assemblies from bytes, so they have NO file on disk:
+                    // Assembly.Location is empty exactly for those. This is the counter that says
+                    // whether an embedded build really is resident as private memory.
+                    try { if (string.IsNullOrEmpty(assembly.Location)) sample.MemoryOnlyAssemblies++; }
+                    catch { sample.MemoryOnlyAssemblies++; }
+                }
+            }
+            catch
+            {
+            }
+
+            sample.NativeModules = 0;
+            sample.NativeModuleBytes = 0;
+            sample.NativeTop = "n/a";
+            try
+            {
+                var modules = new List<KeyValuePair<string, long>>();
+                using (Process process = Process.GetCurrentProcess())
+                {
+                    foreach (ProcessModule module in process.Modules)
+                    {
+                        try
+                        {
+                            modules.Add(new KeyValuePair<string, long>(module.ModuleName, module.ModuleMemorySize));
+                            sample.NativeModuleBytes += module.ModuleMemorySize;
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+
+                modules.Sort((a, b) => b.Value.CompareTo(a.Value));
+                sample.NativeModules = modules.Count;
+                var text = new StringBuilder(160);
+                for (int i = 0; i < modules.Count && i < 5; i++)
+                {
+                    if (i > 0) text.Append(", ");
+                    text.Append(modules[i].Key).Append('=').Append(Mb(modules[i].Value));
+                }
+
+                sample.NativeTop = text.ToString();
+            }
+            catch
+            {
+            }
+        }
+
+        /// <summary>
+        /// One memory snapshot at a named UI event (startup done, prewarm done, detail popup
+        /// opened/closed, settings opened/closed) — the event log's side of
+        /// <c>docs/memory-measurement.md</c>. Off unless <see cref="MemoryTraceEnabled"/>, so a
+        /// release build without the flag pays nothing beyond one cached bool.
+        /// </summary>
         internal static void MemorySnapshot(string tag)
         {
             if (!MemoryTraceEnabled) return;
             try
             {
-                var sb = new StringBuilder(320);
-                sb.Append("内存快照 [").Append(tag).Append("] 私人工作集=");
-                sb.Append(SystemInfo.TryPrivateWorkingSet(out long privateWorkingSet) ? Mb(privateWorkingSet) : "n/a");
-
-                sb.Append("、工作集=");
-                sb.Append(SystemInfo.TryProcessMemory(out long workingSet, out long privateBytes) ? Mb(workingSet) : "n/a");
-
-                sb.Append("、Private Bytes=");
-                sb.Append(privateBytes > 0 ? Mb(privateBytes) : "n/a");
-
-                sb.Append("、托管堆(GetTotalMemory)=").Append(Mb(GC.GetTotalMemory(false)));
-
-                GCMemoryInfo info = GC.GetGCMemoryInfo();
-                sb.Append("、托管已提交=").Append(Mb(info.TotalCommittedBytes));
-
-                string[] generations = { "Gen0", "Gen1", "Gen2", "LOH", "POH" };
-                sb.Append("、各代(SizeAfter)=");
-                for (int i = 0; i < info.GenerationInfo.Length && i < generations.Length; i++)
-                {
-                    if (i > 0) sb.Append('/');
-                    sb.Append(generations[i]).Append(' ').Append(Mb(info.GenerationInfo[i].SizeAfterBytes));
-                }
-
-                sb.Append("、GC 次数(0/1/2)=").Append(GC.CollectionCount(0))
-                  .Append('/').Append(GC.CollectionCount(1))
-                  .Append('/').Append(GC.CollectionCount(2));
-                sb.Append("、已载入组件=").Append(AppDomain.CurrentDomain.GetAssemblies().Length);
+                TryCapture(out MemorySample s);
+                var sb = new StringBuilder(420);
+                sb.Append("内存快照 [").Append(tag).Append("] 私人工作集=").Append(MbOrNa(s.PrivateWorkingSet))
+                  .Append("、工作集=").Append(MbOrNa(s.WorkingSet))
+                  .Append("、Private Bytes=").Append(MbOrNa(s.PrivateBytes))
+                  .Append("、托管堆(GetTotalMemory)=").Append(Mb(s.ManagedHeap))
+                  .Append("、托管已提交=").Append(Mb(s.ManagedCommitted))
+                  .Append("、各代(SizeAfter)=Gen0 ").Append(Mb(s.Gen0))
+                  .Append("/Gen1 ").Append(Mb(s.Gen1))
+                  .Append("/Gen2 ").Append(Mb(s.Gen2))
+                  .Append("/LOH ").Append(Mb(s.Loh))
+                  .Append("/POH ").Append(Mb(s.Poh))
+                  .Append("、GC 次数(0/1/2)=").Append(s.Gc0).Append('/').Append(s.Gc1).Append('/').Append(s.Gc2)
+                  .Append("、已载入组件=").Append(s.Assemblies)
+                  .Append("（其中无磁盘位置=").Append(s.MemoryOnlyAssemblies).Append("）")
+                  .Append("、原生模块=").Append(s.NativeModules)
+                  .Append(" 共 ").Append(Mb(s.NativeModuleBytes))
+                  .Append("（前5：").Append(s.NativeTop).Append("）");
                 Write("DEBUG", sb.ToString(), null);
             }
             catch (Exception ex)
             {
                 WarnOnce("memory-snapshot", "内存快照写入失败", ex);
             }
+        }
+
+        private static string MbOrNa(long bytes)
+        {
+            return bytes < 0 ? "n/a" : Mb(bytes);
         }
 
         private static string Mb(long bytes)

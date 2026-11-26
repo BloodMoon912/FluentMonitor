@@ -21,7 +21,7 @@ bin/Debug/net8.0-windows10.0.19041.0/win-x64/memory-trace.flag
 每次触发写**一行** `DEBUG`，格式固定，可以直接拿两次运行做 diff：
 
 ```text
-内存快照 [预热完成] 私人工作集=182.4MB、工作集=241.9MB、Private Bytes=198.7MB、托管堆(GetTotalMemory)=21.3MB、托管已提交=24.8MB、各代(SizeAfter)=Gen0 0.4MB/Gen1 2.1MB/Gen2 12.6MB/LOH 1.8MB/POH 0.2MB、GC 次数(0/1/2)=37/5/2、已载入组件=214
+内存快照 [预热完成] 私人工作集=182.4MB、工作集=241.9MB、Private Bytes=198.7MB、托管堆(GetTotalMemory)=21.3MB、托管已提交=24.8MB、各代(SizeAfter)=Gen0 0.4MB/Gen1 2.1MB/Gen2 12.6MB/LOH 1.8MB/POH 0.2MB、GC 次数(0/1/2)=37/5/2、已载入组件=214（其中无磁盘位置=96）、原生模块=142 共 88.6MB（前5：Microsoft.UI.Xaml.dll=24.1MB, coreclr.dll=12.2MB, …）
 ```
 
 | 字段 | 来源 | 看什么 |
@@ -34,6 +34,10 @@ bin/Debug/net8.0-windows10.0.19041.0/win-x64/memory-trace.flag
 | 各代 `SizeAfter` | `GenerationInfo[].SizeAfterBytes` | 哪一代在涨。Gen2/LOH 涨而 Gen0 平 = 长期存活对象 |
 | GC 次数 | `GC.CollectionCount(0/1/2)` | 0 代次数涨得飞快而内存不降 = 分配率过高 |
 | 已载入组件 | `AppDomain.CurrentDomain.GetAssemblies().Length` | Costura 内嵌组件在启动时一次性全部解压载入，这个数在启动后就该稳定 |
+| 组件中「无磁盘位置」数 | `Assembly.Location` 为空的组件数 | Costura 用 `Assembly.Load(byte[])` 载入的组件**没有文件落盘**，`Location` 正好为空。这个数要和 `private_bytes` 一起涨，才能证明内嵌的那部分是私有内存而不是共享映射 |
+| 原生模块数 / 总大小 / 前 5 大 | `Process.GetCurrentProcess().Modules` 的 `ModuleMemorySize` | Image 侧的大头。工作集 − 私人工作集 ≈ 这些 DLL 的映射页；某个 DLL 在 Private 里另有影子，就是它被 `Load(byte[])` 过 |
+
+OS 查询失败写 `-1` / `n/a`，不写 `0`：让「未知」无法冒充「空」。
 
 触发点（只有这 5 个，都在 UI 事件上）：
 
@@ -44,7 +48,7 @@ bin/Debug/net8.0-windows10.0.19041.0/win-x64/memory-trace.flag
 | 详情浮窗打开 / 关闭 | `src/UI/SystemUi/DetailWindowUi.cs`（关闭时每次记，打开时只在**真正从关到开**时记） |
 | 设置窗口打开 / 关闭 | `src/App.xaml.cs` |
 
-## 3. 三件工具，各管一段
+## 3. 量测手段：三件外部工具 + 一个内置基准
 
 ### 3.1 VMMap（拆 Private Data / Managed Heap / Image）
 
@@ -80,6 +84,63 @@ dotnet-gcdump collect -p <pid> -o after.gcdump
 
 `gcdump` 只看托管堆，**看不到** WinUI 的原生 DComp/D2D 表面；那部分要靠 VMMap 的 Private Data 页和「开关 30 次后回不回落」判断。
 
+### 3.4 内置基准：`memory-bench.flag` + `tools/memory-bench.ps1`
+
+手点 30 次没人能保证两次运行一模一样，所以阶段 0 把量测脚本化：
+
+1. 在 exe 旁建空文件 `memory-bench.flag`（和 `memory-trace.flag` 同样的理由：提权重启后子进程拿不到环境变量，§63）。
+2. 启动 app。它立刻记一行 `量测开始`，然后按固定剧本自己跑完并退出：
+
+| 顺序 | 等待 | 动作 | 快照标签 |
+| --- | --- | --- | --- |
+| 0 | — | — | `量测开始` |
+| 1 | 120 s | — | `稳定2分钟`（启动基线；`TrimMemory` 的 30 s 空闲 GC 早已落地） |
+| 2 | 0 | 打开详情浮窗 | — |
+| 3 | 1 s | 关闭详情浮窗 | `详情1次` |
+| 4 | 30 s | — | — |
+| 5 | 30 轮 ×（打开 → 1 s → 关闭 → 1 s） | | — |
+| 6 | 0 | — | `详情30次`（**在** 60 s 空闲 GC 之前取样，否则残留会被一次 `GC.Collect` 抹掉） |
+| 7 | 60 s | — | — |
+| 8 | 0 | 打开设置窗口 | `设置窗口打开` |
+| 9 | 2 s | 关闭设置窗口 | `设置窗口关闭` |
+| 10 | 30 s | — | `结束`，随后 app 自行退出 |
+
+总共约 5 分钟。`tag` 为空的行只写在日志里，不进 CSV。
+
+同一时刻还会写一份 CSV（原始字节与计数，一行一个快照）：
+
+```text
+<exe>/logs/memory-bench-yyyyMMdd-HHmmss.csv
+```
+
+```text
+elapsed_s,tag,private_ws_bytes,ws_bytes,private_bytes,managed_heap_bytes,managed_committed_bytes,
+gen0_bytes,gen1_bytes,gen2_bytes,loh_bytes,poh_bytes,gc0,gc1,gc2,assemblies,
+memory_only_assemblies,native_modules,native_module_bytes,native_top5
+```
+
+`memory_only_assemblies` 是整份调查的关键列：它统计 `Assembly.Location` 为空的组件，也就是 Costura 用 `Assembly.Load(byte[])` 载进来的那些。**只有它和 `private_bytes` 同步上涨，才能说「内嵌组件确实是私有内存」**——否则别在报告里把它当结论。
+
+一键跑多轮（Release；脚本自己提权一次，然后逐轮启动 app、收集 CSV、清旗标）：
+
+```powershell
+pwsh -File tools/memory-bench.ps1 -Count 5 -Label B3
+```
+
+产物在 `artifacts/memory-bench/`：`B3-run1.csv`…、`B3-summary.txt`（每轮耗时 / 行数 / 是否失败）、每轮的当天日志 `B3-run1.log`（每轮的 `Show→PaintedChanged` 毫秒数只在日志里）。
+
+脚本刻意做的几件事：发现已有 `FluentMonitor` 在跑就**报错退出**（它不会杀不是自己启动的进程）；启动前删掉残留的 `shutdown.sentinel`（否则 app 一起来就退出）；旗标只在一轮的存在期间存在；每轮之间等 5 s，避免两个进程抢同一个日志文件。
+
+**版本对照**（每行 = 一个构建跑 `-Count N`，只比较**同一 `tag`** 跨构建的差）：
+
+| 代号 | 组成 | 回答什么 |
+| --- | --- | --- |
+| B0 | `6f0d6a6`（量测代码）+ 基准驱动 | 现状：启动基线多大、单次开合成本、30 次是否线性 |
+| B1 | B0 + `0288903` | 只改 GC 设定（非并发 GC、关 TieredPGO、`ConserveMemory=5`）能省多少、有没有变慢 |
+| B2 | B1 + `465491a` | 图示快取 LRU 64 + 关闭时清 WinUI 图示，到底值多少 |
+| B3 | B2 + `9af6c3f`（= main） | 隐藏时释放 Mica 控制器，常驻的那一个 DComp/Mica 表面值多少 |
+| B4 | 待定 | 阶段 3 候选（延后预热 / 闲置关窗 / 散档或单档发布），一次只加一项 |
+
 ## 4. 对照表（贴进 issue / PR 用这个格式）
 
 同一台机、同一桌布、透明效果开启、每个时点都等到日志静默 ≥ 30 秒后再取数：
@@ -104,14 +165,16 @@ dotnet-gcdump collect -p <pid> -o after.gcdump
 | --- | --- | --- |
 | Costura 内嵌组件（`Assembly.Load(byte[])`） | 私有内存，随组件数线性 | 能，但要改打包方式（散档 / 单档发布），见阶段 3 方案 |
 | 启动时的 `Prewarm()`（WinUI core + 控制项样式 + 五个页面树） | 私有内存，一次性 | 能，但换成首次打开的延迟 |
-| `DetailWindowHost` 常驻的 XAML 树与 Mica 控制器 | 私有内存，一次性 + 每次重建 | 部分能（隐藏时释放材质控制器），全部释放要关窗 |
-| 图标缓存（`DetailInteractions.s_winUiIcons`、`ProcessIconCache._byPath`） | 托管 + 原生位图，**无上限**，随打开过的 exe 数增长 | 能，加 LRU 上限 |
+| `DetailWindowHost` 常驻的 XAML 树与 Mica 控制器 | 私有内存，一次性 + 每次重建 | 阶段 2 起隐藏即释放材质控制器；XAML 树仍常驻，全释放要关窗（阶段 3） |
+| 图标缓存（`DetailInteractions.s_winUiIcons`、`ProcessIconCache._byPath`） | 托管 + 原生位图，阶段 2 起各 64 笔 LRU，且浮窗关闭时清 WinUI 那份 | 已加上限；真实收益要看 B1/B2 同一 `tag` 的差 |
 | `HistoryStore` 环形缓冲（24×60 笔） | 托管，固定 | 不是大户 |
 
 ## 6. 别做的事
 
 `docs/gotchas.md` §20：`TrimMemory` 只做 GC，**不许**恢复 `SetProcessWorkingSetSize(-1,-1)` 强行修剪工作集——那只是把页换出去，下次访问再换回来，量出来的数字好看、实际更慢；也不许 burst / `WaitForPendingFinalizers`。真要「闲置后修剪工作集」，只能是独立、默认关闭的选项，且闲置 ≥ 60 秒、所有窗口都隐藏才执行（阶段 3 讨论，尚未实现）。
 
-## 7. 现在还没实测
+## 7. 实测结果记在哪
 
-这份文件与快照代码是照着设计写的，**没有在任何一台 Windows 上跑过量测**。第一次使用时请按上面四行填表，并把结果贴到对应的 issue；数字出来后，阶段 2 的三项改动的真实收益才有依据。
+§4 的对照表由 §3.4 的基准填：同一台机、同一桌布、透明效果开启，B0 与 B1/B2/B3 各跑一遍，把**同一 `tag`** 的数字并列。原始 CSV 留在 `artifacts/memory-bench/`（不进版本库），结论写进 issue。
+
+没有跑过的构建不要写数字，也不要拿另一个 `tag` 的行去凑：`稳定2分钟` 是启动基线，`详情30次` 是 30 次开合后的残留，两者混比会得出「改了反而变多」的假结论。
