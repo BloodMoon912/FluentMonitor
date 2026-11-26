@@ -103,6 +103,13 @@ namespace FluentMonitor.UI.SystemUi
                 _surface != null ? _surface.State : "无"));
         }
 
+        // Stage 5.2 (black flash): how long Show() takes until the material reports itself painted.
+        // The in-tree opaque layer already covers that gap; this measures how wide it is, per open,
+        // so the bench can report a median instead of an opinion. Measurement only — nothing keys
+        // behaviour off these two fields.
+        private System.Diagnostics.Stopwatch _showWatch;
+        private bool _showBecameVisible;
+
         /// <summary>Attach a Mica controller to the window, creating the surface it reports through.
         /// Only called while the window is meant to be on screen: an attached controller holds a
         /// compositor target and its own device buffers for as long as it stays attached, and this
@@ -172,6 +179,9 @@ namespace FluentMonitor.UI.SystemUi
                 return;
             }
 
+            _showWatch = System.Diagnostics.Stopwatch.StartNew();
+            _showBecameVisible = false;
+
             // Re-attach before the window is shown: Hide() released it, and doing it here means the
             // first composited frame already has the material instead of a frame of fallback colour.
             // If attaching fails this time, OnMaterialChanged switches the tree to the opaque layer.
@@ -194,6 +204,7 @@ namespace FluentMonitor.UI.SystemUi
                 if (!_visible)
                 {
                     _visible = true;
+                    _showBecameVisible = true;
                     // WinUI needs one real activation for the window to composite its content; it
                     // does not have to keep the focus (the poll owns dismissal, not activation).
                     try { _window.Activate(); }
@@ -416,6 +427,18 @@ namespace FluentMonitor.UI.SystemUi
             }
 
             HasMaterial = painted;
+
+            if (painted && _showWatch != null)
+            {
+                _showWatch.Stop();
+                Logger.Info(string.Format(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    "详情浮窗 Show→PaintedChanged(true)={0:F1}ms（Painted 早于窗口可见：{1}）",
+                    _showWatch.Elapsed.TotalMilliseconds,
+                    _showBecameVisible ? "否" : "是"));
+                _showWatch = null;
+            }
+
             Logger.Info(painted
                 ? "详情浮窗材质：Painted=true（Mica 控制器已附着），根背景可切为透明"
                 : "详情浮窗材质：Painted=false（" + (surface != null ? surface.State : "surface 已释放")
