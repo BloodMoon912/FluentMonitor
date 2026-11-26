@@ -21,8 +21,20 @@ namespace FluentMonitor
         // Icon.ExtractAssociatedIcon is capped at (that one reads blurry on high-DPI).
         private const int IconPixelSize = 48;
 
-        private readonly Dictionary<string, ImageSource> _byPath =
-            new Dictionary<string, ImageSource>(StringComparer.OrdinalIgnoreCase);
+        // A long session samples a different set of processes on every tick (games, installers,
+        // build tools), and each extracted icon keeps its decoded 48px pixels in unmanaged memory
+        // for as long as this cache holds it. Least-recently-used eviction caps that at 64 exes;
+        // with one entry per exe path, the evicted bitmap is simply re-extracted on its next
+        // appearance, which is the same shell call that created it the first time.
+        private const int MaxEntries = 64;
+
+        private readonly Dictionary<string, LinkedListNode<KeyValuePair<string, ImageSource>>> _byPath =
+            new Dictionary<string, LinkedListNode<KeyValuePair<string, ImageSource>>>(StringComparer.OrdinalIgnoreCase);
+
+        // Most recently used first.
+        private readonly LinkedList<KeyValuePair<string, ImageSource>> _recent =
+            new LinkedList<KeyValuePair<string, ImageSource>>();
+
         private ImageSource _defaultIcon;
 
         /// <summary>Resolve an exe's icon from its full path, caching the frozen ImageSource.
@@ -31,11 +43,30 @@ namespace FluentMonitor
         public ImageSource Resolve(string exePath)
         {
             if (string.IsNullOrEmpty(exePath)) return DefaultIcon;
-            if (_byPath.TryGetValue(exePath, out ImageSource cached)) return cached;
+            if (_byPath.TryGetValue(exePath, out LinkedListNode<KeyValuePair<string, ImageSource>> hit))
+            {
+                _recent.Remove(hit);
+                _recent.AddFirst(hit);
+                return hit.Value.Value;
+            }
 
             ImageSource src = TryExtract(exePath) ?? DefaultIcon;
-            _byPath[exePath] = src;
+            var node = new LinkedListNode<KeyValuePair<string, ImageSource>>(
+                new KeyValuePair<string, ImageSource>(exePath, src));
+            _recent.AddFirst(node);
+            _byPath[exePath] = node;
+            TrimToLimit();
             return src;
+        }
+
+        private void TrimToLimit()
+        {
+            while (_byPath.Count > MaxEntries && _recent.Last != null)
+            {
+                LinkedListNode<KeyValuePair<string, ImageSource>> oldest = _recent.Last;
+                _recent.RemoveLast();
+                _byPath.Remove(oldest.Value.Key);
+            }
         }
 
         // Prefer the high-resolution shell image (IShellItemImageFactory — what Task Manager

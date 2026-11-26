@@ -18,16 +18,31 @@ namespace FluentMonitor.UI.SystemUi
     internal static class DetailProcessIconBridge
     {
         private static readonly ProcessIconCache s_wpfIcons = new ProcessIconCache();
-        private static readonly Dictionary<string, WUXM.ImageSource> s_winUiIcons =
-            new Dictionary<string, WUXM.ImageSource>(StringComparer.OrdinalIgnoreCase);
+
+        // Same bound as the WPF cache underneath (64 exes, least recently used out): a WinUI
+        // BitmapImage keeps a decoded surface per cached path, and the five page trees rebuild on
+        // every open, so an unbounded dictionary would keep every icon the session ever showed.
+        // ClearWinUiIcons() is called when the popup closes; the PNGs stay in the temp directory,
+        // so reopening re-decodes them instead of asking the shell again.
+        private const int MaxWinUiIcons = 64;
+
+        private static readonly Dictionary<string, LinkedListNode<KeyValuePair<string, WUXM.ImageSource>>> s_winUiIcons =
+            new Dictionary<string, LinkedListNode<KeyValuePair<string, WUXM.ImageSource>>>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly LinkedList<KeyValuePair<string, WUXM.ImageSource>> s_winUiRecent =
+            new LinkedList<KeyValuePair<string, WUXM.ImageSource>>();
         private static readonly string s_cacheDirectory = Path.Combine(
             Path.GetTempPath(), "FluentMonitor", "ProcessIcons");
 
         internal static WUXM.ImageSource Resolve(string exePath)
         {
             string key = exePath ?? string.Empty;
-            if (s_winUiIcons.TryGetValue(key, out WUXM.ImageSource cached))
-                return cached;
+            if (s_winUiIcons.TryGetValue(key, out LinkedListNode<KeyValuePair<string, WUXM.ImageSource>> hit))
+            {
+                s_winUiRecent.Remove(hit);
+                s_winUiRecent.AddFirst(hit);
+                return hit.Value.Value;
+            }
 
             try
             {
@@ -48,7 +63,7 @@ namespace FluentMonitor.UI.SystemUi
 
                 var image = new WUXM.Imaging.BitmapImage();
                 image.UriSource = new Uri(filePath, UriKind.Absolute);
-                s_winUiIcons[key] = image;
+                AddWinUiIcon(key, image);
                 return image;
             }
             catch (Exception ex)
@@ -56,6 +71,29 @@ namespace FluentMonitor.UI.SystemUi
                 Logger.WarnOnce("detail-process-icon:" + key, "轉換處理序圖示到 WinUI 失敗", ex);
                 return null;
             }
+        }
+
+        private static void AddWinUiIcon(string key, WUXM.ImageSource image)
+        {
+            var node = new LinkedListNode<KeyValuePair<string, WUXM.ImageSource>>(
+                new KeyValuePair<string, WUXM.ImageSource>(key, image));
+            s_winUiRecent.AddFirst(node);
+            s_winUiIcons[key] = node;
+            while (s_winUiIcons.Count > MaxWinUiIcons && s_winUiRecent.Last != null)
+            {
+                LinkedListNode<KeyValuePair<string, WUXM.ImageSource>> oldest = s_winUiRecent.Last;
+                s_winUiRecent.RemoveLast();
+                s_winUiIcons.Remove(oldest.Value.Key);
+            }
+        }
+
+        /// <summary>Drop every cached WinUI icon when the popup closes: each one is a decoded
+        /// surface, and the page trees that referenced them are discarded with the hidden window's
+        /// content. Reopening re-decodes from the PNGs already in the temp directory.</summary>
+        internal static void ClearWinUiIcons()
+        {
+            s_winUiIcons.Clear();
+            s_winUiRecent.Clear();
         }
 
         private static string HashPath(string value)

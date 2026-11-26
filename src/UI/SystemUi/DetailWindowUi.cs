@@ -367,6 +367,11 @@ namespace FluentMonitor.UI.SystemUi
             try
             {
                 _host?.Hide();
+
+                // The hidden window's content still holds the page trees whose rows resolved these
+                // icons; dropping the bridge's references is what lets the decoded surfaces go on the
+                // next GC instead of accumulating with every exe the user happened to open.
+                DetailProcessIconBridge.ClearWinUiIcons();
             }
             catch (Exception ex)
             {
