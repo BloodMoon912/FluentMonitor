@@ -331,7 +331,7 @@ the finalizer thread, in its own time, exactly as during normal operation. (The 
 of that night was the leaked SRUM registration behind the same trigger — §15 — but this is
 the same "don't force finalization under a live drawer" rule.)
 
-**GC 设定随 `runtimeconfig.json` 走（2026-11-26）。** 内存优先的三项来自 `FluentMonitor.csproj`：`ConcurrentGarbageCollection=false`、`TieredPGO=false`、`RuntimeHostConfigurationOption System.GC.ConserveMemory=5`；MSBuild 把它们写进 `FluentMonitor.runtimeconfig.json`，所以发布目录**必须**带着这个文件（§70 那 17 个文件之一），漏带就静默退回默认值。`ConserveMemory=5` 只是起点，要实测（流程与对照表见 `docs/memory-measurement.md`）。除错用的量测开关是 exe 旁的 `memory-trace.flag` 文件（不是环境变量，理由同 §63），开启后 `Logger.MemorySnapshot(tag)` 在启动完成/预热完成/详情浮窗开合/设置窗开合处各记一行。**工作集修剪仍然禁止**——这条不因为「要省 RAM」而改变。
+**GC 设定随 `runtimeconfig.json` 走（2026-11-26）。** 内存优先的三项来自 `FluentMonitor.csproj`：`ConcurrentGarbageCollection=false`、`TieredPGO=false`、`RuntimeHostConfigurationOption System.GC.ConserveMemory=5`；MSBuild 把它们写进 `FluentMonitor.runtimeconfig.json`，所以发布目录**必须**带着这个文件（§70 那 17 个文件之一），漏带就静默退回默认值。`ConserveMemory=5` 只是起点，要实测（流程与对照表见 `docs/memory-measurement.md`）。除错用的量测开关是 exe 旁的 `memory-trace.flag` 文件（不是环境变量，理由同 §63），开启后 `Logger.MemorySnapshot(tag)` 在启动完成/预热完成/详情浮窗开合/设置窗开合处各记一行。**工作集修剪仍然禁止**——这条不因为「要省 RAM」而改变。反过来也量过「拆掉 Costura 内嵌」：只省启动瞬间约 50 MB 私人工作集，2 分钟后只剩 2–3 MB，30 次开合后测不出差异（`docs/memory-measurement.md` §8.1）——所以别为了内存去拆包。
 
 ## 21. 开机自启动 = a Task Scheduler logon task, never the Run key
 
@@ -1598,7 +1598,17 @@ App 在 `RunElevationGate` 里用 `ProcessStartInfo{ Verb = "runas" }` 重启自
 | 加上 `LayerFillColorDefault`（卡片层） | `#26272A`/`#26272C` | 差 +3/+4/+5（≈1.5%） |
 | WinUI 原生设置窗 | `#292B2F`/`#292B30`/`#292B31` | 基准 |
 
-反推：白覆盖 α≈0.047–0.049，正是 `LayerFillColorDefault`（浅色 `#80FFFFFF`、深色 `#4C3A3A3A`，实测 `#4C3A3A3A`：0.298×58+0.702×30=38.4 对上实测 38–39）——所以当初补的是**卡片层**。2026-11-26 起改用原生内容区那层 `LayerOnMicaBaseAltFillColorDefault`（WinUI 1.8 `generic.xaml`：浅色 `#B3FFFFFF`（α 0.702）、深色 `#733A3A3A`（α 0.451）），比卡片层更淡；**新主色尚未与原生窗并排实测**（交付时没有 Windows 桌面会话）。要点：
+反推：白覆盖 α≈0.047–0.049，正是 `LayerFillColorDefault`（浅色 `#80FFFFFF`、深色 `#4C3A3A3A`，实测 `#4C3A3A3A`：0.298×58+0.702×30=38.4 对上实测 38–39）——所以当初补的是**卡片层**。2026-11-26 起改用原生内容区那层 `LayerOnMicaBaseAltFillColorDefault`（WinUI 1.8 `generic.xaml`：浅色 `#B3FFFFFF`（α 0.702）、深色 `#733A3A3A`（α 0.451）），比卡片层更淡。
+
+**2026-11-26 已并排实测**（同一矩形 (0,496) 436×896，`CopyFromScreen` 抓整屏再裁切；桌布是 Wallpaper Engine 动态桌布，所以成对抓图间隔 ≤1 s，只比同一对）：
+
+| | 主色（全图众数） |
+|---|---|
+| 详情浮窗（树内 `LayerOnMicaBaseAlt` 层 + Mica） | `#2A2C2E`／`#2A2C2F`（RGB 42,44,46／42,44,47，占 48%） |
+| 同矩形原生设置窗 | `#292B2F`～`#292B32`（RGB 41,43,47～41,43,50） |
+| 差 | +1/+1/−1，肉眼不可分 |
+
+5 对连续帧复现同一结果。两个方法上的坑：① 别用「平坦块均值」横向对比——设置窗的平坦块里混了导航栏与卡片色，众数才是内容区底色；② `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT)` 对 WinUI 3 窗返回**纯黑**（436×896 全 0），只能 `CopyFromScreen` 抓合成结果。左栏逐行亮度最大跳变 ≤1 级 ⇒ 内容区被这层铺满、两行之间没有亮缝；标题带不盖层，实测 40.5,42.5,46.6，比内容区暗约 1.5 级（裸 Mica 低于叠层）。要点：
 
 - **层必须在视觉树里**：`{ThemeResource …}` 只有在树内才会按 `RequestedTheme`/`ActualTheme` 解析并随主题切换更新；树外用 `XamlReader` 解析出来的是**静态快照**，主题一换就不跟。做法是每次重建新造一个 `<Border Background="{ThemeResource LayerOnMicaBaseAltFillColorDefaultBrush}"/>` 放在根 Grid 的 index 0（Z 序在所有内容之下），钉选带与顶部标题区**不盖**这一层，让纯 Mica 透出。
 - **别用「取样 sd=0 ⇒ 没材质」下结论**：暗部桌布本来就接近均匀。可靠判据是「强制浅色主题后主色变亮」和「根涂 Lime 后整窗纯绿」（XAML 上屏链路自证）。
