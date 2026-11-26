@@ -64,6 +64,25 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
   </PropertyGroup>
 
+  <!-- GC knobs, added for the RAM investigation (docs/memory-measurement.md). This app is an
+       idle taskbar monitor: its cost is resident memory, not throughput. The concurrent
+       workstation GC keeps a background collector plus its bookkeeping alive for the whole
+       session, and tiered PGO parks profile-instrumented code in the code heap — both buy
+       throughput this process never needs. Neither changes behaviour, only the GC's strategy. -->
+  <PropertyGroup>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <TieredPGO>false</TieredPGO>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- How hard the GC works to hand heap pages back to the OS before growing again:
+         0 = the default, 9 = maximum conservation at maximum CPU cost. 5 is a value to
+         MEASURE, not a proven win — the comparison table in docs/memory-measurement.md is
+         what decides whether it stays. Writes into FluentMonitor.runtimeconfig.json, which
+         must therefore stay next to the exe in the published folder. -->
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />
+  </ItemGroup>
+
   <ItemGroup>
     <!-- WinUI 3 (Microsoft.UI.Xaml) — the real thing: rounded/acrylic flyouts, the Windows 11
          control styles, system theme and animations. It only exists in the Windows App SDK and
