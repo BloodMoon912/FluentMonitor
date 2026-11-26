@@ -216,7 +216,11 @@ namespace FluentMonitor
                 // Collect the throwaway page trees, but keep the warmed JIT/style/render
                 // pages resident — see ScheduleIdleTrim / SystemInfo.TrimMemory.
                 SystemInfo.TrimMemory();
+                Logger.MemorySnapshot("预热完成");
             }), System.Windows.Threading.DispatcherPriority.Background);
+
+            // The memory trace's baseline: everything startup built, before any user surface.
+            Logger.MemorySnapshot("启动完成");
         }
 
         protected override void OnExit(ExitEventArgs e)
@@ -1263,8 +1267,10 @@ namespace FluentMonitor
                     {
                         _settings = null;
                         ScheduleIdleTrim();
+                        Logger.MemorySnapshot("设置窗口关闭");
                     });
                 Logger.Info("设置窗口：已显示 hwnd=0x" + _settings.Hwnd.ToInt64().ToString("X"));
+                Logger.MemorySnapshot("设置窗口打开");
             }
             catch (Exception ex)
             {

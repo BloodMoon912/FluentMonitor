@@ -185,6 +185,121 @@ namespace FluentMonitor
         private const int TrimMinIntervalMs = 30000;
         private static long _lastTrimTick;
 
+        // ---------- this process's memory (the memory trace, docs/memory-measurement.md) ----------
+        // Three numbers, three sources, because no single API reports all of them:
+        //   * private working set  — SYSTEM_PROCESS_INFORMATION.WorkingSetPrivateSize (the same walk
+        //     the RAM page uses; this is Task Manager's Memory column);
+        //   * working set          — PROCESS_MEMORY_COUNTERS.WorkingSetSize (private + shareable);
+        //   * private bytes        — PROCESS_MEMORY_COUNTERS_EX.PrivateUsage (VMMap's "Private").
+        // Only the debug memory trace calls these — at UI event points and only with
+        // memory-trace.flag present — so a whole SystemProcessInformation walk is affordable here.
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct PROCESS_MEMORY_COUNTERS_EX
+        {
+            public uint cb;
+            public uint PageFaultCount;
+            public UIntPtr PeakWorkingSetSize;
+            public UIntPtr WorkingSetSize;
+            public UIntPtr QuotaPeakPagedPoolUsage;
+            public UIntPtr QuotaPagedPoolUsage;
+            public UIntPtr QuotaPeakNonPagedPoolUsage;
+            public UIntPtr QuotaNonPagedPoolUsage;
+            public UIntPtr PagefileUsage;
+            public UIntPtr PeakPagefileUsage;
+            public UIntPtr PrivateUsage;
+        }
+
+        [DllImport("kernel32.dll")]
+        internal static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool K32GetProcessMemoryInfo(
+            IntPtr hProcess,
+            out PROCESS_MEMORY_COUNTERS_EX counters,
+            uint cb);
+
+        /// <summary>This process's total working set and private bytes. False when the API refuses
+        /// — the caller logs "n/a" rather than a zero that looks like a measurement.</summary>
+        internal static bool TryProcessMemory(out long workingSet, out long privateBytes)
+        {
+            workingSet = 0;
+            privateBytes = 0;
+            try
+            {
+                if (!K32GetProcessMemoryInfo(
+                        GetCurrentProcess(),
+                        out PROCESS_MEMORY_COUNTERS_EX counters,
+                        (uint)Marshal.SizeOf<PROCESS_MEMORY_COUNTERS_EX>()))
+                {
+                    return false;
+                }
+
+                workingSet = (long)(ulong)counters.WorkingSetSize;
+                privateBytes = (long)(ulong)counters.PrivateUsage;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>This process's private working set, or false when the walk fails.</summary>
+        internal static bool TryPrivateWorkingSet(out long bytes)
+        {
+            bytes = 0;
+            uint pid = (uint)Environment.ProcessId;
+            int size = 1 << 20;
+            IntPtr buf = IntPtr.Zero;
+            try
+            {
+                for (int attempt = 0; attempt < 6; attempt++)
+                {
+                    buf = Marshal.AllocHGlobal(size);
+                    int status = NtQuerySystemInformation(
+                        SYSTEM_PROCESS_INFORMATION_CLASS, buf, (uint)size, out uint returned);
+
+                    if (status == STATUS_SUCCESS)
+                    {
+                        int stride = Marshal.SizeOf<SYSTEM_PROCESS_INFORMATION>();
+                        long p = buf.ToInt64();
+                        long end = p + ((int)returned > 0 ? returned : size);
+                        while (p + stride <= end)
+                        {
+                            var spi = Marshal.PtrToStructure<SYSTEM_PROCESS_INFORMATION>((IntPtr)p);
+                            if (spi.UniqueProcessId != IntPtr.Zero
+                                && (uint)spi.UniqueProcessId.ToInt64() == pid)
+                            {
+                                bytes = spi.WorkingSetPrivateSize;
+                                return bytes > 0;
+                            }
+
+                            if (spi.NextEntryOffset == 0) break;
+                            p += spi.NextEntryOffset;
+                        }
+
+                        return false;
+                    }
+
+                    Marshal.FreeHGlobal(buf);
+                    buf = IntPtr.Zero;
+                    if (status != STATUS_INFO_LENGTH_MISMATCH) return false;
+                    size <<= 1;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.WarnOnce("mem-self-walk", "查询自身私人工作集失败", ex);
+            }
+            finally
+            {
+                if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
+            }
+
+            return false;
+        }
+
         internal const uint SYSTEM_PROCESSOR_PERFORMANCE_INFO_CLASS = 8;
         internal const uint SYSTEM_PROCESS_INFORMATION_CLASS = 5; // SystemProcessInformation (Task Manager's process list)
         internal const uint SYSTEM_PERFORMANCE_INFO_CLASS = 2;    // SystemPerformanceInformation — paged/non-paged pool + compressed (page counts; same source as Task Manager's memory panel)

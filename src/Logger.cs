@@ -34,6 +34,7 @@ namespace FluentMonitor
         private static string _dir;              // null = no usable log dir (read-only install)
         private static DateTime _fileDate;
         private static int _failures;
+        private static bool? _memoryTrace;   // null = not looked up yet
 
         /// <summary>
         /// Locate/create the log dir and prune old files. Called once from App's static
@@ -82,6 +83,83 @@ namespace FluentMonitor
         {
             lock (_sync) { if (!_onceKeys.Add(key)) return; }
             Write("WARN", msg, ex);
+        }
+
+        /// <summary>
+        /// Whether the debug memory trace is on: the empty file <c>memory-trace.flag</c> next to the
+        /// exe. A file, not an environment variable or a settings entry, because the elevated
+        /// relaunch does not carry the unelevated parent's environment (gotchas §63) and this must
+        /// never show up as a user-facing option. Looked up once; a missing file is the normal state
+        /// and the whole trace then costs one cached bool per event point.
+        /// </summary>
+        internal static bool MemoryTraceEnabled
+        {
+            get
+            {
+                if (_memoryTrace.HasValue) return _memoryTrace.Value;
+                bool on = false;
+                try { on = File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "memory-trace.flag")); }
+                catch { }
+                _memoryTrace = on;
+                return on;
+            }
+        }
+
+        /// <summary>
+        /// One memory snapshot at a named UI event (startup done, prewarm done, detail popup
+        /// opened/closed, settings opened/closed) — the event log's side of
+        /// <c>docs/memory-measurement.md</c>. Off unless <see cref="MemoryTraceEnabled"/>, so a
+        /// release build without the flag pays nothing beyond one cached bool.
+        ///
+        /// <para>Everything is on ONE line so a run can be diffed against another without VMMap:
+        /// private working set (Task Manager's Memory column), total working set, private bytes
+        /// (VMMap's Private), the managed heap and its generations, GC counts and the assembly
+        /// count (Costura loads embedded assemblies through Assembly.Load(byte[]), which shows up
+        /// here and, if it lands in private memory, in Private Bytes).</para>
+        /// </summary>
+        internal static void MemorySnapshot(string tag)
+        {
+            if (!MemoryTraceEnabled) return;
+            try
+            {
+                var sb = new StringBuilder(320);
+                sb.Append("内存快照 [").Append(tag).Append("] 私人工作集=");
+                sb.Append(SystemInfo.TryPrivateWorkingSet(out long privateWorkingSet) ? Mb(privateWorkingSet) : "n/a");
+
+                sb.Append("、工作集=");
+                sb.Append(SystemInfo.TryProcessMemory(out long workingSet, out long privateBytes) ? Mb(workingSet) : "n/a");
+
+                sb.Append("、Private Bytes=");
+                sb.Append(privateBytes > 0 ? Mb(privateBytes) : "n/a");
+
+                sb.Append("、托管堆(GetTotalMemory)=").Append(Mb(GC.GetTotalMemory(false)));
+
+                GCMemoryInfo info = GC.GetGCMemoryInfo();
+                sb.Append("、托管已提交=").Append(Mb(info.TotalCommittedBytes));
+
+                string[] generations = { "Gen0", "Gen1", "Gen2", "LOH", "POH" };
+                sb.Append("、各代(SizeAfter)=");
+                for (int i = 0; i < info.GenerationInfo.Length && i < generations.Length; i++)
+                {
+                    if (i > 0) sb.Append('/');
+                    sb.Append(generations[i]).Append(' ').Append(Mb(info.GenerationInfo[i].SizeAfterBytes));
+                }
+
+                sb.Append("、GC 次数(0/1/2)=").Append(GC.CollectionCount(0))
+                  .Append('/').Append(GC.CollectionCount(1))
+                  .Append('/').Append(GC.CollectionCount(2));
+                sb.Append("、已载入组件=").Append(AppDomain.CurrentDomain.GetAssemblies().Length);
+                Write("DEBUG", sb.ToString(), null);
+            }
+            catch (Exception ex)
+            {
+                WarnOnce("memory-snapshot", "内存快照写入失败", ex);
+            }
+        }
+
+        private static string Mb(long bytes)
+        {
+            return (bytes / 1048576.0).ToString("F1", CultureInfo.InvariantCulture) + "MB";
         }
 
         private static void Write(string level, string msg, Exception ex)

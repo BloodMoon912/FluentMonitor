@@ -154,6 +154,10 @@ namespace FluentMonitor.UI.SystemUi
                 return;
             }
 
+            // The memory trace (§Task B) only counts a real open; a column switch re-targets the
+            // window that is already up.
+            bool wasOpen = IsOpen;
+
             try
             {
                 EnsureHost();
@@ -187,6 +191,11 @@ namespace FluentMonitor.UI.SystemUi
                 StartTimer();
                 Refresh();
                 PlayEntrance();
+
+                if (!wasOpen)
+                {
+                    Logger.MemorySnapshot("详情浮窗打开");
+                }
             }
             catch (Exception ex)
             {
@@ -364,6 +373,8 @@ namespace FluentMonitor.UI.SystemUi
                 Logger.Warn("关闭详情窗口失败", ex);
                 MarkClosed();
             }
+
+            Logger.MemorySnapshot("详情浮窗关闭");
         }
 
         /// <summary>Warm the WinUI stack and the five page trees so the first click is not the
