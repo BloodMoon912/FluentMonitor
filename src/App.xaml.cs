@@ -212,7 +212,15 @@ namespace FluentMonitor
                 // dialog on a graceful exit). Skip when stopping; Prewarm itself also
                 // never throws (it is a pure optimization).
                 if (_stopping) return;
+                // Measured either side of the warm-up so the "defer Prewarm" proposal can be
+                // argued with numbers: 预热前 is everything startup built, 预热后 differs only by
+                // the warm-up in front of it.
+                Logger.MemorySnapshot("预热前");
+                var prewarmWatch = System.Diagnostics.Stopwatch.StartNew();
                 new UI.SystemUi.DetailWindowUi(null, _sampling).Prewarm();
+                prewarmWatch.Stop();
+                Logger.Info($"预热耗时：{prewarmWatch.Elapsed.TotalMilliseconds:F1}ms（WinUI core + 控制项样式 + 五个页面树）");
+                Logger.MemorySnapshot("预热后");
                 // Collect the throwaway page trees, but keep the warmed JIT/style/render
                 // pages resident — see ScheduleIdleTrim / SystemInfo.TrimMemory.
                 SystemInfo.TrimMemory();
