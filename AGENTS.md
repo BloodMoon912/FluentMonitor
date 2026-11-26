@@ -155,7 +155,7 @@ statement is a comment at the code site named there. Companions:
 50. **工作列欄寬 = 量測文字，不是常數** — `GroupWidths` 只是 floor；儲備最寬值（`100%`/`212°F`/`999.9 MB/s`）而非即時值，量完由 tick resize、視窗寬取 ceil；同一裝置的使用率+溫度合成一個圖磚（一個標題、兩列數值、整欄可按、不畫中線，gotchas §50–51）。
 52. **动效跟随 Windows「动画效果」** — 三个入场（右键菜单/设置换页/详情浮窗）都过 `Motion` 的 `SystemEffects.AnimationsEnabled` 闸门；基础值=终态 + `FillBehavior.Stop`，绝不抢调用方的 RenderTransform（gotchas §52）。
 53. **WinUI 3 表面有三件套** — `IXamlMetadataProvider` + `WindowsXamlManager.InitializeForCurrentThread()` + `XamlControlsResources` 缺一就是「无样式的方块」；设置必须是真 WinUI `Window`（WPF 窗挡 Mica）；菜单要自装 light-dismiss（gotchas §53）。
-54. **详情浮窗＝真 WinUI `Window`（`DetailWindowHost`）** — 树建一次、每 tick 只改 `Text`；`Activate()`+`ForceForeground()` 之后才设边框，且保留边框（gotchas §54、§65）。
+54. **详情浮窗＝真 WinUI `Window`（`DetailWindowHost`）** — 每 tick 只改 `Text`；`Activate()`+`ForceForeground()` 之后才设边框，且保留边框（gotchas §54、§65）。
 55. **`read` 只回 ~978 行** — 别整读再整写（截断后 CS1513）；只做字串替换或分段拼回；已毁就从源码 zip 取档重套改动（gotchas §55）。
 56. **岛内 flyout 三坑** — 锚点 `IsLoaded` 恒 false、未就绪 `ShowAt` 静默 no-op、`constrain=false` 在岛内等于不显示（gotchas §56）。
 57. **材质＝`MicaSurface` + 树内一层** — 根恒 `Transparent`，最底层铺材质层画刷（无材质换不透明系统画刷），树内才跟主题、只盖内容区；别树外解析/写死色码/`RemoveWindowBorder`（§57、§64）。
