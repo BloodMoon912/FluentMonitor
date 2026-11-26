@@ -1691,9 +1691,13 @@ dotnet publish FluentMonitor.csproj -c Release -r win-x64 --self-contained false
 
 **适用**：`src/UI/SystemUi/DetailWindowHost.cs`（`AttachMaterial`/`DetachMaterial`）、`src/UI/SystemUi/DetailInteractions.cs`（`DetailProcessIconBridge`）、`src/UI/Common/ProcessIconCache.cs`。
 
-详情浮窗是**一个窗、重新定位**，所以隐藏之后 XAML 树、`MicaSurface` 与 `MicaController` 全都还活着：已附着的 controller 仍持有合成目标、D3D 设备与自己的表面，而这个窗一天里绝大多数时间都是隐藏的。
+详情浮窗**每次打开都新建一扇窗**（`src/App.xaml.cs` 的 `ToggleDetail` 里 `_detail = new UI.SystemUi.DetailWindowUi(source, _sampling)`），所以「隐藏」本身不省内存：隐藏之后 XAML 树、`MicaSurface` 与 `MicaController` 全都还活着，已附着的 controller 仍持有合成目标、D3D 设备与自己的表面。
+
+2026-11-26 实测（`docs/memory-measurement.md` §8，单机 n=2）：30 次开合在私人工作集上留下 **+72…+104 MB**（约 2.5 MB/次），当天日志里 62 次打开对应 **62 个不同的 `hwnd`**（`ApplyMaterialFrame` 只在 `EnsureCreated` 里调用，所以每扇都是新窗），而当时没有任何代码调 `DetailWindowUi.Dispose()`——`Close()` 只是 `_host.Hide()`。
 
 - **`Hide()` 里 `DetachMaterial()`：先退订 `PaintedChanged`，再 `SystemBackdrop = null`。** 顺序不能反——先把 backdrop 置 null 会经 `OnTargetDisconnected` 报 `Painted=false`，宿主于是把树内那层切成不透明 fallback，下次打开就要先闪一帧平底色才回到 Mica。`Show()` 在显示前 `AttachMaterial()` 挂一个新的 `MicaSurface`（`ThemeSource` 仍指向同一个根元素），所以第一帧就有材质；万一挂失败，`OnMaterialChanged` 会把层切成不透明兜底。`Dispose()` 走同一条路径，controller 只释放一次。
+
+**`Close()` 现在是 `Dispose()`（`c6ce1cf`）。** 关窗就把 WinUI 窗销毁：下一次点击本来就要重建 `DetailWindowUi`，留着那扇隐藏的窗只换来泄漏。同一套量测里，这把「详情1次 → 详情30次」的增量从 +72…+104 MB 压到 **+17 / +19 MB**，末端从 264 MB 降到 **192 MB**；残余约 0.6 MB/次还没定位（页面树 / 图标位图 / 离屏表面）。
 - **图示快取**：`DetailProcessIconBridge.s_winUiIcons` 与 `ProcessIconCache._byPath` 都以 exe 路径为键、原本无上限。现在各是 **64 笔 LRU**（`LinkedList` 记最近使用，`TrimToLimit` 淘汰最旧），且在详情浮窗 `Close()` 时清掉 WinUI 那一份——PNG 还在临时目录里，重开只是重新解码，不必再跑 shell 抽取。淘汰一个条目的代价＝它本来也要付的那一次抽取。
 - **量测**：`docs/memory-measurement.md`（`memory-trace.flag` 开关、VMMap/`dotnet-counters`/`dotnet-gcdump` 流程、对照表）；GC 设定的落点见 §20。**没有在 Windows 上实测过任何 MB 数**，别把「上限 64」当成「已经省了多少」。
 

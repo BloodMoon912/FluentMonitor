@@ -164,7 +164,7 @@ statement is a comment at the code site named there. Companions:
 60. **详情窗主题与材质同源** — 材质读根元素 `ActualTheme`，`RequestedTheme` 用 `FluentStyle.IsLight`（§67）。
 61. **选单 light-dismiss 看 `PopupWindowSiteBridge` HWND**，`ShowAt` 按 `IsOpen` 重试 40ms×8（§59）；悬浮坐标用 `MonitorFromPoint(DEFAULTTONULL)` 校验（§60）。
 62. **`dotnet build` 会假成功** — 一律 `-t:Rebuild` 且先停 app，再核 dll mtime/内含字符串；runas 不继承环境变量；WinUI 全黑先杀 `dwm`（§62–63、§61）。
-71. **详情窗隐藏即释放材质；图示快取有上限**（§71）。
+71. **详情窗关闭即销窗、隐藏即释材质；图示有上限**（§71）。
 
 **UI / theme / settings**
 
