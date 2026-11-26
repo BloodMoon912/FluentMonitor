@@ -19,19 +19,11 @@
 直接執行 `FluentMonitor.exe`。
 
 - 壓縮檔約 **21 MiB**，解壓後約 **22 MiB**（**17 個檔案**）。
-- 這是**框架相依版**：不含 .NET 與 Windows App SDK 執行時，需要電腦上先有
-  [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)（x64）與
-  [Windows App Runtime 1.8](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads)
-  （下載 `windowsappruntimeinstall-x64.exe` 安裝即可）。兩者都缺時程式不會啟動。
+- 需要先安裝 [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)（x64）與
+  [Windows App Runtime 1.8](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads)。
 - 程式執行時會自行提權（行程網路資料來自 SRUM、磁碟讀寫來自效能計數器，都需要管理員權限）：
   第一次啟動會詢問一次，同意後記在程式資料夾的 `settings.yaml`。
 - 要移除程式：結束它，然後刪掉整個資料夾即可，登錄檔不留東西。
-
-> **為什麼只有 17 個檔案？** 執行時交給系統：.NET 8 與 Windows App SDK 由上面兩個執行時提供，
-> 程式資料夾只放 `FluentMonitor.exe`／`FluentMonitor.dll`（第三方套件如 LibreHardwareMonitor、
-> WebView2 已用 Costura 內嵌進 dll）、`FluentMonitor.pri` 與幾個 bootstrap／loader。
-> 若你的環境不能安裝執行時，可自行改成自帶版：`dotnet publish -r win-x64 --self-contained true`
-> 再加 `-p:WindowsAppSDKSelfContained=true`，代價是 241 MiB、399 個檔案。
 
 ## 畫面
 

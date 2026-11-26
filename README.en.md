@@ -20,21 +20,12 @@ The only distribution is the **portable** build: download `FluentMonitor-26.11.1
 extract it anywhere (say `D:\Apps\FluentMonitor`) and run `FluentMonitor.exe`.
 
 - The archive is about **21 MiB**; extracted it is about **22 MiB** in **17 files**.
-- This is a **framework-dependent** build: the .NET 8 and Windows App SDK runtimes are not included.
-  The machine needs [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) (x64)
-  and [Windows App Runtime 1.8](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads)
-  (run `windowsappruntimeinstall-x64.exe`). Without them the app does not start.
+- Requires [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) (x64) and
+  [Windows App Runtime 1.8](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads).
 - The app elevates itself at run time (process network data comes from SRUM and disk throughput from
   the performance counters; both need administrator rights). The first launch asks once and records
   the consent in `settings.yaml` next to the executable.
 - To remove it, quit the app and delete the folder; it leaves nothing in the registry.
-
-> **Why only 17 files?** The runtimes live in the system: .NET 8 and Windows App SDK come from the two
-> runtimes above, so the app folder only holds `FluentMonitor.exe` / `FluentMonitor.dll` (third-party
-> assemblies such as LibreHardwareMonitor and WebView2 are already embedded into the dll by Costura),
-> `FluentMonitor.pri` and a few bootstrap/loader files. If a target machine cannot install the runtimes,
-> publish the self-contained variant instead: `dotnet publish -r win-x64 --self-contained true`
-> plus `-p:WindowsAppSDKSelfContained=true` — at the cost of 241 MiB in 399 files.
 
 ## Screenshots
 
