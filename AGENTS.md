@@ -149,7 +149,7 @@ statement is a comment at the code site named there. Companions:
 17. **Memory breakdown = `GlobalMemoryStatusEx` + NTQSI class-2/class-80**, not `GetPerformanceInfo`.
 18. **Charts are hand-drawn WPF** — hover = `HitTest` + a real `Popup`.
 19. **Scroll stack** — `Style="{DynamicResource {x:Type ScrollViewer}}"` on every scroller, or it silently falls back to the Aero bar.
-20. **Idle GC at event points only** — no timer/burst, `WaitForPendingFinalizers`, or working-set trim (`TrimMemory`: 30 s limit, one plain `GC.Collect`).
+20. **Idle GC at event points only** — no timer/burst, `WaitForPendingFinalizers`, or working-set trim (`TrimMemory`: 30 s limit, one plain `GC.Collect`); GC knobs live in `runtimeconfig.json`.
 21. **开机自启动 = a logon scheduled task, never the Run key** (XML-registered, not schtasks switches).
 49. **CPU 温度感測包按需載入** — LHM 型別只允許出現在 `Sampling/Sensors/LhmWorker.cs`；別處引用（或放進欄位初始/啟動路徑）就會在啟動時解析內嵌組件，按需設計歸零（gotchas §49）。
 50. **工作列欄寬 = 量測文字，不是常數** — `GroupWidths` 只是 floor；儲備最寬值（`100%`/`212°F`/`999.9 MB/s`）而非即時值，量完由 tick resize、視窗寬取 ceil；同一裝置的使用率+溫度合成一個圖磚（一個標題、兩列數值、整欄可按、不畫中線，gotchas §50–51）。
@@ -163,7 +163,8 @@ statement is a comment at the code site named there. Companions:
 59. **同一个控件不能换父再 Add** — `UIElementCollection.Add` 抛 `0x800F1000`，浮窗换页会自杀；每页新建实例（§66）。
 60. **详情窗主题与材质同源** — 材质读根元素 `ActualTheme`，`RequestedTheme` 用 `FluentStyle.IsLight`（§67）。
 61. **选单 light-dismiss 看 `PopupWindowSiteBridge` HWND**，`ShowAt` 按 `IsOpen` 重试 40ms×8（§59）；悬浮坐标用 `MonitorFromPoint(DEFAULTTONULL)` 校验（§60）。
-62. **`dotnet build` 会假成功** — 一律 `-t:Rebuild` 且先停 app，再核 dll mtime/内含字符串；runas 不继承环境变量；WinUI 全黑先杀 `dwm`（§62–63、§61）。
+62. **`dotnet build` 会假成功** — 一律 `-t:Rebuild` 且先停 app，再核 dll mtime/内含字符串；runas 不继承环境变量；WinUI 全黑先杀 `dwm`（§62–63、§61）。
+71. **详情窗隐藏即释放材质；图示快取有上限**（§71）。
 
 **UI / theme / settings**
 

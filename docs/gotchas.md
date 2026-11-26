@@ -331,7 +331,7 @@ the finalizer thread, in its own time, exactly as during normal operation. (The 
 of that night was the leaked SRUM registration behind the same trigger — §15 — but this is
 the same "don't force finalization under a live drawer" rule.)
 
-**GC 设定随 `runtimeconfig.json` 走（2026-11-26）。** 内存优先的三项来自 `FluentMonitor.csproj`：`ConcurrentGarbageCollection=false`、`TieredPGO=false`、`RuntimeHostConfigurationOption System.GC.ConserveMemory=5`；MSBuild 把它们写进 `FluentMonitor.runtimeconfig.json`，所以发布目录**必须**带着这个文件（§70 那 17 个文件之一），漏带就静默退回默认值。`ConserveMemory=5` 只是起点，要实测（流程与对照表见 `docs/memory-measurement.md`）。除错用的量测开关是 exe 旁的 `memory-trace.flag` 文件（不是环境变量，理由同 §63），开启后 `Logger.MemorySnapshot(tag)` 在启动/预热/详情开合/设置窗开合处各记一行。**工作集修剪仍然禁止**——这条不因为「要省 RAM」而改变。
+**GC 设定随 `runtimeconfig.json` 走（2026-11-26）。** 内存优先的三项来自 `FluentMonitor.csproj`：`ConcurrentGarbageCollection=false`、`TieredPGO=false`、`RuntimeHostConfigurationOption System.GC.ConserveMemory=5`；MSBuild 把它们写进 `FluentMonitor.runtimeconfig.json`，所以发布目录**必须**带着这个文件（§70 那 17 个文件之一），漏带就静默退回默认值。`ConserveMemory=5` 只是起点，要实测（流程与对照表见 `docs/memory-measurement.md`）。除错用的量测开关是 exe 旁的 `memory-trace.flag` 文件（不是环境变量，理由同 §63），开启后 `Logger.MemorySnapshot(tag)` 在启动完成/预热完成/详情浮窗开合/设置窗开合处各记一行。**工作集修剪仍然禁止**——这条不因为「要省 RAM」而改变。
 
 ## 21. 开机自启动 = a Task Scheduler logon task, never the Run key
 
@@ -1686,3 +1686,14 @@ dotnet publish FluentMonitor.csproj -c Release -r win-x64 --self-contained false
 於是 `src/History/` 與 `src/UI/History/` 一起被排除，建置出現
 `error CS0246: 找不到類型或命名空間名稱 'HistoryStore'`（三處）。搬完要對照
 `find <old>/src -type f | wc -l` 與新目錄的檔案數；兩邊不同就是被 /XD 吃了。
+
+## 71. 详情浮窗隐藏即释放材质；两份进程图示快取要有上限
+
+**适用**：`src/UI/SystemUi/DetailWindowHost.cs`（`AttachMaterial`/`DetachMaterial`）、`src/UI/SystemUi/DetailInteractions.cs`（`DetailProcessIconBridge`）、`src/UI/Common/ProcessIconCache.cs`。
+
+详情浮窗是**一个窗、重新定位**，所以隐藏之后 XAML 树、`MicaSurface` 与 `MicaController` 全都还活着：已附着的 controller 仍持有合成目标、D3D 设备与自己的表面，而这个窗一天里绝大多数时间都是隐藏的。
+
+- **`Hide()` 里 `DetachMaterial()`：先退订 `PaintedChanged`，再 `SystemBackdrop = null`。** 顺序不能反——先把 backdrop 置 null 会经 `OnTargetDisconnected` 报 `Painted=false`，宿主于是把树内那层切成不透明 fallback，下次打开就要先闪一帧平底色才回到 Mica。`Show()` 在显示前 `AttachMaterial()` 挂一个新的 `MicaSurface`（`ThemeSource` 仍指向同一个根元素），所以第一帧就有材质；万一挂失败，`OnMaterialChanged` 会把层切成不透明兜底。`Dispose()` 走同一条路径，controller 只释放一次。
+- **图示快取**：`DetailProcessIconBridge.s_winUiIcons` 与 `ProcessIconCache._byPath` 都以 exe 路径为键、原本无上限。现在各是 **64 笔 LRU**（`LinkedList` 记最近使用，`TrimToLimit` 淘汰最旧），且在详情浮窗 `Close()` 时清掉 WinUI 那一份——PNG 还在临时目录里，重开只是重新解码，不必再跑 shell 抽取。淘汰一个条目的代价＝它本来也要付的那一次抽取。
+- **量测**：`docs/memory-measurement.md`（`memory-trace.flag` 开关、VMMap/`dotnet-counters`/`dotnet-gcdump` 流程、对照表）；GC 设定的落点见 §20。**没有在 Windows 上实测过任何 MB 数**，别把「上限 64」当成「已经省了多少」。
+
