@@ -60,6 +60,16 @@ if (-not $isAdmin) {
 $flag = Join-Path $exeDir 'memory-bench.flag'
 $sentinel = Join-Path $exeDir 'shutdown.sentinel'
 $logDir = Join-Path $exeDir 'logs'
+
+# A missing settings.yaml makes the app a new install, and a new install blocks startup on the
+# first-run guide until it is dismissed (two minutes of dialog, and the bench has not started yet).
+# Seed the two answers the bench needs instead of waiting for a timeout; an existing file is never
+# touched, so a real profile next to the exe keeps its own settings.
+$settings = Join-Path $exeDir 'settings.yaml'
+if (-not (Test-Path -LiteralPath $settings)) {
+    "startupGuideCompleted: true`nelevationConsent: true`n" | Set-Content -LiteralPath $settings -Encoding UTF8 -NoNewline
+    Write-Host 'created settings.yaml (startup guide answered, elevation consent recorded) so the run does not wait on the guide'
+}
 $summary = Join-Path $OutputDir ($Label + '-summary.txt')
 
 "# label=$Label runs=$Count exe=$ExePath started=" + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') | Set-Content -LiteralPath $summary -Encoding UTF8
@@ -126,9 +136,18 @@ for ($i = 1; $i -le $Count; $i++) {
         $dest = Join-Path $OutputDir ('{0}-run{1}.csv' -f $Label, $i)
         Copy-Item -LiteralPath $fresh[0].FullName -Destination $dest -Force
         $rows = (Get-Content -LiteralPath $dest).Count - 1
-        $line = ('run {0}: ok  seconds={1:F1}  csv={2}  rows={3}' -f $i, $watch.Elapsed.TotalSeconds, (Split-Path -Leaf $dest), $rows)
-        Write-Host $line
-        Add-Content -LiteralPath $summary -Value $line -Encoding UTF8
+        if ($rows -lt 6) {
+            # A complete sequence writes 7 snapshot rows. Fewer means the app died (or was killed)
+            # before the sequence finished, and such a CSV must never be averaged with a real run.
+            $line = ('run {0}: FAILED  seconds={1:F1}  csv={2}  rows={3} (a complete run writes 7 rows)' -f $i, $watch.Elapsed.TotalSeconds, (Split-Path -Leaf $dest), $rows)
+            Write-Host $line
+            Add-Content -LiteralPath $summary -Value $line -Encoding UTF8
+            $failed = $true
+        } else {
+            $line = ('run {0}: ok  seconds={1:F1}  csv={2}  rows={3}' -f $i, $watch.Elapsed.TotalSeconds, (Split-Path -Leaf $dest), $rows)
+            Write-Host $line
+            Add-Content -LiteralPath $summary -Value $line -Encoding UTF8
+        }
     } else {
         $line = ('run {0}: FAILED  seconds={1:F1}  new_csv_files={2}  exited={3}' -f $i, $watch.Elapsed.TotalSeconds, $fresh.Count, $exited)
         Write-Host $line
