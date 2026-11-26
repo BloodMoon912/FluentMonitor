@@ -39,6 +39,7 @@ namespace FluentMonitor.UI.SystemUi
         private bool _borderless;
         private bool _disposed;
         private MicaSurface _surface;
+        private FrameworkElement _content;
 
         internal IntPtr Hwnd => _hwnd;
 
@@ -82,29 +83,13 @@ namespace FluentMonitor.UI.SystemUi
                 Logger.WarnOnce("detail-content", "详情浮窗设置内容失败", ex);
             }
 
+            _content = content;
+
             // The backdrop is created here, but the material's state is NOT decided here: setting
             // SystemBackdrop only schedules the attach, and OnTargetConnected runs later (possibly
             // never). HasMaterial starts as false and every real transition is reported through
             // MaterialChanged, which is what the caller repaints on.
-            _surface = new MicaSurface();
-
-            // The controller's theme comes from the tree it paints behind, not from the process-wide
-            // flag: a live switch and a per-window RequestedTheme both change ActualTheme only (§67).
-            _surface.ThemeSource = content;
-            _surface.PaintedChanged -= OnSurfacePaintedChanged;
-            _surface.PaintedChanged += OnSurfacePaintedChanged;
-            HasMaterial = false;
-            try
-            {
-                _window.SystemBackdrop = _surface;
-                HasMaterial = _surface.Painted;
-                Logger.Info("详情浮窗：已设置 SystemBackdrop = MicaSurface（材质是否可用由 OnTargetConnected 回报）");
-            }
-            catch (Exception ex)
-            {
-                HasMaterial = false;
-                Logger.WarnOnce("detail-mica", "此系统不支持 Mica 背景，详情浮窗改用不透明 Fluent 表面", ex);
-            }
+            AttachMaterial();
 
             _hwnd = Win32Interop.GetWindowFromWindowId(_window.AppWindow.Id);
             DwmMaterial.ApplyMaterialFrame(_hwnd, FluentStyle.IsLight);
@@ -118,6 +103,66 @@ namespace FluentMonitor.UI.SystemUi
                 _surface != null ? _surface.State : "无"));
         }
 
+        /// <summary>Attach a Mica controller to the window, creating the surface it reports through.
+        /// Only called while the window is meant to be on screen: an attached controller holds a
+        /// compositor target and its own device buffers for as long as it stays attached, and this
+        /// popup spends most of the day hidden.</summary>
+        private void AttachMaterial()
+        {
+            if (_window == null || _disposed || _surface != null)
+            {
+                return;
+            }
+
+            // The controller's theme comes from the tree it paints behind, not from a process-wide
+            // flag: a live switch and a per-window RequestedTheme both change ActualTheme only (§67).
+            _surface = new MicaSurface { ThemeSource = _content };
+            _surface.PaintedChanged += OnSurfacePaintedChanged;
+            HasMaterial = false;
+
+            try
+            {
+                _window.SystemBackdrop = _surface;
+                HasMaterial = _surface.Painted;
+                Logger.Info("详情浮窗：已设置 SystemBackdrop = MicaSurface（材质是否可用由 OnTargetConnected 回报）");
+            }
+            catch (Exception ex)
+            {
+                HasMaterial = false;
+                Logger.WarnOnce("detail-mica", "此系统不支持 Mica 背景，详情浮窗改用不透明 Fluent 表面", ex);
+            }
+        }
+
+        /// <summary>Detach the controller while the window is hidden (SystemBackdrop = null runs
+        /// MicaSurface.OnTargetDisconnected, which disposes the controller). The PaintedChanged
+        /// handler is removed FIRST, so the teardown does not report Painted=false and repaint the
+        /// content of a window nobody can see: the layer in the tree stays as it is, and the next
+        /// attach corrects it if attaching fails where it previously succeeded.</summary>
+        private void DetachMaterial()
+        {
+            if (_surface == null)
+            {
+                return;
+            }
+
+            _surface.PaintedChanged -= OnSurfacePaintedChanged;
+
+            try
+            {
+                if (_window != null)
+                {
+                    _window.SystemBackdrop = null;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.WarnOnce("detail-mica-detach", "释放详情浮窗的 Mica 控制器失败", ex);
+            }
+
+            _surface = null;
+            HasMaterial = false;
+        }
+
         /// <summary>Places the window and shows it (physical pixels). Called on every open and on
         /// every column switch: one window, re-anchored.</summary>
         internal void Show(int left, int top, int widthPx, int heightPx)
@@ -125,6 +170,14 @@ namespace FluentMonitor.UI.SystemUi
             if (_disposed || _window == null || _hwnd == IntPtr.Zero)
             {
                 return;
+            }
+
+            // Re-attach before the window is shown: Hide() released it, and doing it here means the
+            // first composited frame already has the material instead of a frame of fallback colour.
+            // If attaching fails this time, OnMaterialChanged switches the tree to the opaque layer.
+            if (_surface == null)
+            {
+                AttachMaterial();
             }
 
             _suppressDismiss = true;
@@ -309,6 +362,10 @@ namespace FluentMonitor.UI.SystemUi
                 WindowInterop.ShowWindow(_hwnd, WindowInterop.SW_HIDE);
                 _visible = false;
             }
+
+            // Nothing is visible any more: give the compositor target and the controller's buffers back
+            // instead of keeping them for a hidden window. Show() attaches a fresh surface.
+            DetachMaterial();
         }
 
         public void Dispose()
@@ -323,11 +380,7 @@ namespace FluentMonitor.UI.SystemUi
             _dismissTimer?.Stop();
             _dismissTimer = null;
 
-            if (_surface != null)
-            {
-                _surface.PaintedChanged -= OnSurfacePaintedChanged;
-                _surface = null;
-            }
+            DetachMaterial();
 
             var window = _window;
             _window = null;
