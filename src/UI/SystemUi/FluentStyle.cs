@@ -321,59 +321,6 @@ namespace FluentMonitor.UI.SystemUi
                 : new WUXM.SolidColorBrush(Color.FromArgb(0xFF, 0x20, 0x20, 0x20));
         }
 
-        private static bool _layerLogged;
-
-        /// <summary>
-        /// <c>MicaLayer()</c>: the translucent layer a native WinUI window paints on top of Mica.
-        ///
-        /// A root that is fully transparent shows the *bare* material, and bare Mica is measurably
-        /// darker than the window the user compares it with: 2026-11-26, same rectangle on this
-        /// desktop, our popup measured #1E2025 while Windows Settings measured #292B2F (both a
-        /// smooth Mica tint gradient, so the material itself is fine — the layer above it was
-        /// missing). Rather than invent a colour, the brush is resolved from the framework's own
-        /// theme resource, which is what a native app paints there.
-        /// </summary>
-        internal static WUXM.Brush MicaLayer()
-        {
-            EnsureTheme();
-
-            WUXM.Brush brush = null;
-            try
-            {
-                var xaml = "<Grid xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'"
-                    + " RequestedTheme='" + (_light ? "Light" : "Dark") + "'"
-                    + " Background='{ThemeResource LayerFillColorDefaultBrush}'/>";
-                if (XamlReader.Load(xaml) is WUXC.Grid grid)
-                {
-                    brush = grid.Background;
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.WarnOnce("mica-layer", "读取 LayerFillColorDefaultBrush 失败，改用等效常量", ex);
-            }
-
-            if (brush == null)
-            {
-                brush = _light
-                    ? new WUXM.SolidColorBrush(Color.FromArgb(0xB3, 0xFF, 0xFF, 0xFF))
-                    : new WUXM.SolidColorBrush(Color.FromArgb(0x0D, 0xFF, 0xFF, 0xFF));
-            }
-
-            if (!_layerLogged)
-            {
-                _layerLogged = true;
-                var solid = brush as WUXM.SolidColorBrush;
-                Logger.Info("Mica 层：使用 " + (solid != null
-                    ? "#" + solid.Color.A.ToString("X2") + solid.Color.R.ToString("X2")
-                        + solid.Color.G.ToString("X2") + solid.Color.B.ToString("X2")
-                    : brush.GetType().Name)
-                    + "（主题 " + (_light ? "浅色" : "深色") + "）覆盖材质");
-            }
-
-            return brush;
-        }
-
         /// <summary><c>InsetBackground()</c>: the slightly raised strip inside a window (menu bar,
         /// instrument panel) — translucent over Mica, solid without it.</summary>
         internal static WUXM.Brush InsetBackground()

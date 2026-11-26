@@ -69,6 +69,18 @@ namespace FluentMonitor.UI.SystemUi
         private WUXC.StackPanel _pageHost;
         private WUXC.Border _pinBand;
 
+        // The single layer that sits ON the material (gotchas §64, §67). A top-level WinUI window
+        // paints its Mica behind the XAML root, and the system's own content area then puts one
+        // translucent layer on top of it (LayerOnMicaBaseAltFillColorDefault, α 0.702 light /
+        // 0.451 dark). Without that layer the popup reads ~11 levels darker than Windows Settings,
+        // because the material's own base is darker than the composited result. The layer is a real
+        // child of the tree (row 2 only, so the pin band and the header keep the bare material) and
+        // its brush comes from a {ThemeResource}, so it follows the tree's actual theme instead of
+        // being a snapshot resolved outside the tree.
+        private WUXC.Border _surfaceLayer;
+        private bool _surfaceLayerPainted;
+        private bool _surfaceLayerLight;
+
         // The page header stays fixed below the optional 32 DIP pinned caption band.
         private WUXC.StackPanel _headerHost;
         private DispatcherTimer _timer;
@@ -250,6 +262,11 @@ namespace FluentMonitor.UI.SystemUi
                     // went light while the tree stayed dark, i.e. white text on a near-white surface
                     // (2026-11-26 light-theme run: values were unreadable).
                     _root.RequestedTheme = FluentStyle.IsLight ? ElementTheme.Light : ElementTheme.Dark;
+
+                    // The layer bakes its theme into its own XAML, and ActualThemeChanged can arrive
+                    // before the new ActualTheme is readable — so re-pick the layer here as well; the
+                    // idempotence guard makes the second call free.
+                    ApplySurfaceLayer(_host != null && _host.HasMaterial);
                 }
 
                 BuildPage();
@@ -406,7 +423,8 @@ namespace FluentMonitor.UI.SystemUi
         /// <summary>
         /// Builds the popup's surface: a real borderless WinUI 3 window carrying a
         /// MicaBackdrop, with the XAML root
-        /// left transparent so the material is what the user sees. Mica is the platform's material
+        /// left transparent and one translucent content layer inside the tree over it, so the material
+        /// is what the user sees. Mica is the platform's material
         /// for a top-level window; the taskbar menu's acrylic is a different surface and is not
         /// imitated here. Where the system paints no material the same surface falls back to an
         /// opaque Fluent colour (never a screenshot blur, never a hand-tuned alpha).
@@ -428,18 +446,14 @@ namespace FluentMonitor.UI.SystemUi
             _host.EnsureCreated(_root);
             _hwnd = _host.Hwnd;
 
-            // A material is only visible through XAML that paints nothing, so the root gets an
-            // explicit transparent brush (not a null one: the window's own page brush would show
-            // through and read as a flat fill). Without a material the same surface is an opaque
-            // Fluent colour, so the popup is never an imitation of some other surface.
             // Setting SystemBackdrop only *schedules* the material; OnTargetConnected runs later on
-            // the compositor thread and may never run at all. So this paint is the starting guess,
-            // and the host's MaterialChanged is the verdict (2026-11-26 review 3.1).
+            // the compositor thread and may never run at all. So this is the starting guess and the
+            // host's MaterialChanged is the verdict (2026-11-26 review 3.1). The verdict swaps the
+            // content layer's brush; the root itself stays transparent (§64).
             if (_root != null)
             {
-                _root.Background = _host.HasMaterial
-                    ? FluentStyle.MicaLayer()
-                    : FluentStyle.WindowBackground();
+                _root.ActualThemeChanged += OnRootActualThemeChanged;
+                ApplySurfaceLayer(_host.HasMaterial);
             }
 
             _host.MaterialChanged += OnMaterialChanged;
@@ -476,10 +490,10 @@ namespace FluentMonitor.UI.SystemUi
 
             var root = new WUXC.Grid
             {
-                // No fill at all: the flyout presenter behind this tree IS the surface, and painting
-                // one here would cover it with a second, hand-picked colour — the thing that made the
-                // popup look "almost, but not quite" like the menu.
-                Background = null,
+                // Explicitly transparent, not null (§64): the window's own page brush must never show
+                // through, and the translucent layer inserted below is the only thing over the
+                // material — the same two steps the system's own windows use.
+                Background = new WUXM.SolidColorBrush(Colors.Transparent),
                 RequestedTheme = dark ? ElementTheme.Dark : ElementTheme.Light,
             };
             // Row 0 = pinned-only title band, row 1 = page header, row 2 = the page body. Nothing
@@ -489,6 +503,20 @@ namespace FluentMonitor.UI.SystemUi
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            // The material's content layer goes in FIRST, so the pin band, the header and the page all
+            // paint above it and rows 0-1 keep the bare material — exactly how a native window paints
+            // its content area and leaves its title area to the material (§64). The initial brush is
+            // the opaque fallback: until the host reports a verdict nothing else is behind the root,
+            // and a translucent layer over an unattached controller is pure black (§57).
+            _surfaceLayer = CreateSurfaceLayerElement(!dark, painted: false);
+            if (_surfaceLayer != null)
+            {
+                WUXC.Grid.SetRow(_surfaceLayer, 2);
+                root.Children.Add(_surfaceLayer);
+                _surfaceLayerPainted = false;
+                _surfaceLayerLight = !dark;
+            }
 
             _pinBand = new WUXC.Border
             {
@@ -550,6 +578,97 @@ namespace FluentMonitor.UI.SystemUi
 
             UpdatePinVisual();
             return root;
+        }
+
+        /// <summary>
+        /// Picks the content layer for the current material verdict and theme. The element is rebuilt
+        /// (never re-parented: a UIElement that left one parent cannot join another, §66) only when
+        /// the verdict or the theme actually changed, so a plain <see cref="Refresh"/> never churns the
+        /// material's own repaint.
+        /// </summary>
+        private void ApplySurfaceLayer(bool painted)
+        {
+            if (_root == null)
+            {
+                return;
+            }
+
+            bool light = _root.RequestedTheme == ElementTheme.Light
+                || (_root.RequestedTheme == ElementTheme.Default && FluentStyle.IsLight);
+            if (_surfaceLayer != null && _surfaceLayerPainted == painted && _surfaceLayerLight == light)
+            {
+                return;
+            }
+
+            WUXC.Border layer = CreateSurfaceLayerElement(light, painted);
+            if (layer == null)
+            {
+                // The theme resource could not be resolved at all. The last resort is the same opaque
+                // window colour the settings window uses — only when there is no layer yet, so a failed
+                // swap never strips a working surface off the material.
+                if (_surfaceLayer == null)
+                {
+                    _root.Background = FluentStyle.WindowBackground();
+                }
+
+                return;
+            }
+
+            WUXC.Grid.SetRow(layer, 2);
+            int index = 0;
+            if (_surfaceLayer != null)
+            {
+                int existing = _root.Children.IndexOf(_surfaceLayer);
+                if (existing >= 0)
+                {
+                    index = existing;
+                    _root.Children.RemoveAt(existing);
+                }
+            }
+
+            // Index 0 is what keeps the layer under the pin band, the header and the page.
+            _root.Children.Insert(index, layer);
+            _surfaceLayer = layer;
+            _surfaceLayerPainted = painted;
+            _surfaceLayerLight = light;
+        }
+
+        /// <summary>
+        /// One layer for the material's content area, resolved by the theme resources rather than by
+        /// copied numbers: <c>LayerOnMicaBaseAltFillColorDefault</c> over a live material,
+        /// <c>SolidBackgroundFillColorBase</c> when there is none (transparency off, Windows 10, no
+        /// controller). Both live in the tree-internal dictionary, so a theme switch is handled by
+        /// XAML and not by this class. Null when neither resolves — the caller keeps what it has.
+        /// </summary>
+        private static WUXC.Border CreateSurfaceLayerElement(bool light, bool painted)
+        {
+            string brush = painted
+                ? "LayerOnMicaBaseAltFillColorDefaultBrush"
+                : "SolidBackgroundFillColorBaseBrush";
+            try
+            {
+                string xaml =
+                    "<Border xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'"
+                    + " RequestedTheme='" + (light ? "Light" : "Dark") + "'"
+                    + " Background='{ThemeResource " + brush + "}' />";
+                if (Microsoft.UI.Xaml.Markup.XamlReader.Load(xaml) is WUXC.Border border)
+                {
+                    return border;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.WarnOnce("detail-surface-layer", "读取详情浮窗的材质层画刷失败", ex);
+            }
+
+            return null;
+        }
+
+        /// <summary>The tree's actual theme changed (settings window, system switch): the layer bakes
+        /// its theme into its own XAML, so it is replaced rather than repainted.</summary>
+        private void OnRootActualThemeChanged(FrameworkElement sender, object args)
+        {
+            ApplySurfaceLayer(_host != null && _host.HasMaterial);
         }
 
         /// <summary>
@@ -1134,8 +1253,9 @@ namespace FluentMonitor.UI.SystemUi
         }
 
         /// <summary>The host's material verdict, not the guess made when SystemBackdrop was set:
-        /// repaint the root so the material is visible when the controller really attached, and the
-        /// opaque Fluent surface shows when it did not (2026-11-26 review 3.1).</summary>
+        /// swap the content layer so the translucent one sits over the material when the controller
+        /// really attached, and the opaque system surface shows when it did not (2026-11-26
+        /// review 3.1).</summary>
         private void OnMaterialChanged(bool painted)
         {
             if (_disposed || _closed || _root == null)
@@ -1145,12 +1265,10 @@ namespace FluentMonitor.UI.SystemUi
 
             try
             {
-                _root.Background = painted
-                    ? FluentStyle.MicaLayer()
-                    : FluentStyle.WindowBackground();
+                ApplySurfaceLayer(painted);
                 Logger.Info(painted
-                    ? "详情浮窗根背景：材质已就绪（Mica 控制器附着成功）→ 原生层覆盖，材质可见"
-                    : "详情浮窗根背景：材质不可用（控制器未附着或已断开）→ 不透明 Fluent 表面");
+                    ? "详情浮窗根背景：材质已就绪（Mica 控制器附着成功）→ 树内 LayerOnMicaBaseAlt 层覆盖，材质可见"
+                    : "详情浮窗根背景：材质不可用（控制器未附着或已断开）→ 树内 SolidBackgroundFillColorBase 不透明表面");
             }
             catch (Exception ex)
             {
@@ -1470,6 +1588,11 @@ namespace FluentMonitor.UI.SystemUi
                 _host.MaterialChanged -= OnMaterialChanged;
             }
 
+            if (_root != null)
+            {
+                _root.ActualThemeChanged -= OnRootActualThemeChanged;
+            }
+
             _contentHeightDip = 0;
             _sectionsPaged = false;
             _sectionPage = 0;
@@ -1483,6 +1606,8 @@ namespace FluentMonitor.UI.SystemUi
             _hwnd = IntPtr.Zero;
             _page = null;
             _pageHost = null;
+            _surfaceLayer = null;
+            _surfaceLayerPainted = false;
             _root = null;
             _pinIcon = null;
             _pinButton = null;
