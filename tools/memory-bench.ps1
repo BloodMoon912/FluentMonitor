@@ -160,9 +160,12 @@ for ($i = 1; $i -le $Count; $i++) {
     if ($fresh.Count -eq 1) {
         $dest = Join-Path $OutputDir ('{0}-run{1}.csv' -f $Label, $i)
         Copy-Item -LiteralPath $fresh[0].FullName -Destination $dest -Force
-        $beatSrc = [IO.Path]::ChangeExtension($fresh[0].FullName, $null) + '-beat.txt'
+        # ChangeExtension(x, $null) leaves the trailing dot, so the old path never matched the
+        # companion file and the UI-stall number was quietly dropped.
+        $beatSrc = Join-Path ([IO.Path]::GetDirectoryName($fresh[0].FullName)) ([IO.Path]::GetFileNameWithoutExtension($fresh[0].Name) + '-beat.txt')
         if (Test-Path -LiteralPath $beatSrc) {
-            Copy-Item -LiteralPath $beatSrc -Destination ([IO.Path]::ChangeExtension($dest, $null) + '-beat.txt') -Force
+            $beatDest = Join-Path $OutputDir ([IO.Path]::GetFileNameWithoutExtension($dest) + '-beat.txt')
+            Copy-Item -LiteralPath $beatSrc -Destination $beatDest -Force
         }
         $rows = (Get-Content -LiteralPath $dest).Count - 1
         if ($rows -lt $expectedRows) {
