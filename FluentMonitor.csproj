@@ -67,11 +67,11 @@
   <!-- GC knobs, added for the RAM investigation (docs/memory-measurement.md). This app is an
        idle taskbar monitor: its cost is resident memory, not throughput. The concurrent
        workstation GC keeps a background collector plus its bookkeeping alive for the whole
-       session, and tiered PGO parks profile-instrumented code in the code heap — both buy
-       throughput this process never needs. Neither changes behaviour, only the GC's strategy. -->
+       session, which buys throughput this process never needs. Never changes behaviour, only
+       the GC's strategy. TieredPGO was in this group until a 6-variant measurement showed no
+       difference it could resolve (docs/memory-measurement.md §10). -->
   <PropertyGroup>
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
-    <TieredPGO>false</TieredPGO>
   </PropertyGroup>
 
   <ItemGroup>
