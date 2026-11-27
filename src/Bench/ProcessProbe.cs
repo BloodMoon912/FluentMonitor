@@ -52,6 +52,9 @@ namespace FluentMonitor.Bench
         [DllImport("user32.dll")]
         private static extern uint GetGuiResources(IntPtr hProcess, uint uiFlags);
 
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
@@ -86,14 +89,19 @@ namespace FluentMonitor.Bench
             {
             }
 
+            // GetGuiResources needs a handle that is still open: the Process object above is disposed
+            // by its using block, so its Handle is already closed by now and any query on it returns
+            // 0. The kernel's own pseudo-handle for this process never closes.
             try
             {
-                if (self != IntPtr.Zero)
+                using (Process current = Process.GetCurrentProcess())
                 {
-                    probe.Handles = (int)Process.GetCurrentProcess().HandleCount;
-                    probe.GdiObjects = (int)GetGuiResources(self, GrGdiObjects);
-                    probe.UserObjects = (int)GetGuiResources(self, GrUserObjects);
+                    probe.Handles = current.HandleCount;
                 }
+
+                IntPtr selfHandle = GetCurrentProcess();
+                probe.GdiObjects = (int)GetGuiResources(selfHandle, GrGdiObjects);
+                probe.UserObjects = (int)GetGuiResources(selfHandle, GrUserObjects);
             }
             catch
             {
