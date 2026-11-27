@@ -155,6 +155,17 @@ namespace FluentMonitor
             public int NativeModules;
             public long NativeModuleBytes;
             public string NativeTop;
+
+            // Process-level counters (2026-11-27, task 1.2). A leaked Win32 window or a leaked
+            // GDI/USER handle shows up here; a leaked XAML tree does not move them at all, which is
+            // how the two kinds of residue get told apart without VMMap.
+            public int Handles;
+            public int GdiObjects;
+            public int UserObjects;
+            public int Threads;
+            public int TopWindows;
+            public int VisibleWindows;
+            public string WindowClasses;
         }
 
         /// <summary>Collect one sample from the live process. Never throws: a query that fails
@@ -167,6 +178,14 @@ namespace FluentMonitor
                 WorkingSet = -1,
                 PrivateBytes = -1,
             };
+
+            sample.Handles = -1;
+            sample.GdiObjects = -1;
+            sample.UserObjects = -1;
+            sample.Threads = -1;
+            sample.TopWindows = -1;
+            sample.VisibleWindows = -1;
+            sample.WindowClasses = "n/a";
 
             // Unmanaged detail: image (module) size is the share Costura's embedded assemblies would
             // show up in as private data, and the biggest modules are what a working set is made of.
@@ -248,6 +267,24 @@ namespace FluentMonitor
             catch
             {
             }
+
+            // Kernel/USER/GDI handles, threads and this process's own top-level windows (task 1.2,
+            // see src/Bench/ProcessProbe.cs). A popup that leaks a Win32 window adds +1 here per
+            // open long before it costs a megabyte; a leaked XAML tree leaves these flat.
+            try
+            {
+                Bench.ProcessProbe.Capture(out Bench.ProcessProbe.Probe probe);
+                sample.Handles = probe.Handles;
+                sample.GdiObjects = probe.GdiObjects;
+                sample.UserObjects = probe.UserObjects;
+                sample.Threads = probe.Threads;
+                sample.TopWindows = probe.TopWindows;
+                sample.VisibleWindows = probe.VisibleWindows;
+                sample.WindowClasses = probe.Classes;
+            }
+            catch
+            {
+            }
         }
 
         /// <summary>
@@ -278,7 +315,13 @@ namespace FluentMonitor
                   .Append("（其中无磁盘位置=").Append(s.MemoryOnlyAssemblies).Append("）")
                   .Append("、原生模块=").Append(s.NativeModules)
                   .Append(" 共 ").Append(Mb(s.NativeModuleBytes))
-                  .Append("（前5：").Append(s.NativeTop).Append("）");
+                  .Append("（前5：").Append(s.NativeTop).Append("）")
+                  .Append("、句柄=").Append(s.Handles)
+                  .Append("、GDI=").Append(s.GdiObjects)
+                  .Append("、USER=").Append(s.UserObjects)
+                  .Append("、线程=").Append(s.Threads)
+                  .Append("、顶层窗口=").Append(s.TopWindows)
+                  .Append("（可见 ").Append(s.VisibleWindows).Append("）");
                 Write("DEBUG", sb.ToString(), null);
             }
             catch (Exception ex)

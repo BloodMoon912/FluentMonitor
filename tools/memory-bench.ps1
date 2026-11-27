@@ -24,8 +24,14 @@ param(
     [int]$Count = 5,
     # Prefix for the collected names: <Label>-run1.csv, <Label>-summary.txt, ...
     [string]$Label = 'bench',
-    # A run that has not exited by then counts as hung (the sequence itself needs ~5.2 min).
-    [int]$TimeoutMinutes = 15
+    # A run that has not exited by then counts as hung (standard needs ~5.2 min, long ~14 min).
+    [int]$TimeoutMinutes = 15,
+    # standard | long | long-smoke: written to memory-bench-scenario.txt next to the exe, which is
+    # how the app picks its sequence (src/Bench/MemoryBench.cs).
+    [string]$Scenario = 'standard',
+    # Also ask the app for a heap dump at the long run's cycle 0/150/300 (creates memory-gcdump.flag;
+    # dotnet-gcdump must be installed). Dumps land in <exe>\logs as gcdump-c0/150/300.gcdump.
+    [switch]$Gcdump
 )
 
 $ErrorActionPreference = 'Stop'
@@ -41,6 +47,14 @@ if (-not $OutputDir) { $OutputDir = Join-Path $repo 'artifacts\memory-bench' }
 if (-not [IO.Path]::IsPathRooted($OutputDir)) { $OutputDir = Join-Path $repo $OutputDir }
 if (-not (Test-Path -LiteralPath $OutputDir)) { New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null }
 
+$scenario = $Scenario.ToLowerInvariant()
+switch ($scenario) {
+    'standard'   { $expectedRows = 8 }
+    'long'       { $expectedRows = 12 }
+    'long-smoke' { $expectedRows = 8 }
+    default      { throw ("unknown scenario '{0}' - use standard, long or long-smoke" -f $Scenario) }
+}
+
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal($identity)
 $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -50,7 +64,9 @@ if (-not $isAdmin) {
     $childArgs = @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
         '-ExePath', $ExePath, '-OutputDir', $OutputDir,
-        '-Count', $Count, '-Label', $Label, '-TimeoutMinutes', $TimeoutMinutes)
+        '-Count', $Count, '-Label', $Label, '-TimeoutMinutes', $TimeoutMinutes,
+        '-Scenario', $scenario)
+    if ($Gcdump) { $childArgs += '-Gcdump' }
     $pwsh51 = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $child = Start-Process -FilePath $pwsh51 -ArgumentList $childArgs -Verb RunAs -PassThru -Wait
     Write-Host ('elevated run finished (pid {0}); results: {1}' -f $child.Id, (Join-Path $OutputDir ($Label + '-summary.txt')))
@@ -58,6 +74,8 @@ if (-not $isAdmin) {
 }
 
 $flag = Join-Path $exeDir 'memory-bench.flag'
+$scenarioFile = Join-Path $exeDir 'memory-bench-scenario.txt'
+$gcdumpFlag = Join-Path $exeDir 'memory-gcdump.flag'
 $sentinel = Join-Path $exeDir 'shutdown.sentinel'
 $logDir = Join-Path $exeDir 'logs'
 
@@ -72,7 +90,12 @@ if (-not (Test-Path -LiteralPath $settings)) {
 }
 $summary = Join-Path $OutputDir ($Label + '-summary.txt')
 
-"# label=$Label runs=$Count exe=$ExePath started=" + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') | Set-Content -LiteralPath $summary -Encoding UTF8
+# Both switches are files next to the exe, not environment variables: the app relaunches itself
+# elevated and does not inherit the parent's environment (gotcha 63).
+Set-Content -LiteralPath $scenarioFile -Value $scenario -Encoding ASCII
+if ($Gcdump) { New-Item -ItemType File -Force -Path $gcdumpFlag | Out-Null }
+
+("# label=$Label runs=$Count scenario=$scenario expectedRows=$expectedRows gcdump=$($Gcdump.IsPresent) exe=$ExePath started=" + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) | Set-Content -LiteralPath $summary -Encoding UTF8
 
 $vmmap = @(Get-Command vmmap64.exe, vmmap.exe -ErrorAction SilentlyContinue)
 if ($vmmap.Count -eq 0) {
@@ -136,10 +159,11 @@ for ($i = 1; $i -le $Count; $i++) {
         $dest = Join-Path $OutputDir ('{0}-run{1}.csv' -f $Label, $i)
         Copy-Item -LiteralPath $fresh[0].FullName -Destination $dest -Force
         $rows = (Get-Content -LiteralPath $dest).Count - 1
-        if ($rows -lt 6) {
-            # A complete sequence writes 7 snapshot rows. Fewer means the app died (or was killed)
-            # before the sequence finished, and such a CSV must never be averaged with a real run.
-            $line = ('run {0}: FAILED  seconds={1:F1}  csv={2}  rows={3} (a complete run writes 7 rows)' -f $i, $watch.Elapsed.TotalSeconds, (Split-Path -Leaf $dest), $rows)
+        if ($rows -lt $expectedRows) {
+            # A complete sequence writes $expectedRows snapshot rows (standard 8, long 12). Fewer
+            # means the app died (or was killed) before the sequence finished, and such a CSV must
+            # never be averaged with a real run.
+            $line = ('run {0}: FAILED  seconds={1:F1}  csv={2}  rows={3} (a complete {4} run writes {5} rows)' -f $i, $watch.Elapsed.TotalSeconds, (Split-Path -Leaf $dest), $rows, $scenario, $expectedRows)
             Write-Host $line
             Add-Content -LiteralPath $summary -Value $line -Encoding UTF8
             $failed = $true
@@ -172,6 +196,8 @@ for ($i = 1; $i -le $Count; $i++) {
 }
 
 Remove-Item -LiteralPath $flag -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $scenarioFile -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $gcdumpFlag -Force -ErrorAction SilentlyContinue
 "# finished=" + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') | Add-Content -LiteralPath $summary -Encoding UTF8
 Write-Host ('summary: {0}' -f $summary)
 if ($failed) { exit 1 }

@@ -891,6 +891,14 @@ namespace FluentMonitor
             return _detail != null;
         }
 
+        void Bench.IMemoryBenchHost.BenchPinDetail(bool pinned)
+        {
+            // The same entry point the pin button in the popup's title band uses: the hold scenario
+            // needs a pinned popup, because an unpinned one dismisses itself the moment another
+            // window takes focus — exactly what the theme capture does.
+            _detail?.SetPinned(pinned);
+        }
+
         void Bench.IMemoryBenchHost.BenchShowSettings()
         {
             ShowSettings();

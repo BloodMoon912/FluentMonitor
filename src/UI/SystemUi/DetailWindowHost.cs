@@ -66,6 +66,8 @@ namespace FluentMonitor.UI.SystemUi
                 return;
             }
 
+            Bench.InstanceTracker.Created("DetailWindowHost");
+
             // Must run before the first WinUI object on this thread (RPC_E_WRONG_THREAD otherwise).
             WinUi.EnsureStarted();
 
@@ -128,6 +130,7 @@ namespace FluentMonitor.UI.SystemUi
             // The controller's theme comes from the tree it paints behind, not from a process-wide
             // flag: a live switch and a per-window RequestedTheme both change ActualTheme only (§67).
             _surface = new MicaSurface { ThemeSource = _content };
+            Bench.InstanceTracker.Created("MicaSurface");
             _surface.PaintedChanged += OnSurfacePaintedChanged;
             HasMaterial = false;
 
@@ -170,6 +173,8 @@ namespace FluentMonitor.UI.SystemUi
                 Logger.WarnOnce("detail-mica-detach", "释放详情浮窗的 Mica 控制器失败", ex);
             }
 
+            Bench.InstanceTracker.Released("MicaSurface");
+            Bench.InstanceTracker.Track("MicaSurface", _surface);
             _surface = null;
             HasMaterial = false;
         }
@@ -405,6 +410,10 @@ namespace FluentMonitor.UI.SystemUi
                 return;
             }
 
+            // Weak references for the end-of-run census: once the host is disposed the window and
+            // its surface must be collectable, or the residue that survives is native, not managed.
+            Bench.InstanceTracker.Track("WinUIWindow", window);
+
             try
             {
                 window.Closed -= OnWindowClosed;
@@ -416,6 +425,8 @@ namespace FluentMonitor.UI.SystemUi
             }
 
             _hwnd = IntPtr.Zero;
+            Bench.InstanceTracker.Released("DetailWindowHost");
+            Bench.InstanceTracker.Track("DetailWindowHost", this);
         }
 
         /// <summary>

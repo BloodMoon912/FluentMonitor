@@ -114,6 +114,7 @@ namespace FluentMonitor.UI.SystemUi
         {
             _owner = owner;
             _sampling = sampling;
+            Bench.InstanceTracker.Created("DetailWindowUi");
         }
 
         /// <summary>Raised when the user toggles pin. App moves the window between its single
@@ -419,6 +420,10 @@ namespace FluentMonitor.UI.SystemUi
             _disposed = true;
             StopTimer();
 
+            // Remember the root WEAKLY before MarkClosed drops the field: the end-of-run census asks
+            // whether the tree really died (InstanceTracker is inert unless a debug flag is present).
+            Bench.InstanceTracker.Track("RootGrid", _root);
+
             try
             {
                 _host?.Dispose();
@@ -430,6 +435,8 @@ namespace FluentMonitor.UI.SystemUi
             finally
             {
                 MarkClosed();
+                Bench.InstanceTracker.Released("DetailWindowUi");
+                Bench.InstanceTracker.Track("DetailWindowUi", this);
             }
         }
 

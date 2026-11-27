@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -16,6 +17,10 @@ namespace FluentMonitor.Bench
         /// there is no overlay window to anchor a popup to.</summary>
         bool BenchToggleDetail();
 
+        /// <summary>Pin or unpin the popup that is currently open (the "hold" scenario keeps it on
+        /// screen while an external script flips the system theme).</summary>
+        void BenchPinDetail(bool pinned);
+
         void BenchShowSettings();
 
         void BenchCloseSettings();
@@ -24,45 +29,66 @@ namespace FluentMonitor.Bench
     }
 
     /// <summary>
-    /// Debug-only measurement driver (Task B, stage 0). With the empty file
-    /// <c>memory-bench.flag</c> next to the exe — a file, not a setting and not an environment
-    /// variable, for the same reason as <c>memory-trace.flag</c> (gotcha §63: the elevated relaunch
-    /// does not inherit the parent's environment) — the app replays a fixed open/close sequence
-    /// after startup, writes one CSV row per stage to
-    /// <c>logs/memory-bench-yyyyMMdd-HHmmss.csv</c> and then exits. Without the flag
+    /// Debug-only measurement driver. With the empty file <c>memory-bench.flag</c> next to the exe —
+    /// a file, not a setting and not an environment variable, for the same reason as
+    /// <c>memory-trace.flag</c> (gotcha §63: the elevated relaunch does not inherit the parent's
+    /// environment) — the app replays one of the scenarios below and exits. Without the flag
     /// <see cref="Enabled"/> is a cached false, so a release build pays one bool and constructs
     /// nothing.
     ///
-    /// <para>The sequence is the user's real interaction, not a synthetic loop: 120 s settle →
-    /// open/close the detail popup once → 30 s → thirty open/close cycles (1 s open, 1 s closed) →
-    /// 60 s → open/close the settings window once → 30 s → exit. tools/memory-bench.ps1 runs this
-    /// once per build so two builds can be compared row by row.</para>
+    /// <para>Scenarios are selected by <c>memory-bench-scenario.txt</c> next to the exe (missing or
+    /// unknown = <c>standard</c>):</para>
+    /// <list type="bullet">
+    /// <item><c>standard</c> — 120 s settle → one popup open/close → 30 s → 30 cycles (1 s open,
+    /// 1 s closed) → 60 s → one settings open/close → 30 s → exit. The round-2 baseline.</item>
+    /// <item><c>long</c> — 120 s settle → 300 popup cycles with a full sample every 50 → 60 s →
+    /// exit, then a forced two-pass collection and one more sample. This is the residual-growth
+    /// run: seven points fit a slope, and the last row says how much of it a real GC would take
+    /// back.</item>
+    /// <item><c>long-smoke</c> — the same shape at 1/30 scale, for checking the harness in three
+    /// minutes instead of fifteen.</item>
+    /// <item><c>hold</c> — open the popup, pin it and stay up until <c>memory-bench-stop.flag</c>
+    /// appears (or a four minute cap), so an external script can flip the system theme with the
+    /// window on screen.</item>
+    /// </list>
+    ///
+    /// <para>Every sample is one CSV row in <c>logs/memory-bench-yyyyMMdd-HHmmss.csv</c>; the UI
+    /// heartbeat's worst stall goes to a <c>-beat.txt</c> next to it (task 2 needs it: a GC setting
+    /// that lowers memory but adds 20 ms hitches must be visible as such).</para>
     /// </summary>
     internal sealed class MemoryBench
     {
         private const string FlagName = "memory-bench.flag";
+        private const string ScenarioFileName = "memory-bench-scenario.txt";
+        private const string StopFileName = "memory-bench-stop.flag";
+        private const string GcdumpFlagName = "memory-gcdump.flag";
 
-        // Stage timings, straight from the task: a 2 minute settle, one open/close, 30 s, the
-        // 30-cycle loop, 60 s, one settings open/close, 30 s, then exit.
-        private const int SettleMs = 120000;
-        private const int AfterFirstOpenMs = 30000;
-        private const int CycleCount = 30;
-        private const int OpenDwellMs = 1000;
-        private const int ClosedDwellMs = 1000;
-        private const int AfterCyclesMs = 60000;
-        private const int SettingsDwellMs = 2000;
-        private const int AfterSettingsMs = 30000;
+        // The heartbeat samples the UI thread's own timer latency. 20 ms is one frame at 50 Hz: a
+        // gap much larger than that is a hitch the user can see, and a stop-the-world GC is the
+        // usual cause during a measurement run.
+        private const int BeatIntervalMs = 20;
+        private const int BeatSlowMs = 50;
 
         private static bool? _enabled;
 
         private readonly IMemoryBenchHost _host;
         private readonly List<Step> _steps = new List<Step>();
         private readonly DispatcherTimer _timer;
+        private readonly DispatcherTimer _beat;
+        private readonly Stopwatch _beatWatch = new Stopwatch();
+        private readonly List<Process> _dumps = new List<Process>();
         private readonly DateTime _started = DateTime.UtcNow;
+        private Plan _plan;
         private StreamWriter _csv;
+        private string _csvPath;
         private int _index;
         private DateTime _nextAt;
         private bool _finished;
+        private long _lastBeatMs;
+        private long _maxGapMs;
+        private int _beatTicks;
+        private int _slowGaps;
+        private DateTime _lastHoldLog = DateTime.UtcNow;
 
         /// <summary>True when <c>memory-bench.flag</c> sits next to the exe. Looked up once — the
         /// normal state is a missing file, and then every caller pays one cached bool.</summary>
@@ -89,14 +115,23 @@ namespace FluentMonitor.Bench
             }
         }
 
-        private MemoryBench(IMemoryBenchHost host)
+        private MemoryBench(IMemoryBenchHost host, Plan plan)
         {
             _host = host;
+            _plan = plan;
             _timer = new DispatcherTimer(DispatcherPriority.Background)
             {
                 Interval = TimeSpan.FromMilliseconds(200),
             };
             _timer.Tick += OnTick;
+
+            // Highest priority on purpose: this timer measures how long the UI thread was NOT
+            // available, so anything queued ahead of it would be misread as a GC pause.
+            _beat = new DispatcherTimer(DispatcherPriority.Send)
+            {
+                Interval = TimeSpan.FromMilliseconds(BeatIntervalMs),
+            };
+            _beat.Tick += OnBeat;
         }
 
         /// <summary>Run the sequence once. Returns immediately; a dispatcher timer drives the steps
@@ -108,7 +143,73 @@ namespace FluentMonitor.Bench
                 return;
             }
 
-            new MemoryBench(host).Run();
+            new MemoryBench(host, ResolveScenario()).Run();
+        }
+
+        private static Plan ResolveScenario()
+        {
+            string name = "standard";
+            try
+            {
+                string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ScenarioFileName);
+                if (File.Exists(path))
+                {
+                    name = File.ReadAllText(path).Trim().ToLowerInvariant();
+                }
+            }
+            catch
+            {
+            }
+
+            bool gcdump = false;
+            try
+            {
+                gcdump = File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, GcdumpFlagName));
+            }
+            catch
+            {
+            }
+
+            var plan = new Plan { Name = name };
+            switch (name)
+            {
+                case "long":
+                    plan.Cycles = 300;
+                    plan.SampleEvery = 50;
+                    plan.Settings = false;
+                    plan.ForcedCollect = true;
+                    plan.ExpectedSamples = 12;
+                    plan.Gcdump = gcdump;
+                    break;
+
+                case "long-smoke":
+                    plan.SettleMs = 20000;
+                    plan.Cycles = 8;
+                    plan.SampleEvery = 4;
+                    plan.AfterFirstOpenMs = 5000;
+                    plan.AfterCyclesMs = 10000;
+                    plan.Settings = false;
+                    plan.AfterSettingsMs = 0;
+                    plan.ExpectedSamples = 8;
+                    break;
+
+                case "hold":
+                    plan.SettleMs = 15000;
+                    plan.Hold = true;
+                    plan.Settings = false;
+                    plan.AfterSettingsMs = 0;
+                    plan.ExpectedSamples = 2;
+                    break;
+
+                default:
+                    name = "standard";
+                    plan.Name = name;
+                    plan.ExpectedSamples = 8;
+                    break;
+            }
+
+            plan.SingleOpenFirst = !plan.Hold;
+            return plan;
         }
 
         private void Run()
@@ -124,18 +225,20 @@ namespace FluentMonitor.Bench
                 string dir = Logger.LogsDirectory;
                 if (!string.IsNullOrEmpty(dir))
                 {
-                    string path = Path.Combine(
+                    _csvPath = Path.Combine(
                         dir,
                         "memory-bench-" + _started.ToLocalTime().ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + ".csv");
-                    _csv = new StreamWriter(path, append: false, encoding: new UTF8Encoding(false))
+                    _csv = new StreamWriter(_csvPath, append: false, encoding: new UTF8Encoding(false))
                     {
                         AutoFlush = true,
                     };
                     _csv.WriteLine(
                         "elapsed_s,tag,private_ws_bytes,ws_bytes,private_bytes,managed_heap_bytes,"
                         + "managed_committed_bytes,gen0_bytes,gen1_bytes,gen2_bytes,loh_bytes,poh_bytes,"
-                        + "gc0,gc1,gc2,assemblies,memory_only_assemblies,native_modules,native_module_bytes,native_top5");
-                    Logger.Info("memory-bench：开始量测，CSV=" + path);
+                        + "gc0,gc1,gc2,assemblies,memory_only_assemblies,native_modules,native_module_bytes,native_top5,"
+                        + "handles,gdi_objects,user_objects,threads,top_windows,visible_windows,window_classes,"
+                        + "alive_objects,alive_kinds,created_objects,released_objects");
+                    Logger.Info("memory-bench：开始量测，场景=" + _plan.Name + "，CSV=" + _csvPath);
                 }
                 else
                 {
@@ -150,42 +253,118 @@ namespace FluentMonitor.Bench
             Snapshot("量测开始");
             _index = 0;
             _nextAt = DateTime.UtcNow.AddMilliseconds(_steps[0].DelayMs);
+            _beatWatch.Start();
+            _lastBeatMs = _beatWatch.ElapsedMilliseconds;
+            _beat.Start();
             _timer.Start();
         }
 
         private void BuildSteps()
         {
             // Settle: startup is over, the overlay is up, the prewarm has been collected.
-            _steps.Add(Step.After(SettleMs, "稳定2分钟"));
+            _steps.Add(Step.After(_plan.SettleMs, "稳定2分钟"));
 
-            // One real open/close.
-            _steps.Add(Step.Do(0, "详情浮窗", () => { _host.BenchToggleDetail(); }));
-            _steps.Add(Step.Do(OpenDwellMs, "详情1次", () => { _host.BenchToggleDetail(); }));
-
-            // Thirty cycles: 1 s open, 1 s closed. Every open/close goes through the overlay's own
-            // toggle path, so this is the leak slope of the real popup.
-            _steps.Add(Step.After(AfterFirstOpenMs, null));
-            for (int i = 0; i < CycleCount; i++)
+            if (_plan.Hold)
             {
-                _steps.Add(Step.Do(0, null, () => { _host.BenchToggleDetail(); }));
-                _steps.Add(Step.Do(OpenDwellMs, null, () => { _host.BenchToggleDetail(); }));
-                _steps.Add(Step.After(ClosedDwellMs, null));
+                // Open and PIN: an unpinned popup dismisses itself as soon as another window gets
+                // focus, and the theme capture has to focus the Settings window next to it.
+                _steps.Add(Step.Do(0, null, () =>
+                {
+                    _host.BenchToggleDetail();
+                    _host.BenchPinDetail(true);
+                }));
+                _steps.Add(Step.After(_plan.HoldMs, "保持结束"));
+                _steps.Add(Step.Do(0, null, _host.BenchQuit));
+                return;
             }
 
-            // Sampled BEFORE the 60 s idle wait: an idle wait lets ScheduleIdleTrim collect, which
-            // would hide the popup's own residue behind a GC.
-            _steps.Add(Step.After(0, "详情30次"));
-            _steps.Add(Step.After(AfterCyclesMs, null));
+            if (_plan.SingleOpenFirst)
+            {
+                // One real open/close before the loop: the cost of the first popup, isolated.
+                _steps.Add(Step.Do(0, "详情浮窗", () => { _host.BenchToggleDetail(); }));
+                _steps.Add(Step.Do(_plan.OpenDwellMs, "详情1次", () => { _host.BenchToggleDetail(); }));
+                _steps.Add(Step.After(_plan.AfterFirstOpenMs, null));
+            }
 
-            _steps.Add(Step.Do(0, "设置窗口打开", _host.BenchShowSettings));
-            _steps.Add(Step.Do(SettingsDwellMs, "设置窗口关闭", _host.BenchCloseSettings));
-            _steps.Add(Step.After(AfterSettingsMs, "结束"));
+            if (_plan.Gcdump)
+            {
+                _steps.Add(Step.Do(2000, null, () => MaybeGcdump("c0")));
+            }
+
+            // The cycle loop: every open/close goes through the overlay's own toggle path, so this
+            // is the leak slope of the real popup.
+            for (int i = 1; i <= _plan.Cycles; i++)
+            {
+                int cycle = i;
+                _steps.Add(Step.Do(0, null, () => { _host.BenchToggleDetail(); }));
+                _steps.Add(Step.Do(_plan.OpenDwellMs, null, () => { _host.BenchToggleDetail(); }));
+
+                bool sample = _plan.SampleEvery > 0 && cycle % _plan.SampleEvery == 0;
+                _steps.Add(Step.After(_plan.ClosedDwellMs, sample ? ("开合" + cycle.ToString(CultureInfo.InvariantCulture) + "次") : null));
+
+                if (sample && _plan.Gcdump && (cycle == 150 || cycle == 300))
+                {
+                    string tag = "c" + cycle.ToString(CultureInfo.InvariantCulture);
+                    _steps.Add(Step.Do(2000, null, () => MaybeGcdump(tag)));
+                }
+            }
+
+            // Sampled BEFORE the idle wait: an idle wait lets ScheduleIdleTrim collect, which would
+            // hide the popup's own residue behind a GC.
+            if (_plan.SampleEvery <= 0)
+            {
+                _steps.Add(Step.After(0, "详情30次"));
+            }
+
+            // Standard keeps its historic tags (round-2 CSVs must stay comparable); only the long
+            // run names this point, because there it is a measurement, not a pause.
+            _steps.Add(Step.After(_plan.AfterCyclesMs, _plan.ForcedCollect ? "长测结束" : null));
+            if (_plan.ForcedCollect)
+            {
+                // BENCH ONLY (gotchas §20 forbids this on a normal path): what survives Dispose and
+                // two full collections is the native side, not the managed side.
+                _steps.Add(Step.Do(0, null, () => InstanceTracker.ForceCollectAndReport("长测结束")));
+                _steps.Add(Step.After(3000, "GC后"));
+            }
+
+            if (_plan.Settings)
+            {
+                _steps.Add(Step.Do(0, "设置窗口打开", _host.BenchShowSettings));
+                _steps.Add(Step.Do(_plan.SettingsDwellMs, "设置窗口关闭", _host.BenchCloseSettings));
+                _steps.Add(Step.After(_plan.AfterSettingsMs, _plan.ForcedCollect ? null : "结束"));
+            }
+            else if (!_plan.ForcedCollect)
+            {
+                _steps.Add(Step.After(0, "结束"));
+            }
+
             _steps.Add(Step.Do(0, null, _host.BenchQuit));
         }
 
         private void OnTick(object sender, EventArgs e)
         {
-            if (_finished || DateTime.UtcNow < _nextAt)
+            if (_finished)
+            {
+                return;
+            }
+
+            if (_plan.Hold)
+            {
+                if (File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, StopFileName)))
+                {
+                    Logger.Info("memory-bench：看到 memory-bench-stop.flag，结束保持");
+                    Finish();
+                    return;
+                }
+
+                if ((DateTime.UtcNow - _lastHoldLog).TotalSeconds >= 15)
+                {
+                    _lastHoldLog = DateTime.UtcNow;
+                    Logger.Info("memory-bench：保持中，已 " + ((DateTime.UtcNow - _started).TotalSeconds).ToString("F0", CultureInfo.InvariantCulture) + "s");
+                }
+            }
+
+            if (DateTime.UtcNow < _nextAt)
             {
                 return;
             }
@@ -200,7 +379,7 @@ namespace FluentMonitor.Bench
                 }
                 catch (Exception ex)
                 {
-                    Logger.Warn("memory-bench：步骤执行失败（" + (_index.ToString(CultureInfo.InvariantCulture)) + "）", ex);
+                    Logger.Warn("memory-bench：步骤执行失败（" + _index.ToString(CultureInfo.InvariantCulture) + "）", ex);
                 }
             }
 
@@ -219,6 +398,30 @@ namespace FluentMonitor.Bench
             _nextAt = DateTime.UtcNow.AddMilliseconds(_steps[_index].DelayMs);
         }
 
+        private void OnBeat(object sender, EventArgs e)
+        {
+            long now = _beatWatch.ElapsedMilliseconds;
+            long gap = now - _lastBeatMs;
+            _lastBeatMs = now;
+            _beatTicks++;
+
+            // The first tick only measures the timer's own start-up.
+            if (_beatTicks == 1)
+            {
+                return;
+            }
+
+            if (gap > _maxGapMs)
+            {
+                _maxGapMs = gap;
+            }
+
+            if (gap > BeatSlowMs)
+            {
+                _slowGaps++;
+            }
+        }
+
         private void Snapshot(string tag)
         {
             Logger.MemorySnapshot(tag);
@@ -230,6 +433,7 @@ namespace FluentMonitor.Bench
             try
             {
                 Logger.TryCapture(out Logger.MemorySample s);
+                InstanceTracker.Capture(out int created, out int released, out int tracked, out int alive, out string aliveKinds);
                 double elapsed = (DateTime.UtcNow - _started).TotalSeconds;
                 _csv.WriteLine(string.Join(",", new string[]
                 {
@@ -253,6 +457,17 @@ namespace FluentMonitor.Bench
                     s.NativeModules.ToString(CultureInfo.InvariantCulture),
                     s.NativeModuleBytes.ToString(CultureInfo.InvariantCulture),
                     Csv(s.NativeTop),
+                    s.Handles.ToString(CultureInfo.InvariantCulture),
+                    s.GdiObjects.ToString(CultureInfo.InvariantCulture),
+                    s.UserObjects.ToString(CultureInfo.InvariantCulture),
+                    s.Threads.ToString(CultureInfo.InvariantCulture),
+                    s.TopWindows.ToString(CultureInfo.InvariantCulture),
+                    s.VisibleWindows.ToString(CultureInfo.InvariantCulture),
+                    Csv(s.WindowClasses),
+                    alive.ToString(CultureInfo.InvariantCulture),
+                    Csv(aliveKinds),
+                    created.ToString(CultureInfo.InvariantCulture),
+                    released.ToString(CultureInfo.InvariantCulture),
                 }));
             }
             catch (Exception ex)
@@ -272,6 +487,90 @@ namespace FluentMonitor.Bench
             return quote ? "\"" + value.Replace("\"", "\"\"") + "\"" : value;
         }
 
+        /// <summary>Heap snapshot at one point of the long run (task 1.4). It runs out of process on
+        /// purpose: dotnet-gcdump suspends the runtime and walks the heap, and doing that inline
+        /// would replace the measurement with the measurement tool's own pause.</summary>
+        private void MaybeGcdump(string tag)
+        {
+            try
+            {
+                string tool = FindGcdump();
+                if (tool == null)
+                {
+                    Logger.WarnOnce("memory-bench-gcdump", "memory-bench：找不到 dotnet-gcdump，跳过堆快照");
+                    return;
+                }
+
+                string dir = Logger.LogsDirectory ?? AppDomain.CurrentDomain.BaseDirectory;
+                string path = Path.Combine(dir, "gcdump-" + tag + ".gcdump");
+                var psi = new ProcessStartInfo(
+                    tool,
+                    "collect -p " + Environment.ProcessId.ToString(CultureInfo.InvariantCulture) + " -o \"" + path + "\"")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                };
+                Process process = Process.Start(psi);
+                if (process != null)
+                {
+                    _dumps.Add(process);
+                }
+
+                Logger.Info("memory-bench：已启动 dotnet-gcdump（" + tag + "）-> " + path);
+            }
+            catch (Exception ex)
+            {
+                Logger.WarnOnce("memory-bench-gcdump-start", "memory-bench：启动 dotnet-gcdump 失败", ex);
+            }
+        }
+
+        private static string FindGcdump()
+        {
+            try
+            {
+                string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (!string.IsNullOrEmpty(home))
+                {
+                    string local = Path.Combine(home, ".dotnet", "tools", "dotnet-gcdump.exe");
+                    if (File.Exists(local))
+                    {
+                        return local;
+                    }
+                }
+
+                string path = Environment.GetEnvironmentVariable("PATH");
+                if (!string.IsNullOrEmpty(path))
+                {
+                    foreach (string dir in path.Split(Path.PathSeparator))
+                    {
+                        try
+                        {
+                            if (string.IsNullOrWhiteSpace(dir))
+                            {
+                                continue;
+                            }
+
+                            string candidate = Path.Combine(dir.Trim(), "dotnet-gcdump.exe");
+                            if (File.Exists(candidate))
+                            {
+                                return candidate;
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            return null;
+        }
+
         private void Finish()
         {
             if (_finished)
@@ -281,6 +580,30 @@ namespace FluentMonitor.Bench
 
             _finished = true;
             _timer.Stop();
+            _beat.Stop();
+
+            long stall = Math.Max(0, _maxGapMs - BeatIntervalMs);
+            string beatLine = string.Format(
+                CultureInfo.InvariantCulture,
+                "ui_max_stall_ms={0} beat_ticks={1} gaps_over_{2}ms={3} max_gap_ms={4}",
+                stall, _beatTicks, BeatSlowMs, _slowGaps, _maxGapMs);
+            Logger.Info("memory-bench：UI 心跳 最大停顿=" + stall.ToString(CultureInfo.InvariantCulture) + "ms（间隔 "
+                + BeatIntervalMs.ToString(CultureInfo.InvariantCulture) + "ms，采样 " + _beatTicks.ToString(CultureInfo.InvariantCulture)
+                + " 次，超过 " + BeatSlowMs.ToString(CultureInfo.InvariantCulture) + "ms 的间隔 " + _slowGaps.ToString(CultureInfo.InvariantCulture) + " 次）");
+
+            try
+            {
+                if (!string.IsNullOrEmpty(_csvPath))
+                {
+                    string beatPath = Path.ChangeExtension(_csvPath, null) + "-beat.txt";
+                    File.WriteAllText(beatPath, beatLine + Environment.NewLine, new UTF8Encoding(false));
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.WarnOnce("memory-bench-beat", "memory-bench：写心跳摘要失败", ex);
+            }
+
             try
             {
                 _csv?.Flush();
@@ -291,6 +614,24 @@ namespace FluentMonitor.Bench
             }
 
             _csv = null;
+
+            // Heap dumps are started out of process and keep running after the sequence; give them
+            // a bounded wait so the .gcdump files are complete when the exe exits.
+            foreach (Process dump in _dumps)
+            {
+                try
+                {
+                    if (!dump.HasExited && !dump.WaitForExit(180000))
+                    {
+                        Logger.Warn("memory-bench：dotnet-gcdump 未在 180s 内结束");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.WarnOnce("memory-bench-gcdump-wait", "memory-bench：等待 dotnet-gcdump 失败", ex);
+                }
+            }
+
             Logger.Info("memory-bench：量测序列结束，退出");
             try
             {
@@ -300,6 +641,27 @@ namespace FluentMonitor.Bench
             {
                 Logger.Warn("memory-bench：退出失败", ex);
             }
+        }
+
+        private sealed class Plan
+        {
+            internal string Name = "standard";
+            internal int SettleMs = 120000;
+            internal bool SingleOpenFirst = true;
+            internal int AfterFirstOpenMs = 30000;
+            internal int Cycles = 30;
+            internal int SampleEvery;
+            internal int OpenDwellMs = 1000;
+            internal int ClosedDwellMs = 1000;
+            internal int AfterCyclesMs = 60000;
+            internal bool Settings = true;
+            internal int SettingsDwellMs = 2000;
+            internal int AfterSettingsMs = 30000;
+            internal bool ForcedCollect;
+            internal bool Hold;
+            internal int HoldMs = 240000;
+            internal bool Gcdump;
+            internal int ExpectedSamples = 7;
         }
 
         private struct Step
