@@ -88,6 +88,10 @@ namespace FluentMonitor.Bench
         private long _maxGapMs;
         private int _beatTicks;
         private int _slowGaps;
+
+        // Where the slow gaps happened (milliseconds since the first beat), so a 600ms hitch can be
+        // told apart from a snapshot that stopped the UI thread itself.
+        private readonly System.Collections.Generic.List<long> _slowMarks = new System.Collections.Generic.List<long>();
         private DateTime _lastHoldLog = DateTime.UtcNow;
 
         /// <summary>True when <c>memory-bench.flag</c> sits next to the exe. Looked up once — the
@@ -193,6 +197,15 @@ namespace FluentMonitor.Bench
                     plan.ExpectedSamples = 8;
                     break;
 
+                case "settle":
+                    // No popup at all: the idle steady state only, so the runtimeconfig knobs can be
+                    // compared without any open/close test (round 3, user directive m01436).
+                    plan.SettleOnly = true;
+                    plan.Settings = false;
+                    plan.AfterSettingsMs = 0;
+                    plan.ExpectedSamples = 2;
+                    break;
+
                 case "hold":
                     plan.SettleMs = 15000;
                     plan.Hold = true;
@@ -261,6 +274,13 @@ namespace FluentMonitor.Bench
 
         private void BuildSteps()
         {
+            if (_plan.SettleOnly)
+            {
+                _steps.Add(Step.After(_plan.SettleMs, "结束"));
+                _steps.Add(Step.Do(0, null, _host.BenchQuit));
+                return;
+            }
+
             // Settle: startup is over, the overlay is up, the prewarm has been collected.
             _steps.Add(Step.After(_plan.SettleMs, "稳定2分钟"));
 
@@ -419,11 +439,16 @@ namespace FluentMonitor.Bench
             if (gap > BeatSlowMs)
             {
                 _slowGaps++;
+                if (_slowMarks.Count < 40)
+                {
+                    _slowMarks.Add(now);
+                }
             }
         }
 
         private void Snapshot(string tag)
         {
+            long t0 = _beatWatch.ElapsedMilliseconds;
             Logger.MemorySnapshot(tag);
             if (_csv == null)
             {
@@ -473,6 +498,17 @@ namespace FluentMonitor.Bench
             catch (Exception ex)
             {
                 Logger.WarnOnce("memory-bench-csv", "memory-bench：写 CSV 失败", ex);
+            }
+            finally
+            {
+                // Process.Modules + EnumWindows cost real time on this thread; say so, otherwise the
+                // heartbeat would report the harness as a GC hitch.
+                long spent = _beatWatch.ElapsedMilliseconds - t0;
+                if (spent >= BeatSlowMs)
+                {
+                    Logger.Info("memory-bench：快照「" + tag + "」耗时 " + spent.ToString(CultureInfo.InvariantCulture)
+                        + "ms（UI 线程被测量本身占用，不是 GC 停顿）");
+                }
             }
         }
 
@@ -587,6 +623,24 @@ namespace FluentMonitor.Bench
                 CultureInfo.InvariantCulture,
                 "ui_max_stall_ms={0} beat_ticks={1} gaps_over_{2}ms={3} max_gap_ms={4}",
                 stall, _beatTicks, BeatSlowMs, _slowGaps, _maxGapMs);
+            if (_slowMarks.Count > 0)
+            {
+                var marks = new System.Text.StringBuilder();
+                for (int i = 0; i < _slowMarks.Count; i++)
+                {
+                    if (i == 10)
+                    {
+                        marks.Append("...");
+                        break;
+                    }
+                    if (i > 0)
+                    {
+                        marks.Append(' ');
+                    }
+                    marks.Append((_slowMarks[i] / 1000.0).ToString("F1", CultureInfo.InvariantCulture)).Append('s');
+                }
+                Logger.Info("memory-bench：超过 " + BeatSlowMs.ToString(CultureInfo.InvariantCulture) + "ms 的心跳间隔出现在 " + marks);
+            }
             Logger.Info("memory-bench：UI 心跳 最大停顿=" + stall.ToString(CultureInfo.InvariantCulture) + "ms（间隔 "
                 + BeatIntervalMs.ToString(CultureInfo.InvariantCulture) + "ms，采样 " + _beatTicks.ToString(CultureInfo.InvariantCulture)
                 + " 次，超过 " + BeatSlowMs.ToString(CultureInfo.InvariantCulture) + "ms 的间隔 " + _slowGaps.ToString(CultureInfo.InvariantCulture) + " 次）");
@@ -659,6 +713,10 @@ namespace FluentMonitor.Bench
             internal int AfterSettingsMs = 30000;
             internal bool ForcedCollect;
             internal bool Hold;
+
+            // Settle and nothing else: one numeric point for the idle footprint, used to compare
+            // runtimeconfig variants without opening the popup.
+            internal bool SettleOnly;
             internal int HoldMs = 240000;
             internal bool Gcdump;
             internal int ExpectedSamples = 7;

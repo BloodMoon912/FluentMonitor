@@ -51,8 +51,10 @@ $scenario = $Scenario.ToLowerInvariant()
 switch ($scenario) {
     'standard'   { $expectedRows = 8 }
     'long'       { $expectedRows = 12 }
-    'long-smoke' { $expectedRows = 8 }
-    default      { throw ("unknown scenario '{0}' - use standard, long or long-smoke" -f $Scenario) }
+    'long-smoke' { $expectedRows = 7 }
+    'hold'       { $expectedRows = 2 }
+    'settle'     { $expectedRows = 2 }
+    default      { throw ("unknown scenario '{0}' - use standard, long, long-smoke, hold or settle" -f $Scenario) }
 }
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -158,6 +160,10 @@ for ($i = 1; $i -le $Count; $i++) {
     if ($fresh.Count -eq 1) {
         $dest = Join-Path $OutputDir ('{0}-run{1}.csv' -f $Label, $i)
         Copy-Item -LiteralPath $fresh[0].FullName -Destination $dest -Force
+        $beatSrc = [IO.Path]::ChangeExtension($fresh[0].FullName, $null) + '-beat.txt'
+        if (Test-Path -LiteralPath $beatSrc) {
+            Copy-Item -LiteralPath $beatSrc -Destination ([IO.Path]::ChangeExtension($dest, $null) + '-beat.txt') -Force
+        }
         $rows = (Get-Content -LiteralPath $dest).Count - 1
         if ($rows -lt $expectedRows) {
             # A complete sequence writes $expectedRows snapshot rows (standard 8, long 12). Fewer
