@@ -331,7 +331,7 @@ the finalizer thread, in its own time, exactly as during normal operation. (The 
 of that night was the leaked SRUM registration behind the same trigger — §15 — but this is
 the same "don't force finalization under a live drawer" rule.)
 
-**GC 设定随 `runtimeconfig.json` 走（2026-11-26）。** 内存优先的三项来自 `FluentMonitor.csproj`：`ConcurrentGarbageCollection=false`、`TieredPGO=false`、`RuntimeHostConfigurationOption System.GC.ConserveMemory=5`；MSBuild 把它们写进 `FluentMonitor.runtimeconfig.json`，所以发布目录**必须**带着这个文件（§70 那 17 个文件之一），漏带就静默退回默认值。`ConserveMemory=5` 只是起点，要实测（流程与对照表见 `docs/memory-measurement.md`）。除错用的量测开关是 exe 旁的 `memory-trace.flag` 文件（不是环境变量，理由同 §63），开启后 `Logger.MemorySnapshot(tag)` 在启动完成/预热完成/详情浮窗开合/设置窗开合处各记一行。**工作集修剪仍然禁止**——这条不因为「要省 RAM」而改变。反过来也量过「拆掉 Costura 内嵌」：只省启动瞬间约 50 MB 私人工作集，2 分钟后只剩 2–3 MB，30 次开合后测不出差异（`docs/memory-measurement.md` §8.1）——所以别为了内存去拆包。
+**GC 设定随 `runtimeconfig.json` 走（2026-11-26，2026-11-27 收敛成两项）。** 内存优先的设定来自 `FluentMonitor.csproj`：`ConcurrentGarbageCollection=false` 与 `RuntimeHostConfigurationOption System.GC.ConserveMemory=5`；MSBuild 把它们写进 `FluentMonitor.runtimeconfig.json`，所以发布目录**必须**带着这个文件（§70 那 17 个文件之一），漏带就静默退回默认值。第三项 `TieredPGO=false` 已在 `87604b6` 移除：六变体对照（`settle` 剧本、每变体 3 轮、`docs/memory-measurement.md` §10）里它单独开 185.4 MB，落在无设定构建自己 11 MB 的轮间波动内；从全开组里拿掉只差 1.7 MB。有效的是 `ConserveMemory=5`（结束态 191.3 → 132.8 MB）与非并发 GC（→ 160.8 MB，并且是唯一把启动 GC 次数 6/6/6 拉到 18/18/18 的）。两项都没有让 `% Time in GC` 涨超过 2 个百分点、也没有让 UI 最大停顿涨超过 20 ms。要比较引擎设定时**换 `runtimeconfig.json` 即可，不必重新编译**。除错用的量测开关是 exe 旁的 `memory-trace.flag` 文件（不是环境变量，理由同 §63），开启后 `Logger.MemorySnapshot(tag)` 在启动完成/预热完成/详情浮窗开合/设置窗开合处各记一行。**工作集修剪仍然禁止**——这条不因为「要省 RAM」而改变。反过来也量过「拆掉 Costura 内嵌」：只省启动瞬间约 50 MB 私人工作集，2 分钟后只剩 2–3 MB，30 次开合后测不出差异（`docs/memory-measurement.md` §8.1）——所以别为了内存去拆包。
 
 ## 21. 开机自启动 = a Task Scheduler logon task, never the Run key
 
@@ -1643,7 +1643,9 @@ System.Runtime.InteropServices.COMException (0x800F1000): 並未偵測出安裝�
 
 `_root.RequestedTheme` 曾读 WPF 的 `iNKORE.UI.WPF.Modern.ThemeManager.Current.ActualApplicationTheme`（只跟随 app 级开关），而 Mica 控制器主题与所有 Fluent 画刷读 `FluentStyle.IsLight`。强制/覆盖成浅色后：材质变亮、页面树仍是 Dark ⇒ 白色文字压在近白表面（`#F8F9FC` 占 79%），整页不可读。修法：两处都改成 `FluentStyle.IsLight`，让「材质主题 / 根层画刷 / 元素默认前景」只有一个真相源；改完浅色页实测黑字可读（`final-light.png`），深色页主色仍是 `#26272A`–`#26272C`、与改前一致（`final-dark.png`）。
 
-**2026-11-26 起材质那一侧改读 `ActualTheme`。** `MicaSurface.ThemeSource`（`DetailWindowHost` 传进来的根元素）在 `OnTargetConnected` 与 `OnDefaultSystemBackdropConfigurationChanged` 都用 `Resolution = ActualTheme`，顺序是 `ActualTheme` → 仍为 `Default` 再读 `RequestedTheme` → 再回退 `FluentStyle.IsLight`；并订阅 `ActualThemeChanged` 即时同步。`RequestedTheme` 仍由 `FluentStyle.IsLight` 写，所以「根层画刷／元素默认前景／材质」现在真的同源：换主题时 `SystemBackdropConfiguration.Theme` 与树内层一起变，浮窗不用重启。`ThemeSource` 为 null 的窗（没有根元素可参照）退回 `FluentStyle.IsLight`。
+**2026-11-26 起材质那一侧改读 `ActualTheme`。** `MicaSurface.ThemeSource`（`DetailWindowHost` 传进来的根元素）在 `OnTargetConnected` 与 `OnDefaultSystemBackdropConfigurationChanged` 都用 `Resolution = ActualTheme`，顺序是 `ActualTheme` → 仍为 `Default` 再读 `RequestedTheme` → 再回退 `FluentStyle.IsLight`；并订阅 `ActualThemeChanged` 即时同步。`RequestedTheme` 仍由 `FluentStyle.IsLight` 写，所以「根层画刷／元素默认前景／材质」现在真的同源：**`RequestedTheme` 一变**，`SystemBackdropConfiguration.Theme` 与树内层就一起变。`ThemeSource` 为 null 的窗（没有根元素可参照）退回 `FluentStyle.IsLight`。
+
+**但「换主题时浮窗会跟上」这句话 2026-11-27 被实测推翻了。** 钉选浮窗开着、深 → 浅 → 深切换（广播 `ImmersiveColorSet` 之后 +1 s / +3 s 各截一张，共 6 帧），六帧主色**全是** `42,44,46`，内容带 39.3–40.0 / 42.0–42.6 / 50.1–50.7——浮窗一帧都没动。原因不在浮窗而在整支进程：`FluentStyle.RefreshTheme()` 只在 `!_themeKnown` 时被调用（`src/UI/SystemUi/FluentStyle.cs:203`），全仓**没有任何主题变更监听**（没有 `WM_SETTINGCHANGE` / `ImmersiveColorSet` / `UserPreferenceChanged` 订阅；只有前景钩子的 `SetWinEventHook`），所以 `FluentStyle.IsLight` 永远停在启动那一刻的值，`RequestedTheme` 从不变化，`ActualThemeChanged` 自然也就不会触发。同一轮里「启动时就设成浅色」是完全正常的（浅色 5 轮主色 `251,251,253`，与原生设置窗差 +2/+1/+2）。要做「运行中跟随」得先加应用级主题监听（刷新 `FluentStyle` 后对已开着的详情窗调 `ApplyTheme()`），那会同时改到任务栏覆盖层，属独立课题，本轮不做。
 
 ## 68. 详情页五页走查基准（2026-11-26，工作区 1376 DIP，DPI 96）
 
@@ -1707,7 +1709,13 @@ dotnet publish FluentMonitor.csproj -c Release -r win-x64 --self-contained false
 
 - **`Hide()` 里 `DetachMaterial()`：先退订 `PaintedChanged`，再 `SystemBackdrop = null`。** 顺序不能反——先把 backdrop 置 null 会经 `OnTargetDisconnected` 报 `Painted=false`，宿主于是把树内那层切成不透明 fallback，下次打开就要先闪一帧平底色才回到 Mica。`Show()` 在显示前 `AttachMaterial()` 挂一个新的 `MicaSurface`（`ThemeSource` 仍指向同一个根元素），所以第一帧就有材质；万一挂失败，`OnMaterialChanged` 会把层切成不透明兜底。`Dispose()` 走同一条路径，controller 只释放一次。
 
-**`Close()` 现在是 `Dispose()`（`c6ce1cf`）。** 关窗就把 WinUI 窗销毁：下一次点击本来就要重建 `DetailWindowUi`，留着那扇隐藏的窗只换来泄漏。同一套量测里，这把「详情1次 → 详情30次」的增量从 +72…+104 MB 压到 **+17 / +19 MB**，末端从 264 MB 降到 **192 MB**；残余约 0.6 MB/次还没定位（页面树 / 图标位图 / 离屏表面）。
+**`Close()` 现在是 `Dispose()`（`c6ce1cf`）。** 关窗就把 WinUI 窗销毁：下一次点击本来就要重建 `DetailWindowUi`，留着那扇隐藏的窗只换来泄漏。同一套量测里，这把「详情1次 → 详情30次」的增量从 +72…+104 MB 压到 **+17 / +19 MB**，末端从 264 MB 降到 **192 MB**；残余约 0.6 MB/次，2026-11-27 的长跑定位了它（见下）。
+
+**残余是原生合成对象，不是托管对象（2026-11-27，`long` 剧本，`docs/memory-measurement.md` §11）。** 每 50 次开合采一个点、取 50–200 次共 150 次开合的斜率：私人工作集 **+403 KB/次**、Private Bytes **+600 KB/次**，而托管堆只有 **+38 KB/次**；**顶层窗口数与线程数斜率为 0**（不是窗泄漏、不是线程泄漏），句柄 **+30.6/次**、GDI **+16.7/次**。约 190 次时的句柄类型普查：`Section` 2289、`DxgkCompositionObject` 1926、`Event` 1307、`Composition` 356、`WaitCompletionPacket` 262、`Semaphore` 184……全是 DirectComposition/DXGI 的合成对象与它们的 backing `Section`、外加等待原语。
+
+- 结论：**关窗后留下的是 WinUI 3 / Windows App SDK 的合成资源**（原生），托管侧没有可断的引用，所以这条不要去找「谁还持有页面树」——那种修法量不到效果。上游 issue 编号未查证，别编。要再压只能在「少建窗」上做（例如复用一扇窗并彻底清内容），那是有风险的改动，不是修 bug。
+- 弱引用普查（`Bench/InstanceTracker`）列里的 `alive_objects` **在没强制 GC 的那一行不是泄漏证据**：它含「只是还没回收」的对象。长跑的 `GC后` 行（`ForceCollectAndReport`）才是判据。
+- **强制 GC 只准出现在基准里**：`ForceCollectAndReport` 连着两次 `GC.Collect` + `WaitForPendingFinalizers`，只在 exe 旁有 `memory-bench.flag` / `memory-trace.flag` 时才会被调用，**永远不许进 `TrimMemory` 或任何常规路径**（§20）。
 - **图示快取**：`DetailProcessIconBridge.s_winUiIcons` 与 `ProcessIconCache._byPath` 都以 exe 路径为键、原本无上限。现在各是 **64 笔 LRU**（`LinkedList` 记最近使用，`TrimToLimit` 淘汰最旧），且在详情浮窗 `Close()` 时清掉 WinUI 那一份——PNG 还在临时目录里，重开只是重新解码，不必再跑 shell 抽取。淘汰一个条目的代价＝它本来也要付的那一次抽取。
-- **量测**：`docs/memory-measurement.md`（`memory-trace.flag` 开关、VMMap/`dotnet-counters`/`dotnet-gcdump` 流程、对照表）；GC 设定的落点见 §20。**没有在 Windows 上实测过任何 MB 数**，别把「上限 64」当成「已经省了多少」。
+- **量测**：`docs/memory-measurement.md`（`memory-trace.flag` 开关、VMMap/`dotnet-counters`/`dotnet-gcdump` 流程、对照表）；GC 设定的落点见 §20。实测数字都在 §10–§12 与 `docs/memory-measurement.md` §8–§12（同一台机、每个构建 ≥2 轮）；别把「上限 64」当成「已经省了多少」——它量不到。
 

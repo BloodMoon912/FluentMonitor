@@ -116,25 +116,41 @@ dotnet-gcdump collect -p <pid> -o after.gcdump
 ```text
 elapsed_s,tag,private_ws_bytes,ws_bytes,private_bytes,managed_heap_bytes,managed_committed_bytes,
 gen0_bytes,gen1_bytes,gen2_bytes,loh_bytes,poh_bytes,gc0,gc1,gc2,assemblies,
-memory_only_assemblies,native_modules,native_module_bytes,native_top5
+memory_only_assemblies,native_modules,native_module_bytes,native_top5,
+handles,gdi_objects,user_objects,threads,top_windows,visible_windows,window_classes,
+alive_objects,alive_kinds,created_objects,released_objects
 ```
 
 `memory_only_assemblies` 是整份调查的关键列：它统计 `Assembly.Location` 为空的组件，也就是 Costura 用 `Assembly.Load(byte[])` 载进来的那些。**只有它和 `private_bytes` 同步上涨，才能说「内嵌组件确实是私有内存」**——否则别在报告里把它当结论。
 
+`handles` / `gdi_objects` / `user_objects` / `threads` 来自 `GetGuiResources` 与 `Process.HandleCount`，`top_windows` / `visible_windows` / `window_classes` 是自己 pid 的顶层窗口普查（**顶层窗口数不涨而句柄涨**，说明残留在子对象而不是 HWND），`alive_objects` 是弱引用普查：`InstanceTracker` 在构造时 `Created`、在确定性释放点 `Released`，并对 `DetailWindowUi` / `DetailWindowHost` / `RootGrid` / `MicaSurface` / `WinUIWindow` 各留一个 `WeakReference`，每行快照读一次「建了几次 / 放了几次 / 还活着几个」。**注意：没有强制 GC 的那一行，`alive_objects` 含「只是还没回收」的对象，不是泄漏证据**——只有长跑的 `GC后` 行（`ForceCollectAndReport`，只在基准旗标下执行）才是。
+
+`native_top5` 是模块映像前五名（NVIDIA 驱动三件套通常占前四）。
+
 一键跑多轮（Release；脚本自己提权一次，然后逐轮启动 app、收集 CSV、清旗标）：
 
 ```powershell
-pwsh -File tools/memory-bench.ps1 -Count 5 -Label B3
+pwsh -File tools/memory-bench.ps1 -Count 5 -Label B3 -Scenario standard
 ```
 
-产物在 `artifacts/memory-bench/`：`B3-run1.csv`…、`B3-summary.txt`（每轮耗时 / 行数 / 是否失败）、每轮的当天日志 `B3-run1.log`（每轮的 `Show→PaintedChanged` 毫秒数只在日志里）。
+`-Scenario` 决定 app 里跑哪套剧本（脚本把名字写进 exe 旁的 `memory-bench-scenario.txt`，app 启动时读一次）：
+
+| 剧本 | 做什么 | 行数 | 用来回答 |
+| --- | --- | --- | --- |
+| `standard` | 稳定 2 分钟 → 开 1 次 → 30 次开合 → 设置窗开关 → 结束 | 8 | 开合成本、泄漏斜率、设置窗成本 |
+| `long` | 稳定 2 分钟 → 1 次开 → **300 次**开合（每 50 次快照一次）→ 结束态强制 GC | 12 | 增长是否线性、残留归谁 |
+| `long-smoke` | 同 `long` 但只 8 次、20 秒稳定期 | 7 | 改完代码先确认基准还活着 |
+| `settle` | **完全不开浮窗**：稳定 2 分钟后直接结束 | 2 | 只比 GC 设定，不受开合噪声干扰 |
+| `hold` | 开 1 次并钉选，等到 `memory-bench-stop.flag` 或 4 分钟 | 2 | 截屏对照时要让窗一直在 |
+
+产物在 `artifacts/memory-bench/`：`B3-run1.csv`…、`B3-run1-beat.txt`（UI 心跳：`ui_max_stall_ms` / `beat_ticks` / `gaps_over_50ms` / `max_gap_ms`）、`B3-summary.txt`（每轮耗时 / 行数 / 是否失败）、每轮的当天日志 `B3-run1.log`（`Show→PaintedChanged` 与 `首次构建` 的毫秒数只在日志里）。
 
 脚本刻意做的几件事：发现已有 `FluentMonitor` 在跑就**报错退出**（它不会杀不是自己启动的进程）；启动前删掉残留的 `shutdown.sentinel`（否则 app 一起来就退出）；旗标只在一轮的存在期间存在；每轮之间等 5 s，避免两个进程抢同一个日志文件。
 
 还有两条会让量测失真的坑，脚本已经处理：
 
 - **首次启动引导**。exe 旁没有 `settings.yaml` 时 app 视为新安装，会在启动时弹引导窗并**卡住约 2 分钟**，量测根本没开始。脚本在缺文件时先写一份只含 `startupGuideCompleted: true` 与 `elevationConsent: true` 的 `settings.yaml`（已有文件绝不覆盖），否则每轮白等两分钟。
-- **被截断的运行**。完整一轮写 7 行快照（`量测开始`、`稳定2分钟`、`详情1次`、`详情30次`、`设置窗口打开`、`设置窗口关闭`、`结束`）。少于 6 行说明 app 中途死了或被杀了，脚本记 `FAILED` 并退出非零——**半轮的 CSV 不许和完整轮平均**，否则「泄漏」会被一次早死洗掉。
+- **被截断的运行**。每个剧本有固定行数（上表），脚本按 `-Scenario` 校验。行数不足说明 app 中途死了或被杀了，脚本记 `FAILED` 并退出非零——**半轮的 CSV 不许和完整轮平均**，否则「泄漏」会被一次早死洗掉。历史上就吃过这个亏：一轮 176 秒只写了 1 行仍被当成 `ok`，因为当时只要求 ≥6 行而 `standard` 本来写 7 行。
 
 **版本对照**（每行 = 一个构建跑 `-Count N`，只比较**同一 `tag`** 跨构建的差）：
 
@@ -145,6 +161,8 @@ pwsh -File tools/memory-bench.ps1 -Count 5 -Label B3
 | B2 | B1 + `465491a` | 图示快取 LRU 64 + 关闭时清 WinUI 图示，到底值多少 |
 | B3 | B2 + `9af6c3f`（= main） | 隐藏时释放 Mica 控制器，常驻的那一个 DComp/Mica 表面值多少 |
 | B4 | B3 + `c6ce1cf`（关闭即销毁 WinUI 窗） | 每次开窗都新建一扇窗、关时只 `Hide()`，一扇窗值多少 MB |
+| B5 | `round3` 分支（多出句柄/GDI/窗口/弱引用列与 UI 心跳） | 残留在托管还是原生、GC 设定哪个有效（§10、§11） |
+| B4costura | B4 拆掉 Costura | 内嵌组件到底值多少（§8.1） |
 
 ## 4. 对照表（贴进 issue / PR 用这个格式）
 
@@ -235,3 +253,99 @@ B4 = `/d/bench/B4` 工作树：删 `FodyWeavers.xml`、删 csproj 里的 `Fody` 
 2. **闲置后关闭详情窗**：`c6ce1cf` 起 `Close()` 已经 `Dispose()` 整个 WinUI 窗，每次点击本来就走「新建」，重建成本就是首次点击的 **p50 143–149 ms**。也就是说这条目标已经等价达成，不需要再加「隐藏 N 秒后关闭」的计时器。
 3. **ReadyToRun**：**未实施**。R2R 只改善 JIT 与启动时间，不影响本任务量到的稳态 `private_ws`；它也不解决 Costura 的问题（内嵌组件是运行期 `Assembly.Load`，R2R 编的是 exe 自己的 native image）。将来若做，发布件仍要带 .NET 8 Desktop Runtime x64 与 Windows App Runtime 1.8（§70），且 `runtimeconfig.json` 必须随件发出，否则 §20 的 GC 设定静默失效。
 
+
+## 10. GC 设定的六变体对照（2026-11-27，`settle` 剧本，每个变体 3 轮）
+
+方法：不改代码，只替换 `bin/Release/net8.0-windows10.0.19041.0/win-x64/FluentMonitor.runtimeconfig.json`——MSBuild 把 csproj 的三行开关写进这个文件，所以换文件就等于换设定。每换一次跑 `-Scenario settle -Count 3`。`settle` 剧本**完全不开浮窗**，比的是「启动 + 静置 2 分钟」的成本，不含开合噪声。
+
+| 代号 | runtimeconfig | 量测开始（中位） | 结束（中位） | 结束态与 G0 差 |
+| --- | --- | --- | --- | --- |
+| G0 | 无（三项都不写） | 137.3 MB | 191.3 MB | — |
+| G1 | `System.GC.Concurrent=false` | 112.7 | 160.8 | −30.5 |
+| G2 | `System.Runtime.TieredPGO=false` | 137.3 | 185.4 | −5.9（G0 自身波动 11.1 MB，量不到） |
+| G3 | `System.GC.ConserveMemory=5` | 114.0 | 132.8 | −58.5 |
+| G4 | 三项全开（当时 csproj） | 83.1 | 135.5 | −55.8 |
+| G5 | 非并发 + `ConserveMemory=5`（无 TieredPGO） | 83.2 | ≈137.2 | −54.1 |
+
+每轮原始值（结束态私人工作集）：G0 200.7 / 191.3 / 189.6，G1 160.8 / 160.7 / 160.9，G2 185.6 / 184.9 / 185.4，G3 132.7 / 133.2 / 132.8，G4 134.5 / 135.6 / 135.5，G5 137.4 / 137.1。G5 第三轮跑完前汇总脚本已取数，故只取两轮。
+
+成本（`dotnet-counters collect --counters System.Runtime`，18 轮 = 6 变体 × 3；计数器真名是 `% Time in GC since last GC (%)`、`Time paused by GC (ms / 1 sec)`、`Allocation Rate (B / 1 sec)`、`GC Heap Size (MB)`）：
+
+- `% Time in GC` 均值 **0.44–0.89 %**（每个变体每一轮都在此区间，最大 1–2 %）；GC 造成的暂停 0.02–0.29 ms/s；分配率 0.9 MB/s（含启动的三轮 1.5–2.1）；`GC Heap Size` 均值 **27.0–28.0 MB，六个变体没有差别**。
+- UI 线程最大停顿（20 ms 心跳计时器，读 `-beat.txt`）：G0 **294**（那一轮撞上启动，随后两轮 39 / 29）、G1 37 / 38 / 40、G2 28 / 34 / 35、G3 28 / 28 / 39、G4 28 / 27 / 29、G5 35 / 28 / 29 ms。没有任何变体比 G0 多 20 ms，`gaps_over_50ms` 全程 0–2 次。
+
+结论：
+
+1. `System.GC.ConserveMemory=5` 是主力（结束态 −58 MB，启动基线 −23 MB），保留。
+2. `ConcurrentGarbageCollection=false` 也有效（−30 MB），而且是唯一把启动时 GC 次数从 6/6/6 拉到 18/18/18 的一项——它把回收提前做掉，代价是启动多花一点 CPU；启动基线压到 83 MB 的很大一部分来自它。保留。
+3. `TieredPGO=false` **量不到效果**：单独开 185.4 落在 G0 自己 11 MB 的波动内，从全开组里拿掉只差 1.7 MB（G5 vs G4），也落在该组 2.5 MB 的轮间波动内。PGO 影响的是代码堆与 JIT 工作量，不是常驻足迹，量不到符合预期——已由 `87604b6` 移除。
+4. 保留的那两项都没有让 `% Time in GC` 涨超过 2 个百分点、也没让 UI 最大停顿涨超过 20 ms，所以**没有「省了内存但付出可量测代价」需要用户裁决**。
+5. `GC Heap Size` 六变体相同，说明省下的不是托管堆，而是 GC 自己的账本、卡表与保留的段。
+6. 绝对值不能和 §8 的表直接比：那一轮跑的是 `standard`（含 30 次开合），这一轮是 `settle`，而且都带着 round-3 新增的心跳与句柄普查。同表内比较才成立。
+
+`ConserveMemory` 取 3 / 7 / 9 的对照**未量到**（每档 3 轮 × 6.5 分钟，按使用者「非必要测试不做」的指示跳过）。5 是当前值，要调的话照上表补测即可。
+
+## 11. 长跑：残留到底在哪（2026-11-27，`long` 剧本）
+
+`long` 剧本原计划 300 次开合、每 50 次一个采样点；按使用者指示中途停止，实际拿到 6 个点（50–200 次），全部在同一轮 CSV 里：
+
+| 时点 | 私人工作集 | Private Bytes | 托管堆 | 句柄 | GDI | 顶层窗口 | 线程 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 稳定2分钟 | 135.3 MB | 211.9 MB | 12.0 MB | 1432 | 16 | 12 | 105 |
+| 详情1次 | 168.8 | 258.5 | 19.6 | 2023 | 79 | 13 | 144 |
+| 开合50次 | 206.2 | 310.3 | 17.9 | 3564 | 901 | 15 | 144 |
+| 开合100次 | 235.6 | 352.3 | 32.2 | 5092 | 1749 | 15 | 143 |
+| 开合150次 | 253.7 | 380.8 | 27.9 | 6586 | 2561 | 15 | 142 |
+| 开合200次 | 265.9 | 398.5 | 25.4 | 8169 | 3413 | 15 | 141 |
+
+最小二乘斜率（50→200 次，共 150 次开合）：私人工作集 **403.4 KB/次**、Private Bytes **600.1 KB/次**、托管堆 **37.9 KB/次**、句柄 **+30.6/次**、GDI **+16.7/次**、顶层窗口 **0/次**、线程 **0/次**、USER 对象 0/次。增长是**直线**（没有趋于平台）。
+
+句柄类型普查（外部工具，约 190 次开合时，pid 12628，总句柄 7411）：`Section` 2289、`DxgkCompositionObject` 1926、`Event` 1307、`Composition` 356、`WaitCompletionPacket` 262、`Semaphore` 184、`Thread` 167、`File` 141、`Timer` 134、`Key` 128、`Mutant` 77。
+
+判读：
+
+- 每次多出来的 600 KB 里，托管堆只占 38 KB；**顶层窗口数与线程数完全不动**，所以不是窗泄漏、也不是线程泄漏。
+- 句柄全是 DirectComposition / DXGI 的合成对象及其 backing `Section`，外加 `Event`/`Semaphore` 这类等待原语 ⇒ **WinUI 3 / Windows App SDK 的合成资源没有随窗销毁而释放**。这是原生（DComp/DXGI）残留，没有可以「修」的托管引用可断。
+- 因此本轮**没有托管修复项**。上游 issue 编号未查证，这里不写（只记现象与数据）。`c6ce1cf` 之后每次开合从 2.4–3.5 MB 降到约 0.6 MB（§8），剩下的 0.6 MB 就是上面这些合成对象。
+
+未量到，并说明原因：
+
+- `dotnet-gcdump` 三次对照（0/150/300 次）——300 次那一轮按使用者指示取消；采集跑过，报告没做。
+- 弱引用的「强制两次 GC 后存活」行——只在 `long` 剧本的结束步出现（`GC后` 行），200 次被 terminate 时还没走到；中途的 `alive_objects` 含「只是还没回收」的对象，不能当泄漏证据。
+
+## 12. 主题三态与运行中切换（2026-11-27）
+
+个人化设定（HKCU `Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`）：开测前 `AppsUseLightTheme=0`、`SystemUsesLightTheme=0`、`EnableTransparency=1`；备份写在 `artifacts/personalization-backup.json`（**不提交**），还原用新增的 `tools/restore-personalization.ps1 -Backup <路径>`（写回三个值 + 广播 `WM_SETTINGCHANGE` 的 `ImmersiveColorSet` + 回读核对，不一致则 exit 1）。每一轮结束后脚本回读三项都是 `ok`。
+
+方法与 §64 完全相同（`SetWindowPos` 把原生设置窗移到浮窗矩形 0,496 436×896；`CopyFromScreen` 而不是 `PrintWindow`；取 2 px 步长的众数）：
+
+| 状态 | 浮窗主色 | 原生设置窗主色（同一秒、同一矩形） | 差 |
+| --- | --- | --- | --- |
+| 深色（默认） | `42,44,46`（28.5 %） | `41,43,47`（13.8 %） | **+1/+1/−1** |
+| 浅色 | `251,251,253`（84.9 %） | `249,250,251`（73.8 %） | **+2/+1/+2** |
+| 透明效果关闭 | `44,44,44`（86.8 %，全域均匀） | `27,27,28`（设置窗自身更暗） | — |
+
+浅色 5 轮全部一致；深色 6 轮（含一次隐藏控制台的截图）全部与 §64 的深色值逐字节相同。浅色差 +2/+1/+2，在 ±3 级门限内。
+
+接缝（内容区 vs 标题带，同为 2 px 取样、x 250–424）：深色标题带 `40.0,42.0,46.3` vs 内容区 `42.0,44.0,48.1`（标题带暗 1.5–2 级，因为标题带是裸材质、没有覆盖层）；浅色 `249.3,249.7,252.3` vs `251.0,251.0,253.0`（1.7 级）。内容区内部逐行差 ≤1 级，**没有断层**。
+
+透明效果关闭：浮窗 `44,44,44` 全域均匀，正好是 WinUI 深色 `SolidBackgroundFillColorBase`，桌布不透色。日志显示 `MicaSurface：OnTargetConnected 成功 … Painted=True`——**透明效果关掉时 `MicaController.IsSupported()` 仍返回 true，是 DWM 把材质画成实色**；所以应用自己的「Painted=false → 换 SolidBackgroundFillColorBase 画刷」分支这次没有被走到（**未验证**，不能宣称那条路可用）。切回 `EnableTransparency=1` 后材质自动回来，不需要重启。
+
+运行中切换（钉选状态下深 → 浅 → 深，每次切换后 +1 s 与 +3 s 各截一张，共 6 帧）：六帧众数**全部是** `42,44,46`，内容带 39.3–40.0 / 42.0–42.6 / 50.1–50.7 ⇒ **浮窗不跟随运行中的主题切换**。原因不在浮窗，而在整支进程：`FluentStyle.RefreshTheme()` 只在 `!_themeKnown` 时被调用（`src/UI/SystemUi/FluentStyle.cs:203`），全仓没有任何主题变更监听（没有 `WM_SETTINGCHANGE` / `ImmersiveColorSet` / `UserPreferenceChanged` 订阅；只有前景钩子的 `SetWinEventHook`）。主题只在启动时读一次注册表。这是**应用级**行为，改它等于改任务栏覆盖层，超出本轮范围，列为后续项（实现方式：监听 `WM_SETTINGCHANGE` 的 `ImmersiveColorSet`，刷新 `FluentStyle` 后对已开着的详情窗调 `ApplyTheme()`，材质侧靠 `ActualThemeChanged` 自动跟上）。
+## 13. 基准代码要不要编进正式 exe（2026-11-27 的取舍）
+
+现状：`src/Bench/*`（`MemoryBench`、`InstanceTracker`、`ProcessProbe`）与 `App` 里的四个 `Bench` 回调都编在正式 exe 里，靠 exe 旁的旗标文件启用（`memory-bench.flag` 开跑、`memory-trace.flag` 开日志快照、`memory-gcdump.flag` 开 gcdump、`memory-bench-scenario.txt` 选剧本）。
+
+**风险面**：旗标在 exe 所在目录，普通用户对该目录有写权限（解压/便携安装），所以「误触」在理论上是可能的。实际失控需要同时满足三件事：写出 `memory-bench.flag`、在该目录启动 app、并且不手动关它——那之后 app 会自己跑 5 分钟剧本然后 `Shutdown()`，日志里从第一行就写明 `memory-bench：`。`InstanceTracker` 与 `ProcessProbe` 只有在旗标存在时才记录/采样；`ForceCollectAndReport` 只在 `long` 剧本的结束步调用。
+
+**两种做法**：
+
+| | 旗标（现状） | `#if FM_BENCH` 条件编译 |
+| --- | --- | --- |
+| 正式发布件里有无该代码 | 有（约 30 KB IL + 三个类型） | 无 |
+| 误触风险 | 需要写文件到安装目录 | 0（代码不在） |
+| 量测版本与发布版本是否同一个二进制 | 是（同一构建直接跑） | 否（必须另外建 `-c Release -p:DefineConstants=FM_BENCH`，量到的不是发布件） |
+| 使用者回报问题时能否原地开量测 | 能（放一个空文件即可） | 不能 |
+| 维护成本 | 每加字段只改一处 | 每处调用都要 `#if` 包夹，漏一处就是正式件里残留半套（`App` 那四个接口成员、`Logger.MemorySnapshot`、`DetailWindowUi`/`DetailWindowHost` 的构造与释放点） |
+
+**建议：保留旗标写法，不引入 `FM_BENCH`。** 理由：(1) 这套量测的价值就在「和发布件同一个二进制」，条件编译会破坏这一点，量到的就不算数；(2) 误触要写文件到安装目录，而写进去之后的表现是可观测且无害的（自己退出，日志说明白），不是静默降级；(3) 真正需要防的是「自动跑完就把进程关掉」——那一点已经用**只跑一轮、跑完 `Shutdown`、并在日志开头写明**控制住了。若将来要彻底消掉这份代码，正确做法不是 `#if`，而是把它拆成独立的 `FluentMonitor.Bench` 组件在发布流程里排除，`tools/pack.ps1` 已经能区分发布目录。
