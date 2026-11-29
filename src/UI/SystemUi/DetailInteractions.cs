@@ -36,6 +36,11 @@ namespace FluentMonitor.UI.SystemUi
 
         internal static WUXM.ImageSource Resolve(string exePath)
         {
+            // Bench isolation only (memory-bench.flag + a gdi-* scenario): draw blank slots so the
+            // popup's GDI slope can be measured without the icon pipeline.
+            if (Bench.BenchSwitches.SuppressIcons)
+                return null;
+
             string key = exePath ?? string.Empty;
             if (s_winUiIcons.TryGetValue(key, out LinkedListNode<KeyValuePair<string, WUXM.ImageSource>> hit))
             {

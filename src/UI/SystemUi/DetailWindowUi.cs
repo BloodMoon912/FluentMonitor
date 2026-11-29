@@ -906,6 +906,14 @@ namespace FluentMonitor.UI.SystemUi
                 return;
             }
 
+            // Bench isolation only (gdi-bare): the shell and window without any page content.
+            if (Bench.BenchSwitches.SuppressPages)
+            {
+                _pageHost.Children.Clear();
+                _headerHost?.Children.Clear();
+                return;
+            }
+
             DetailKit.Page page = BuildPageFor(_column);
             _fitChecked = false;
 

@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Windows.Threading;
+using FluentMonitor.UI.SystemUi;
 
 namespace FluentMonitor.Bench
 {
@@ -50,6 +51,15 @@ namespace FluentMonitor.Bench
     /// <item><c>hold</c> — open the popup, pin it and stay up until <c>memory-bench-stop.flag</c>
     /// appears (or a four minute cap), so an external script can flip the system theme with the
     /// window on screen.</item>
+    /// <item><c>gdi-base</c>, <c>gdi-noicon</c>, <c>gdi-nomica</c> — 30 s settle then 100 popup
+    /// cycles sampled every 50, with nothing suppressed / icons suppressed / the Mica controller
+    /// suppressed. Attribution, not a leak verdict: the three slopes differ by what the suppressed
+    /// subsystem costs per open.</item>
+    /// <item><c>gdi-bare</c> — the same as <c>gdi-base</c> with no page content, so the window +
+    /// shell can be measured against the page tree. <c>gdi-check</c> is the 200-cycle form of
+    /// <c>gdi-base</c>, used to verify a fix.</item>
+    /// <item><c>gdi-iconwork</c> — the icon path on its own: 1000 resolve calls in four batches with
+    /// the WinUI icon cache cleared between calls (what a popup pays per icon), no popup at all.</item>
     /// </list>
     ///
     /// <para>Every sample is one CSV row in <c>logs/memory-bench-yyyyMMdd-HHmmss.csv</c>; the UI
@@ -92,6 +102,10 @@ namespace FluentMonitor.Bench
         // Where the slow gaps happened (milliseconds since the first beat), so a 600ms hitch can be
         // told apart from a snapshot that stopped the UI thread itself.
         private readonly System.Collections.Generic.List<long> _slowMarks = new System.Collections.Generic.List<long>();
+
+        private List<string> _iconPaths;
+        private int _iconIndex;
+        private Microsoft.UI.Xaml.Window _probeWindow;
         private DateTime _lastHoldLog = DateTime.UtcNow;
 
         /// <summary>True when <c>memory-bench.flag</c> sits next to the exe. Looked up once — the
@@ -197,6 +211,68 @@ namespace FluentMonitor.Bench
                     plan.ExpectedSamples = 8;
                     break;
 
+                case "gdi-base":
+                case "gdi-noicon":
+                case "gdi-nomica":
+                case "gdi-bare":
+                    // Attribution runs: short settle, 100 cycles, two slope points. Same shape for
+                    // all of them so the slopes subtract cleanly.
+                    plan.SettleMs = 30000;
+                    plan.SettleTag = "稳定30秒";
+                    plan.Cycles = 100;
+                    plan.SampleEvery = 50;
+                    plan.AfterFirstOpenMs = 5000;
+                    plan.AfterCyclesMs = 10000;
+                    plan.Settings = false;
+                    plan.AfterSettingsMs = 0;
+                    plan.ExpectedSamples = 7;
+                    plan.Icons = name != "gdi-noicon";
+                    plan.Mica = name != "gdi-nomica";
+                    plan.Pages = name != "gdi-bare";
+                    break;
+
+                case "gdi-check":
+                    // Gate-1 verification: 200 cycles in the same shape, sampled every 50.
+                    plan.SettleMs = 30000;
+                    plan.SettleTag = "稳定30秒";
+                    plan.Cycles = 200;
+                    plan.SampleEvery = 50;
+                    plan.AfterFirstOpenMs = 5000;
+                    plan.AfterCyclesMs = 10000;
+                    plan.Settings = false;
+                    plan.AfterSettingsMs = 0;
+                    plan.ExpectedSamples = 9;
+                    break;
+
+                case "gdi-window":
+                case "gdi-wincontent":
+                    // Micro-benchmark of WinUI itself, outside the popup: create and close N bare
+                    // windows (gdi-window), or keep one window and swap its content N times
+                    // (gdi-wincontent). Whichever leaks tells us whether the cost is the window or
+                    // the XAML tree, and whether any app-side change can reach it at all.
+                    plan.SettleMs = 20000;
+                    plan.SettleTag = "稳定20秒";
+                    plan.WindowWork = 100;
+                    plan.ReuseProbeWindow = name == "gdi-wincontent";
+                    plan.SingleOpenFirst = false;
+                    plan.Cycles = 0;
+                    plan.Settings = false;
+                    plan.AfterSettingsMs = 0;
+                    plan.ExpectedSamples = 7;
+                    break;
+
+                case "gdi-iconwork":
+                    // The icon path alone: no popup, no window, no material.
+                    plan.SettleMs = 30000;
+                    plan.SettleTag = "稳定30秒";
+                    plan.IconWork = 1000;
+                    plan.SingleOpenFirst = false;
+                    plan.Cycles = 0;
+                    plan.Settings = false;
+                    plan.AfterSettingsMs = 0;
+                    plan.ExpectedSamples = 7;
+                    break;
+
                 case "settle":
                     // No popup at all: the idle steady state only, so the runtimeconfig knobs can be
                     // compared without any open/close test (round 3, user directive m01436).
@@ -227,6 +303,9 @@ namespace FluentMonitor.Bench
 
         private void Run()
         {
+            BenchSwitches.SuppressIcons = !_plan.Icons;
+            BenchSwitches.SuppressMica = !_plan.Mica;
+            BenchSwitches.SuppressPages = !_plan.Pages;
             BuildSteps();
             if (_steps.Count == 0)
             {
@@ -282,7 +361,37 @@ namespace FluentMonitor.Bench
             }
 
             // Settle: startup is over, the overlay is up, the prewarm has been collected.
-            _steps.Add(Step.After(_plan.SettleMs, "稳定2分钟"));
+            _steps.Add(Step.After(_plan.SettleMs, _plan.SettleTag));
+
+            if (_plan.WindowWork > 0)
+            {
+                int batch = Math.Max(1, _plan.WindowWork / 4);
+                for (int done = batch; done <= _plan.WindowWork; done += batch)
+                {
+                    int count = batch;
+                    int reached = done;
+                    _steps.Add(Step.Do(0, "窗口" + reached.ToString(CultureInfo.InvariantCulture), () => WindowWorkBatch(count)));
+                }
+                _steps.Add(Step.Do(0, null, CloseProbeWindow));
+                _steps.Add(Step.After(0, "结束"));
+                _steps.Add(Step.Do(0, null, _host.BenchQuit));
+                return;
+            }
+
+            if (_plan.IconWork > 0)
+            {
+                BuildIconPaths();
+                int batch = Math.Max(1, _plan.IconWork / 4);
+                for (int done = batch; done <= _plan.IconWork; done += batch)
+                {
+                    int count = batch;
+                    int reached = done;
+                    _steps.Add(Step.Do(0, "图标" + reached.ToString(CultureInfo.InvariantCulture), () => IconWorkBatch(count)));
+                }
+                _steps.Add(Step.After(0, "结束"));
+                _steps.Add(Step.Do(0, null, _host.BenchQuit));
+                return;
+            }
 
             if (_plan.Hold)
             {
@@ -359,6 +468,130 @@ namespace FluentMonitor.Bench
             }
 
             _steps.Add(Step.Do(0, null, _host.BenchQuit));
+        }
+
+        /// <summary>Bare WinUI windows, with nothing from this app in them: the smallest thing that
+        /// can be measured. Either a new window per iteration (and closed again) or one window whose
+        /// content is replaced — the two shapes the popup has had historically.</summary>
+        private void WindowWorkBatch(int count)
+        {
+            try
+            {
+                WinUi.EnsureStarted();
+            }
+            catch (Exception ex)
+            {
+                Logger.WarnOnce("bench-winui-start", "bench：WinUI 启动失败", ex);
+                return;
+            }
+
+            for (int i = 0; i < count; i++)
+            {
+                try
+                {
+                    if (_plan.ReuseProbeWindow)
+                    {
+                        if (_probeWindow == null)
+                        {
+                            _probeWindow = new Microsoft.UI.Xaml.Window();
+                            _probeWindow.Activate();
+                        }
+
+                        _probeWindow.Content = null;
+                        _probeWindow.Content = new Microsoft.UI.Xaml.Controls.Grid();
+                    }
+                    else
+                    {
+                        var window = new Microsoft.UI.Xaml.Window();
+                        window.Content = new Microsoft.UI.Xaml.Controls.Grid();
+                        window.Activate();
+                        window.Close();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.WarnOnce("bench-window-work", "bench：WinUI 窗口操作失败", ex);
+                }
+            }
+        }
+
+        private void CloseProbeWindow()
+        {
+            var window = _probeWindow;
+            _probeWindow = null;
+            if (window == null)
+            {
+                return;
+            }
+
+            try
+            {
+                window.Close();
+            }
+            catch (Exception ex)
+            {
+                Logger.WarnOnce("bench-window-close", "bench：关闭探测窗口失败", ex);
+            }
+        }
+
+        /// <summary>Distinct exe paths of the processes that are running now: the same population the
+        /// popup's process list resolves icons for.</summary>
+        private void BuildIconPaths()
+        {
+            _iconPaths = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                foreach (Process process in Process.GetProcesses())
+                {
+                    try
+                    {
+                        string path = process.MainModule?.FileName;
+                        if (!string.IsNullOrEmpty(path) && seen.Add(path))
+                            _iconPaths.Add(path);
+                    }
+                    catch
+                    {
+                        // A process we may not inspect; the popup's list skips those too.
+                    }
+                    finally
+                    {
+                        process.Dispose();
+                    }
+
+                    if (_iconPaths.Count >= 40)
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.WarnOnce("bench-icon-paths", "bench：列出进程失败", ex);
+            }
+
+            Logger.Info("memory-bench：图标负载使用 " + _iconPaths.Count.ToString(CultureInfo.InvariantCulture) + " 个进程路径");
+        }
+
+        /// <summary>One batch of the icon path exactly as the popup pays it: the WinUI icon cache is
+        /// cleared between calls so every call re-creates the WinUI image from the cached PNG, and the
+        /// WPF side resolves through the same LRU the popup uses.</summary>
+        private void IconWorkBatch(int count)
+        {
+            if (_iconPaths == null || _iconPaths.Count == 0)
+                return;
+
+            for (int i = 0; i < count; i++)
+            {
+                string path = _iconPaths[_iconIndex++ % _iconPaths.Count];
+                DetailProcessIconBridge.ClearWinUiIcons();
+                try
+                {
+                    DetailProcessIconBridge.Resolve(path);
+                }
+                catch (Exception ex)
+                {
+                    Logger.WarnOnce("bench-icon-work", "bench：图标解析失败", ex);
+                }
+            }
         }
 
         private void OnTick(object sender, EventArgs e)
@@ -701,6 +934,24 @@ namespace FluentMonitor.Bench
         {
             internal string Name = "standard";
             internal int SettleMs = 120000;
+
+            // The settle row is named after its duration, because the gdi-* scenarios settle for
+            // 30 s and a row tagged '稳定2分钟' there would be a lie in every CSV.
+            internal string SettleTag = "稳定2分钟";
+
+            // Bench isolation (BenchSwitches): false means the subsystem is skipped for this
+            // scenario so its share of the slope can be read off by subtraction.
+            internal bool Icons = true;
+            internal bool Mica = true;
+            internal bool Pages = true;
+
+            // Resolve this many process icons and nothing else (gdi-iconwork).
+            internal int IconWork;
+
+            // Create/close this many bare WinUI windows (gdi-window), or swap one window's content
+            // this many times (gdi-wincontent).
+            internal int WindowWork;
+            internal bool ReuseProbeWindow;
             internal bool SingleOpenFirst = true;
             internal int AfterFirstOpenMs = 30000;
             internal int Cycles = 30;

@@ -149,6 +149,14 @@ namespace FluentMonitor.UI.SystemUi
 
             // The controller's theme comes from the tree it paints behind, not from a process-wide
             // flag: a live switch and a per-window RequestedTheme both change ActualTheme only (§67).
+            // Bench isolation only (gdi-nomica): no controller at all, so the popup keeps the
+            // opaque fallback layer and the composition path contributes nothing to the slope.
+            if (Bench.BenchSwitches.SuppressMica)
+            {
+                HasMaterial = false;
+                return;
+            }
+
             _surface = new MicaSurface { ThemeSource = _content };
             Bench.InstanceTracker.Created("MicaSurface");
             _surface.PaintedChanged += OnSurfacePaintedChanged;

@@ -212,6 +212,15 @@ namespace FluentMonitor
                 // dialog on a graceful exit). Skip when stopping; Prewarm itself also
                 // never throws (it is a pure optimization).
                 if (_stopping) return;
+                if (Bench.BenchSwitches.NoPrewarm)
+                {
+                    // Attribution only: a settle run with memory-no-prewarm.flag exists to show
+                    // what the process holds when WinUI is never initialised, which is the floor a
+                    // two-process split would actually buy. The shipped app never sets it.
+                    Logger.Info("预热跳过：memory-no-prewarm.flag");
+                    Logger.MemorySnapshot("预热跳过");
+                    return;
+                }
                 // Measured either side of the warm-up so the "defer Prewarm" proposal can be
                 // argued with numbers: 预热前 is everything startup built, 预热后 differs only by
                 // the warm-up in front of it.
