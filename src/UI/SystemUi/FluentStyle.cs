@@ -163,6 +163,10 @@ namespace FluentMonitor.UI.SystemUi
         internal static void SetTheme(bool light, bool backdrop)
         {
             if (_themeKnown && _light == light && _backdrop == backdrop) return;
+
+            // A first read is not a change: only surfaces that were already built have something
+            // to redo (round-4 task 2).
+            bool hadTheme = _themeKnown;
             _light = light;
             _backdrop = backdrop;
             _themeKnown = true;
@@ -172,6 +176,40 @@ namespace FluentMonitor.UI.SystemUi
             _buttonTemplatesFailed.Clear();
             _fadeSupported = true;
             _reportedTemplatePath = false;
+
+            if (!hadTheme)
+                return;
+
+            try
+            {
+                ThemeChanged?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                Logger.WarnOnce("fluent-theme-event", "主题变更回调失败", ex);
+            }
+        }
+
+        /// <summary>Raised when the palette actually changed — never on the first read. Only surfaces
+        /// that opt in listen: the detail popup does, the taskbar overlay deliberately does not, so a
+        /// running overlay keeps the behaviour it had before this event existed (round-4 task 2).</summary>
+        internal static event Action ThemeChanged;
+
+        /// <summary>Re-reads the system theme and returns true when it differs from the theme in use.
+        /// A popup is built fresh on every click, so it calls this before building to avoid inheriting
+        /// the theme the process read at startup. The value is process-wide: anything built after this
+        /// call uses the new theme too, which is why only the popup's own window calls it.</summary>
+        internal static bool RefreshThemeFromSystem()
+        {
+            EnsureTheme();
+            bool light = ReadLightTheme();
+            if (light == _light)
+            {
+                return false;
+            }
+
+            SetTheme(light, DwmMaterial.IsBackdropSupported);
+            return true;
         }
 
         /// <summary>Reads the system theme from the registry (the same key the app's other

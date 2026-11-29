@@ -93,6 +93,9 @@ namespace FluentMonitor.UI.SystemUi
         private bool _closed;
         private bool _disposed;
 
+        // Popup-lifetime listener for the system colour/theme broadcast (task 2).
+        private Windows.UI.ViewManagement.UISettings _uiSettings;
+
         // Section paging (§6 no-scroll + 2026-11-26 review 2.3): when even the compressed density is
         // taller than the work area, the page's blocks are grouped into pages that each fit and the
         // pager below them flips between the groups. Nothing is clipped and nothing is dropped.
@@ -468,6 +471,13 @@ namespace FluentMonitor.UI.SystemUi
             // RPC_E_WRONG_THREAD (the settings window does the same on its first line).
             WinUi.EnsureStarted();
 
+            // Every click builds this window from scratch, so it must not inherit the theme the
+            // process read at startup: re-read the system theme before the shell is built (§67).
+            if (FluentStyle.RefreshThemeFromSystem())
+            {
+                Logger.Info("详情浮窗：系统主题已改变，按当前主题建窗（" + (FluentStyle.IsLight ? "浅色" : "深色") + "）");
+            }
+
             _root = BuildShell();
 
             _host = new DetailWindowHost();
@@ -491,6 +501,11 @@ namespace FluentMonitor.UI.SystemUi
             // would dismiss itself right after opening, exactly as the menu once did).
             _host.Dismissed += OnSurfaceDismissed;
             _host.Closed += MarkClosed;
+
+            // Live theme switch while the window is on screen: the popup subscribes, the taskbar
+            // overlay does not, so the overlay's colours never change under this change.
+            FluentStyle.ThemeChanged += OnFluentThemeChanged;
+            SubscribeColorValues();
 
             _closed = false;
         }
@@ -697,6 +712,88 @@ namespace FluentMonitor.UI.SystemUi
         private void OnRootActualThemeChanged(FrameworkElement sender, object args)
         {
             ApplySurfaceLayer(_host != null && _host.HasMaterial);
+        }
+
+        /// <summary>The process-wide palette changed while this window is on screen: re-theme the
+        /// tree and the DWM frame. The material follows on its own, because MicaSurface reads the
+        /// root's ActualTheme and OnRootActualThemeChanged replaces the layer.</summary>
+        private void OnFluentThemeChanged()
+        {
+            if (_disposed || _closed)
+            {
+                return;
+            }
+
+            ApplyTheme();
+            _host?.ApplyThemeToFrame(FluentStyle.IsLight);
+        }
+
+        /// <summary>Listens for the system's colour/theme broadcast for the popup's lifetime only.
+        /// The event arrives on a worker thread, so the refresh is queued onto the XAML thread, where
+        /// <see cref="FluentStyle.RefreshThemeFromSystem"/> raises <c>ThemeChanged</c> if anything
+        /// actually changed (accent-only changes resolve to no change and repaint nothing).</summary>
+        private void SubscribeColorValues()
+        {
+            if (_uiSettings != null)
+            {
+                return;
+            }
+
+            try
+            {
+                _uiSettings = new Windows.UI.ViewManagement.UISettings();
+                _uiSettings.ColorValuesChanged += OnColorValuesChanged;
+            }
+            catch (Exception ex)
+            {
+                _uiSettings = null;
+                Logger.WarnOnce("detail-theme-watch", "详情浮窗订阅系统色彩变更失败", ex);
+            }
+        }
+
+        private void UnsubscribeColorValues()
+        {
+            var settings = _uiSettings;
+            _uiSettings = null;
+            if (settings == null)
+            {
+                return;
+            }
+
+            try
+            {
+                settings.ColorValuesChanged -= OnColorValuesChanged;
+            }
+            catch (Exception ex)
+            {
+                Logger.WarnOnce("detail-theme-watch-off", "详情浮窗退订系统色彩变更失败", ex);
+            }
+        }
+
+        private void OnColorValuesChanged(Windows.UI.ViewManagement.UISettings sender, object args)
+        {
+            var root = _root;
+            if (root == null)
+            {
+                return;
+            }
+
+            Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread()?.TryEnqueue(() =>
+            {
+                if (_disposed || _closed)
+                {
+                    return;
+                }
+
+                try
+                {
+                    FluentStyle.RefreshThemeFromSystem();
+                }
+                catch (Exception ex)
+                {
+                    Logger.WarnOnce("detail-theme-refresh", "详情浮窗跟随系统主题失败", ex);
+                }
+            });
         }
 
         /// <summary>
@@ -1615,6 +1712,9 @@ namespace FluentMonitor.UI.SystemUi
             {
                 _host.MaterialChanged -= OnMaterialChanged;
             }
+
+            FluentStyle.ThemeChanged -= OnFluentThemeChanged;
+            UnsubscribeColorValues();
 
             if (_root != null)
             {

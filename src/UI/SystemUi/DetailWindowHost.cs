@@ -120,6 +120,26 @@ namespace FluentMonitor.UI.SystemUi
         /// Only called while the window is meant to be on screen: an attached controller holds a
         /// compositor target and its own device buffers for as long as it stays attached, and this
         /// popup spends most of the day hidden.</summary>
+        /// <summary>Re-applies the DWM frame colour after a theme switch: the caption and frame keep
+        /// the colour they were created with, and the popup is the only surface that re-themes while
+        /// it is on screen (round-4 task 2).</summary>
+        internal void ApplyThemeToFrame(bool light)
+        {
+            if (_disposed || _window == null || _hwnd == IntPtr.Zero)
+            {
+                return;
+            }
+
+            try
+            {
+                DwmMaterial.ApplyMaterialFrame(_hwnd, light);
+            }
+            catch (Exception ex)
+            {
+                Logger.WarnOnce("detail-frame-theme", "详情浮窗边框配色更新失败", ex);
+            }
+        }
+
         private void AttachMaterial()
         {
             if (_window == null || _disposed || _surface != null)
