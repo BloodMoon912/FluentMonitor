@@ -282,6 +282,19 @@ namespace FluentMonitor.Bench
                     plan.ExpectedSamples = 2;
                     break;
 
+                case "open-once":
+                    // One popup, nothing else: the cost of the FIRST open (the 详情浮窗/详情1次 sample
+                    // pair plus the log line "詳情浮窗首次建構 Nms"), with no open/close stress test.
+                    plan.SettleMs = 15000;
+                    plan.SettleTag = "稳定15秒";
+                    plan.AfterFirstOpenMs = 3000;
+                    plan.Cycles = 0;
+                    plan.Settings = false;
+                    plan.AfterSettingsMs = 0;
+                    plan.AfterCyclesMs = 10000;
+                    plan.ExpectedSamples = 5;
+                    break;
+
                 case "hold":
                     plan.SettleMs = 15000;
                     plan.Hold = true;
@@ -440,7 +453,7 @@ namespace FluentMonitor.Bench
 
             // Sampled BEFORE the idle wait: an idle wait lets ScheduleIdleTrim collect, which would
             // hide the popup's own residue behind a GC.
-            if (_plan.SampleEvery <= 0)
+            if (_plan.SampleEvery <= 0 && _plan.Cycles > 0)
             {
                 _steps.Add(Step.After(0, "详情30次"));
             }

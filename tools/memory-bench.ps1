@@ -54,6 +54,7 @@ switch ($scenario) {
     'long-smoke' { $expectedRows = 7 }
     'hold'       { $expectedRows = 2 }
     'settle'     { $expectedRows = 2 }
+ 'open-once'  { $expectedRows = 5 }
     'gdi-base'   { $expectedRows = 7 }
     'gdi-noicon' { $expectedRows = 7 }
     'gdi-nomica' { $expectedRows = 7 }
@@ -62,7 +63,7 @@ switch ($scenario) {
     'gdi-window' { $expectedRows = 7 }
     'gdi-wincontent' { $expectedRows = 7 }
     'gdi-iconwork' { $expectedRows = 7 }
-    default      { throw ("unknown scenario '{0}' - use standard, long, long-smoke, hold, settle, gdi-base, gdi-noicon, gdi-nomica, gdi-bare, gdi-check, gdi-window, gdi-wincontent or gdi-iconwork" -f $Scenario) }
+    default      { throw ("unknown scenario '{0}' - use standard, long, long-smoke, hold, settle, open-once, gdi-base, gdi-noicon, gdi-nomica, gdi-bare, gdi-check, gdi-window, gdi-wincontent or gdi-iconwork" -f $Scenario) }
 }
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
