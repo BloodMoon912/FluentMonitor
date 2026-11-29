@@ -33,9 +33,9 @@ jobs:
         shell: pwsh
         run: |
           $tag = $env:GITHUB_REF_NAME -replace '^v', ''
-          $text = [IO.File]::ReadAllText('task_monitor.csproj', [Text.Encoding]::UTF8)
+          $text = [IO.File]::ReadAllText('FluentMonitor.csproj', [Text.Encoding]::UTF8)
           $vm = [regex]::Match($text, '<Version>\s*([^<]+?)\s*</Version>')
-          if (-not $vm.Success) { throw '<Version> not found in task_monitor.csproj' }
+          if (-not $vm.Success) { throw '<Version> not found in FluentMonitor.csproj' }
           $ver = $vm.Groups[1].Value.Trim()
           $im = [regex]::Match($text, '<InformationalVersion>\s*([^<]+?)\s*</InformationalVersion>')
           $info = ''
@@ -44,7 +44,7 @@ jobs:
           $accepted = @($ver)
           if ($info) { $accepted += $info }
           if ($accepted -notcontains $tag) {
-              throw "tag $($env:GITHUB_REF_NAME) 与 csproj 版本不一致：<Version>=$ver，<InformationalVersion>=$info —— 先发版前同步 task_monitor.csproj"
+              throw "tag $($env:GITHUB_REF_NAME) 与 csproj 版本不一致：<Version>=$ver，<InformationalVersion>=$info —— 先发版前同步 FluentMonitor.csproj"
           }
           Write-Host "version check OK: tag=$tag, Version=$ver, InformationalVersion=$info"
 
