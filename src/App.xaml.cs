@@ -228,10 +228,11 @@ namespace FluentMonitor
                 var prewarmWatch = System.Diagnostics.Stopwatch.StartNew();
                 new UI.SystemUi.DetailWindowUi(null, _sampling).Prewarm();
                 prewarmWatch.Stop();
-                Logger.Info($"预热耗时：{prewarmWatch.Elapsed.TotalMilliseconds:F1}ms（WinUI core + 控制项样式 + 五个页面树）");
+                Logger.Info($"预热耗时：{prewarmWatch.Elapsed.TotalMilliseconds:F1}ms（WinUI core + 控制项样式）");
                 Logger.MemorySnapshot("预热后");
-                // Collect the throwaway page trees, but keep the warmed JIT/style/render
-                // pages resident — see ScheduleIdleTrim / SystemInfo.TrimMemory.
+                // The warm-up leaves nothing throwaway behind any more (the page trees are no
+                // longer built here, docs/memory-measurement.md §14), so this trim only returns
+                // the JIT/style pages touched once — see ScheduleIdleTrim / SystemInfo.TrimMemory.
                 SystemInfo.TrimMemory();
                 Logger.MemorySnapshot("预热完成");
             }), System.Windows.Threading.DispatcherPriority.Background);

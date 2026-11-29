@@ -391,21 +391,17 @@ namespace FluentMonitor.UI.SystemUi
             Logger.MemorySnapshot("详情浮窗关闭");
         }
 
-        /// <summary>Warm the WinUI stack and the five page trees so the first click is not the
-        /// first time any of this runs. Never throws (the WPF shell's Prewarm contract).</summary>
+        /// <summary>Warm the WinUI stack (core + control styles) so the first click is not the
+        /// first time WinUI starts. The five page trees used to be built here as well and no longer
+        /// are: measured 2026-11-29 (docs/memory-measurement.md §14) they cost 4.8 MB of steady
+        /// idle for 22.6 ms of first-open time, and MeasureTallestPageDip already builds all five
+        /// off-tree on every open, so the work is paid exactly once either way. Never throws (the
+        /// WPF shell's Prewarm contract).</summary>
         internal void Prewarm()
         {
             try
             {
                 WinUi.EnsureStarted();
-
-                // Building the pages resolves their brushes and fonts once; the objects are
-                // throwaway. Not on a window, so nothing is shown.
-                DetailPages.Cpu();
-                DetailPages.Ram();
-                DetailPages2.Disk();
-                DetailPages2.Gpu();
-                DetailPages2.Net();
             }
             catch (Exception ex)
             {
@@ -851,7 +847,7 @@ namespace FluentMonitor.UI.SystemUi
         /// <summary>
         /// The five page trees, by column. <see cref="BuildPage"/> uses the one it shows;
         /// <see cref="MeasureTallestPageDip"/> builds all of them off-tree to size the window, which
-        /// is the same work <see cref="Prewarm"/> already does.
+        /// is the same work every open pays for, warm-up or not.
         /// </summary>
         private static DetailKit.Page BuildPageFor(int column)
         {

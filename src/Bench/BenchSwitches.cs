@@ -30,5 +30,6 @@ namespace FluentMonitor.Bench
 
         static readonly bool _noPrewarm =
             System.IO.File.Exists(System.IO.Path.Combine(AppContext.BaseDirectory, "memory-no-prewarm.flag"));
+
     }
 }
