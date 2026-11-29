@@ -18,16 +18,16 @@
     <UseWPF>true</UseWPF>
     <!-- Assembly identity + version info. Version drives AssemblyVersion / AssemblyFileVersion
          (and the fallback InformationalVersion), so it must stay four numeric parts; the
-         human-facing "26.11.1" lives in InformationalVersion below. AssemblyInfo.cs keeps
+         human-facing "26.11.2" lives in InformationalVersion below. AssemblyInfo.cs keeps
          what the SDK does NOT generate (the WPF ThemeInfo attribute, ComVisible). -->
-    <Version>26.11.1.0</Version>
+    <Version>26.11.2.0</Version>
     <!-- Human-facing version. Version above must stay four numeric parts (the Win32 resource
-         compiler rejects "26.11.1"), and VersionInfo.Current reads it; the SDK uses this
+         compiler rejects "26.11.2"), and VersionInfo.Current reads it; the SDK uses this
          property verbatim when set, and release.yml accepts a tag
          matching EITHER property. Artifact names come from tools/pack.ps1. -->
-    <InformationalVersion>26.11.1</InformationalVersion>
+    <InformationalVersion>26.11.2</InformationalVersion>
     <!-- The SDK stamps InformationalVersion with the commit hash unless this is off —
-         关于页 shows it, it must stay a clean "26.11.1". -->
+         关于页 shows it, it must stay a clean "26.11.2". -->
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <!-- Win32 FileDescription 来自 AssemblyTitle 属性（不是 NuGet 的 <Title>）。 -->
     <AssemblyTitle>FluentMonitor</AssemblyTitle>
