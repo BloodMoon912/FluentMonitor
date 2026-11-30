@@ -34,6 +34,12 @@ namespace FluentMonitor
         private EventHandler _displayChangedHandler;
         // The transient (unpinned) flyout — at most one; torn down on every toggle.
         private UI.SystemUi.DetailWindowUi _detail;
+        // Option A (2026-11-30): the flyout that was just closed, hidden instead of destroyed.
+        // Destroying a WinUI 3 window does not give its native objects back — a real 13 h session
+        // with 18 opens had leaked +151 MB, +2319 handles and +193 threads (~8.4 MB, 128 handles,
+        // 11 threads per open). The spare keeps one shell warm; the next click reuses it, so the
+        // cost is paid once per process instead of once per open.
+        private UI.SystemUi.DetailWindowUi _spare;
         // Pinned windows — one per column at most; survive focus loss and coexist with
         // the transient flyout. All open windows get every snapshot push (one per tick).
         private readonly List<UI.SystemUi.DetailWindowUi> _pinned = new List<UI.SystemUi.DetailWindowUi>();
@@ -273,6 +279,7 @@ namespace FluentMonitor
             }
             // 監控歷史: flush completed minutes before the sampler dies (the periodic flush is
             // every 5 minutes, so a quick exit would otherwise lose the tail).
+            DisposeSpare();
             _sampling?.History?.FlushNow();
             // 先撤入口再撤任务栏：快捷鍵回调指向本实例的 Dispatcher，晚撤会打到死窗口。
             try { _hotkeys?.Dispose(); } catch (Exception ex) { Logger.Warn("全局快捷鍵退出清理失败", ex); }
@@ -850,17 +857,34 @@ namespace FluentMonitor
                 return;
             }
 
-            _detail = new UI.SystemUi.DetailWindowUi(source, _sampling);
-            _detail.PinStateChanged += OnDetailPinStateChanged;
-            _detail.BoundsChanged += ScheduleDetailKeepOut;
-            _detail.Closed += w =>
+            // Option A: reuse the parked window when there is one. Re-targeting is what
+            // ShowColumn already does for a column switch, so nothing in the popup itself
+            // changes except that its window was never destroyed.
+            var spare = _spare;
+            _spare = null;
+            if (spare != null && !spare.IsDead && !spare.IsOpen)
             {
-                if (ReferenceEquals(_detail, w)) _detail = null;
-                _pinned.Remove(w);
-                _taskbars.SetColumnClickEnabled(w.Column, true);
-                ScheduleDetailKeepOut();
-                ScheduleIdleTrim();
-            };
+                spare.Retarget(source);
+                _detail = spare;
+                Logger.Info("详情浮窗：复用已隐藏的窗口（不再新建）");
+            }
+            else
+            {
+                try { spare?.Close(); } catch (Exception ex) { Logger.Warn("释放备用详情窗口失败", ex); }
+
+                _detail = new UI.SystemUi.DetailWindowUi(source, _sampling);
+                _detail.PinStateChanged += OnDetailPinStateChanged;
+                _detail.BoundsChanged += ScheduleDetailKeepOut;
+                _detail.Hidden += OnDetailHidden;
+                _detail.Closed += w =>
+                {
+                    if (ReferenceEquals(_detail, w)) _detail = null;
+                    _pinned.Remove(w);
+                    _taskbars.SetColumnClickEnabled(w.Column, true);
+                    ScheduleDetailKeepOut();
+                    ScheduleIdleTrim();
+                };
+            }
             _detail.ShowColumn(column);
             ScheduleDetailKeepOut();
         }
@@ -1019,7 +1043,48 @@ namespace FluentMonitor
         {
             var d = _detail;
             _detail = null;
-            d?.Close();
+            if (d == null) return;
+
+            // Option A: keep the window (hidden) for the next click — Park raises Hidden, and
+            // OnDetailHidden does the bookkeeping. A pinned window never parks.
+            if (d.CanPark)
+            {
+                d.Park();
+                return;
+            }
+
+            d.Close();
+        }
+
+        // The flyout closed itself (click-outside, the popup's own Close, a toggle): park it as
+        // the spare so the next click reuses the window instead of building a new one. Only one
+        // spare is kept; a second closing window is destroyed as before.
+        private void OnDetailHidden(UI.SystemUi.DetailWindowUi w)
+        {
+            if (w == null) return;
+            if (ReferenceEquals(_detail, w)) _detail = null;
+            _pinned.Remove(w);
+
+            if (_spare == null && !w.IsDead)
+            {
+                _spare = w;
+            }
+            else
+            {
+                try { w.Close(); } catch (Exception ex) { Logger.Warn("释放多余详情窗口失败", ex); }
+                ScheduleIdleTrim();
+            }
+
+            ScheduleDetailKeepOut();
+        }
+
+        /// <summary>Drops the parked window for real (shutdown only): a process exit would free it
+        /// anyway, this makes the teardown ordered and testable.</summary>
+        private void DisposeSpare()
+        {
+            var spare = _spare;
+            _spare = null;
+            try { spare?.Close(); } catch (Exception ex) { Logger.Warn("退出时释放备用详情窗口失败", ex); }
         }
 
         // A detail window closing leaves its whole UI tree (BAML-built controls, charts,
