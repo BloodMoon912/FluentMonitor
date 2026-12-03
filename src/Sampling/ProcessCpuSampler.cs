@@ -113,6 +113,7 @@ namespace FluentMonitor
         // PID → exe path cache (path query is an OpenProcess per miss; keep across ticks).
         // A null value is cached too (protected process we can't open) so we don't retry it.
         private readonly Dictionary<int, string> _exeByPid = new Dictionary<int, string>();
+        private int _pruneTicks;
 
         // mergeByPath (设置 → 采样项目 → 合并相同程序): build the FULL lists (no early TopN
         // break) and merge same-exe-path rows before the cut — merging after would
@@ -267,7 +268,19 @@ namespace FluentMonitor
             if (mergeByPath)
                 sample.TopDiskProcesses = ProcessListMerger.MergeByPath(sample.TopDiskProcesses, p => p.DiskReadBytesPerSec + p.DiskWriteBytesPerSec, TopN);
 
+            PruneExeCache(sample.PidToName);
             return sample;
+        }
+
+        private void PruneExeCache(Dictionary<int, string> livePids)
+        {
+            if (++_pruneTicks < 60 && _exeByPid.Count <= 512) return;
+            _pruneTicks = 0;
+            if (livePids == null || livePids.Count == 0) return;
+            var stale = new List<int>();
+            foreach (int pid in _exeByPid.Keys)
+                if (!livePids.ContainsKey(pid)) stale.Add(pid);
+            foreach (int pid in stale) _exeByPid.Remove(pid);
         }
 
         // cycle delta vs the previous tick; 0 on first sighting, clamped ≥ 0.

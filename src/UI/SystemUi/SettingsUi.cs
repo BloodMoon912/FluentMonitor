@@ -113,9 +113,25 @@ namespace FluentMonitor.UI.SystemUi
 
         private static WUXC.StackPanel _navPanel;
         private static WUXC.Border _navPill;
+        private static WUXC.Border _aboutUpdateDot;
+        private static AboutUpdateViews _aboutViews;
         private static Storyboard _pillBoard;
         private static readonly List<WUXC.Button> _navButtons = new List<WUXC.Button>();
         private static readonly List<WUXC.Border> _navHighlights = new List<WUXC.Border>();
+
+        private sealed class AboutUpdateViews
+        {
+            public WUXC.TextBlock StatusText;
+            public WUXC.Button CheckButton;
+            public WUXC.Button CancelButton;
+            public WUXC.ProgressBar ProgressBar;
+            public WUXC.StackPanel NotesHost;
+            public WUXC.TextBlock NotesText;
+            public WUXC.StackPanel ActionHost;
+            public WUXC.Button DownloadButton;
+            public WUXC.Button ViewReleaseButton;
+            public string CurrentReleaseUrl;
+        }
 
         /// <summary>Fold state per card, kept across rebuilds like the reference's s_expanderOpen
         /// (28249-28251).</summary>
@@ -128,7 +144,7 @@ namespace FluentMonitor.UI.SystemUi
             "settings.nav.about",
         };
 
-        internal static UIElement Build(SettingsModel model)
+        internal static UIElement Build(SettingsModel model, int initialPage = 0)
         {
             // The first XAML object must come after the XAML core exists, otherwise the class
             // factories answer RPC_E_WRONG_THREAD (the settings page is built before any island).
@@ -137,8 +153,9 @@ namespace FluentMonitor.UI.SystemUi
             _model = model;
             _light = FluentStyle.ReadLightTheme();
             _mica = DwmMaterial.IsBackdropSupported;
-            _page = 0;
-            _pendingPage = 0;
+            int clampedPage = Math.Max(0, Math.Min(NavLabels.Length - 1, initialPage));
+            _page = clampedPage;
+            _pendingPage = clampedPage;
             _pageSwitching = false;
 
             // One theme for the whole surface before any brush is created. The accent is pushed the
@@ -293,6 +310,22 @@ namespace FluentMonitor.UI.SystemUi
                 };
                 content.Children.Add(icon);
                 content.Children.Add(label);
+                if (i == 4)
+                {
+                    _aboutUpdateDot = new WUXC.Border
+                    {
+                        Width = 6,
+                        Height = 6,
+                        CornerRadius = new WUX.CornerRadius(3),
+                        Background = FluentStyle.Accent(),
+                        VerticalAlignment = WUX.VerticalAlignment.Center,
+                        Margin = new Thickness(-6, 0, 0, 0),
+                        Visibility = _model?.GetUpdateSnapshot?.Invoke()?.Phase == UpdatePhase.Available
+                            ? WUX.Visibility.Visible
+                            : WUX.Visibility.Collapsed,
+                    };
+                    content.Children.Add(_aboutUpdateDot);
+                }
 
                 var button = new WUXC.Button
                 {
@@ -700,6 +733,7 @@ namespace FluentMonitor.UI.SystemUi
         {
             if (_pagePanel == null) return;
             _page = index;
+            _aboutViews = null;
             UpdateNavSelection();
             _pagePanel.Children.Clear();
             _pagePanel.ChildrenTransitions = animate ? EntranceTransitions() : null;
@@ -915,6 +949,13 @@ namespace FluentMonitor.UI.SystemUi
                     new[] { "settings.general.interval.half-second", "settings.general.interval.one-second", "settings.general.interval.two-seconds" },
                     IntervalToIndex(m.IntervalMs),
                     i => m.IntervalChanged?.Invoke(IndexToInterval(i))))));
+
+            panel.Children.Add(Card(Row("settings.general.auto-update.title", "settings.general.auto-update.desc",
+                Switch(m.AutoCheckUpdates, on =>
+                {
+                    m.AutoCheckUpdates = on;
+                    m.AutoCheckUpdatesChanged?.Invoke(on);
+                }))));
 
             return panel;
         }
@@ -1834,7 +1875,199 @@ namespace FluentMonitor.UI.SystemUi
             box.Children.Add(credits);
             panel.Children.Add(Card(RowRaw(Loc.T("settings.about.license.title"), Loc.T("settings.about.copyright"), box)));
 
+            panel.Children.Add(Section("settings.about.update.section"));
+
+            WUXC.Grid headerRow = FluentStyle.Row("GitHub Releases", out WUXC.StackPanel labelHost);
+            WUXC.TextBlock statusText = FluentStyle.Secondary(Loc.T("settings.about.update.idle"));
+            labelHost.Children.Add(statusText);
+
+            var checkBtn = FluentStyle.TextButton(Loc.T("settings.about.update.check"));
+            checkBtn.Click += (s, e) => m.CheckForUpdates?.Invoke();
+            var cancelBtn = FluentStyle.TextButton(Loc.T("settings.about.update.cancel"));
+            cancelBtn.Visibility = WUX.Visibility.Collapsed;
+            cancelBtn.Click += (s, e) => m.CancelUpdateDownload?.Invoke();
+
+            var headerButtons = new WUXC.StackPanel
+            {
+                Orientation = WUXC.Orientation.Horizontal,
+                Spacing = 8,
+                VerticalAlignment = WUX.VerticalAlignment.Center,
+                HorizontalAlignment = WUX.HorizontalAlignment.Right,
+            };
+            headerButtons.Children.Add(checkBtn);
+            headerButtons.Children.Add(cancelBtn);
+            WUXC.Grid.SetColumn(headerButtons, 1);
+            headerRow.Children.Add(headerButtons);
+
+            var progressBar = new WUXC.ProgressBar
+            {
+                Minimum = 0,
+                Maximum = 100,
+                Value = 0,
+                Height = 4,
+                Margin = new Thickness(4, 4, 4, 8),
+                Foreground = FluentStyle.Accent(),
+                Visibility = WUX.Visibility.Collapsed,
+            };
+
+            var notesText = new WUXC.TextBlock
+            {
+                FontSize = FluentStyle.SecondarySize,
+                TextWrapping = WUX.TextWrapping.Wrap,
+                IsTextSelectionEnabled = true,
+            };
+            var notesScroll = new WUXC.ScrollViewer
+            {
+                MaxHeight = 160,
+                VerticalScrollBarVisibility = WUXC.ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = WUXC.ScrollBarVisibility.Disabled,
+                Content = notesText,
+            };
+            var notesBox = FluentStyle.InsetCard(FluentStyle.ControlRadius, new Thickness(12, 8, 12, 8), notesScroll);
+            var notesHeader = FluentStyle.Caption(Loc.T("settings.about.update.notes-title"));
+            notesHeader.Margin = new Thickness(0, 0, 0, 4);
+            var notesHost = new WUXC.StackPanel
+            {
+                Margin = new Thickness(4, 4, 4, 6),
+                Visibility = WUX.Visibility.Collapsed,
+            };
+            notesHost.Children.Add(notesHeader);
+            notesHost.Children.Add(notesBox);
+
+            var downloadBtn = FluentStyle.AccentButton(Loc.T("settings.about.update.download"));
+            downloadBtn.Click += (s, e) => m.DownloadAndInstallUpdate?.Invoke();
+            var viewReleaseBtn = FluentStyle.TextButton(Loc.T("settings.about.update.view-release"));
+            var views = new AboutUpdateViews
+            {
+                StatusText = statusText,
+                CheckButton = checkBtn,
+                CancelButton = cancelBtn,
+                ProgressBar = progressBar,
+                NotesHost = notesHost,
+                NotesText = notesText,
+                DownloadButton = downloadBtn,
+                ViewReleaseButton = viewReleaseBtn,
+                CurrentReleaseUrl = AppUpdater.FallbackReleasesUrl,
+            };
+            viewReleaseBtn.Click += (s, e) =>
+            {
+                string url = string.IsNullOrWhiteSpace(views.CurrentReleaseUrl)
+                    ? AppUpdater.FallbackReleasesUrl
+                    : views.CurrentReleaseUrl;
+                SystemEffects.Open(url);
+            };
+
+            var actionHost = new WUXC.StackPanel
+            {
+                Orientation = WUXC.Orientation.Horizontal,
+                Spacing = 8,
+                Margin = new Thickness(4, 4, 4, 8),
+                Visibility = WUX.Visibility.Collapsed,
+            };
+            actionHost.Children.Add(downloadBtn);
+            actionHost.Children.Add(viewReleaseBtn);
+            views.ActionHost = actionHost;
+
+            _aboutViews = views;
+            panel.Children.Add(Card(headerRow, progressBar, notesHost, actionHost));
+            ApplyUpdateSnapshot(m.GetUpdateSnapshot?.Invoke() ?? UpdateSnapshot.Idle());
+
             return panel;
+        }
+
+        private static void ApplyUpdateSnapshot(UpdateSnapshot snapshot)
+        {
+            if (snapshot == null) snapshot = UpdateSnapshot.Idle();
+            if (_aboutUpdateDot != null)
+            {
+                _aboutUpdateDot.Visibility = snapshot.Phase == UpdatePhase.Available
+                    ? WUX.Visibility.Visible
+                    : WUX.Visibility.Collapsed;
+            }
+
+            AboutUpdateViews v = _aboutViews;
+            if (v == null) return;
+
+            v.StatusText.Text = string.IsNullOrEmpty(snapshot.StatusMessage)
+                ? Loc.T("settings.about.update.idle")
+                : snapshot.StatusMessage;
+
+            bool busy = snapshot.IsBusy;
+            bool canCancel = snapshot.Phase == UpdatePhase.Downloading;
+            v.CheckButton.Visibility = canCancel ? WUX.Visibility.Collapsed : WUX.Visibility.Visible;
+            v.CheckButton.IsEnabled = !busy;
+            v.CancelButton.Visibility = canCancel ? WUX.Visibility.Visible : WUX.Visibility.Collapsed;
+            v.CancelButton.IsEnabled = canCancel;
+
+            if (busy && snapshot.Phase != UpdatePhase.Idle)
+            {
+                v.ProgressBar.Visibility = WUX.Visibility.Visible;
+                if (snapshot.Progress >= 0 && snapshot.Phase == UpdatePhase.Downloading)
+                {
+                    v.ProgressBar.IsIndeterminate = false;
+                    v.ProgressBar.Value = Math.Max(0, Math.Min(100, snapshot.Progress * 100.0));
+                }
+                else
+                {
+                    v.ProgressBar.IsIndeterminate = true;
+                }
+            }
+            else
+            {
+                v.ProgressBar.IsIndeterminate = false;
+                v.ProgressBar.Visibility = WUX.Visibility.Collapsed;
+            }
+
+            UpdateReleaseInfo release = snapshot.Release;
+            v.CurrentReleaseUrl = release?.ReleasePageUrl ?? AppUpdater.FallbackReleasesUrl;
+
+            string notes = release?.ReleaseNotes;
+            if (!string.IsNullOrWhiteSpace(notes))
+            {
+                v.NotesText.Text = notes;
+                v.NotesHost.Visibility = WUX.Visibility.Visible;
+            }
+            else
+            {
+                v.NotesHost.Visibility = WUX.Visibility.Collapsed;
+            }
+
+            bool showDownload = !busy && release != null && release.CanAutoInstall &&
+                (snapshot.Phase == UpdatePhase.Available || snapshot.Phase == UpdatePhase.Failed);
+            bool showViewRelease = !busy && (release != null || snapshot.Phase == UpdatePhase.Failed);
+            v.DownloadButton.Visibility = showDownload ? WUX.Visibility.Visible : WUX.Visibility.Collapsed;
+            v.ViewReleaseButton.Visibility = showViewRelease ? WUX.Visibility.Visible : WUX.Visibility.Collapsed;
+            v.ActionHost.Visibility = (showDownload || showViewRelease) ? WUX.Visibility.Visible : WUX.Visibility.Collapsed;
+        }
+
+        internal static void NavigateTo(int pageIndex)
+        {
+            if (_pagePanel == null) return;
+            int clamped = Math.Max(0, Math.Min(NavLabels.Length - 1, pageIndex));
+            Select(clamped, animate: true);
+        }
+
+        internal static void NotifyUpdateStateChanged(UpdateSnapshot snapshot)
+        {
+            if (_pagePanel == null && _aboutUpdateDot == null) return;
+            try { ApplyUpdateSnapshot(snapshot); }
+            catch (Exception ex) { Logger.WarnOnce("settings-update-refresh", "刷新更新状态失败", ex); }
+        }
+
+        internal static void OnWindowClosed()
+        {
+            StopPillBoard();
+            _aboutViews = null;
+            _aboutUpdateDot = null;
+            _pagePanel = null;
+            _pageScroller = null;
+            _fadeTop = null;
+            _fadeBottom = null;
+            _navPanel = null;
+            _navPill = null;
+            _navButtons.Clear();
+            _navHighlights.Clear();
+            _model = null;
         }
 
         // ================================ building blocks =================================
@@ -2140,6 +2373,7 @@ namespace FluentMonitor.UI.SystemUi
                 RefreshScrollFade(_fadeTop);
                 RefreshScrollFade(_fadeBottom);
                 if (_navPill != null) _navPill.Background = FluentStyle.Accent();
+                if (_aboutUpdateDot != null) _aboutUpdateDot.Background = FluentStyle.Accent();
                 RenderPage(_page, false);
             }
             catch (Exception ex) { Logger.WarnOnce("settings-refresh", "刷新设置页失败", ex); }

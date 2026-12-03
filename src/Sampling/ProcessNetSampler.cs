@@ -63,6 +63,7 @@ namespace FluentMonitor
         // PID → exe path cache (path query is an OpenProcess per miss; keep across ticks).
         // A null value is cached too (protected process we can't open) so we don't retry it.
         private readonly Dictionary<int, string> _exeByPid = new Dictionary<int, string>();
+        private int _pruneTicks;
 
         private bool _available;
         private IntPtr _srumModule = IntPtr.Zero;
@@ -399,9 +400,22 @@ namespace FluentMonitor
                     ViaClash = viaClash,
                 });
             }
-            return mergeByPath
+            var final = mergeByPath
                 ? ProcessListMerger.MergeByPath(result, p => p.NetUpBytesPerSec + p.NetDownBytesPerSec, TopN)
                 : result;
+            PruneExeCache(pidToName);
+            return final;
+        }
+
+        private void PruneExeCache(Dictionary<int, string> livePids)
+        {
+            if (++_pruneTicks < 60 && _exeByPid.Count <= 512) return;
+            _pruneTicks = 0;
+            if (livePids == null || livePids.Count == 0) return;
+            var stale = new List<int>();
+            foreach (int pid in _exeByPid.Keys)
+                if (!livePids.ContainsKey(pid)) stale.Add(pid);
+            foreach (int pid in stale) _exeByPid.Remove(pid);
         }
 
         // SRUM records carry only a PID, no name. Prefer the kernel ImageName from the

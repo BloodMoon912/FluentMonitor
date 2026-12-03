@@ -61,6 +61,8 @@ namespace FluentMonitor
         public const string DefaultAddress = "127.0.0.1:9090";
 
         private const int HttpTimeoutMs = 2500;
+        private const int ActivePollIntervalMs = 1000;
+        private const int BackoffPollIntervalMs = 5000;
         // A path whose rate fell to 0 stays published (at 0) for this long after its last
         // nonzero poll — a short grace window in the spirit of ProcessNetSampler's
         // RecentSeconds, so a momentarily-idle process doesn't flicker out of the list.
@@ -71,11 +73,16 @@ namespace FluentMonitor
         private const int MaxStaleFailures = 5;
 
         private static readonly ClashProcessTraffic[] Empty = new ClashProcessTraffic[0];
+        private static readonly DataContractJsonSerializer ConnectionsSerializer =
+            new DataContractJsonSerializer(typeof(ConnectionsPayload));
+        private static readonly DataContractJsonSerializer VersionSerializer =
+            new DataContractJsonSerializer(typeof(VersionPayload));
 
         // Written by SystemSampler (taskbar STA thread) every tick; read by the poll
         // thread. A torn address/secret pair for one poll is harmless (loopback).
         private volatile string _apiAddress;
         private volatile string _apiSecret;
+        private volatile int _pollDelayMs = ActivePollIntervalMs;
         private readonly AutoResetEvent _pollWake = new AutoResetEvent(false);
         private readonly Thread _pollThread;
         private volatile bool _stopping;
@@ -106,11 +113,18 @@ namespace FluentMonitor
 
         /// <summary>The endpoint to poll — controller address (host:port, with or without
         /// an http:// prefix; null/empty = off) and API secret (null/empty = none).
-        /// Thread-safe (two volatile writes).</summary>
+        /// Thread-safe (volatile writes; wakes poll thread immediately on change).</summary>
         public void SetEndpoint(string address, string secret)
         {
+            bool changed = !string.Equals(_apiAddress, address, StringComparison.Ordinal)
+                || !string.Equals(_apiSecret, secret, StringComparison.Ordinal);
             _apiAddress = address;
             _apiSecret = secret;
+            if (changed)
+            {
+                _pollDelayMs = ActivePollIntervalMs;
+                _pollWake.Set();
+            }
         }
 
         /// <summary>The latest published per-process proxy rates (never null). One
@@ -138,7 +152,7 @@ namespace FluentMonitor
                     catch { /* never die — a bad cycle keeps the previous publication */ }
 
                     long elapsedMs = (Stopwatch.GetTimestamp() - started) * 1000 / Stopwatch.Frequency;
-                    int delay = (int)(1000 - elapsedMs);
+                    int delay = (int)(_pollDelayMs - elapsedMs);
                     _pollWake.WaitOne(delay < 250 ? 250 : delay);
                 }
             }
@@ -159,6 +173,7 @@ namespace FluentMonitor
                 _endpointKey = null;
                 _failCount = 0;
                 _lastOkTicks = 0;
+                _pollDelayMs = BackoffPollIntervalMs;
                 return;
             }
 
@@ -173,6 +188,7 @@ namespace FluentMonitor
                 _failCount = 0;
                 _lastOkTicks = 0;
                 _latest = Empty;
+                _pollDelayMs = ActivePollIntervalMs;
             }
 
             ConnectionsPayload payload;
@@ -186,10 +202,12 @@ namespace FluentMonitor
                     _prevConn.Clear();
                     _paths.Clear();
                     _lastOkTicks = 0;
+                    _pollDelayMs = BackoffPollIntervalMs;
                 }
                 return;
             }
             _failCount = 0;
+            _pollDelayMs = ActivePollIntervalMs;
 
             long now = Stopwatch.GetTimestamp();
             double dt = _lastOkTicks != 0 ? (now - _lastOkTicks) / (double)Stopwatch.Frequency : 0.0;
@@ -292,8 +310,7 @@ namespace FluentMonitor
             using (var resp = BuildRequest(address, "/connections", secret).GetResponse())
             using (var stream = resp.GetResponseStream())
             {
-                var ser = new DataContractJsonSerializer(typeof(ConnectionsPayload));
-                return (ConnectionsPayload)ser.ReadObject(stream);
+                return (ConnectionsPayload)ConnectionsSerializer.ReadObject(stream);
             }
         }
 
@@ -312,8 +329,7 @@ namespace FluentMonitor
                 using (var resp = BuildRequest(address, "/version", secret).GetResponse())
                 using (var stream = resp.GetResponseStream())
                 {
-                    var v = (VersionPayload)new DataContractJsonSerializer(typeof(VersionPayload))
-                        .ReadObject(stream);
+                    var v = (VersionPayload)VersionSerializer.ReadObject(stream);
                     return (true, string.IsNullOrEmpty(v?.Version)
                         ? Loc.T("settings.sampling.net.clash.result.ok")
                         : Loc.F("settings.sampling.net.clash.result.ok-version", v.Version));

@@ -328,6 +328,9 @@ namespace FluentMonitor
             bool netStopped = _netInfo.Shutdown();
             bool clashStopped = _clash.Shutdown();
             _gpu.Shutdown();
+            _procGpu.Shutdown();
+            _nvmlGpu.Shutdown();
+            _sensors.Shutdown();
             return released && netStopped && clashStopped;
         }
 

@@ -2515,73 +2515,116 @@ namespace FluentMonitor
             width = Math.Max(1, width);
             height = Math.Max(1, height);
 
-            s.D3dDevice = D3D11Functions.D3D11CreateDevice(
-                null,
-                D3D_DRIVER_TYPE.D3D_DRIVER_TYPE_HARDWARE,
-                D3D11_CREATE_DEVICE_FLAG.D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                out _);
-            s.DxgiDevice = s.D3dDevice.As<IDXGIDevice>();      // for D2D device + DComposition
-            s.DxgiDevice1 = s.D3dDevice.As<IDXGIDevice1>();    // for swap chain
-
-            s.DxgiFactory = DXGIFunctions.CreateDXGIFactory2<IDXGIFactory2>();
-            s.SwapChain = s.DxgiFactory.Object.CreateSwapChainForComposition<IDXGISwapChain1>(s.DxgiDevice1, new DXGI_SWAP_CHAIN_DESC1
+            try
             {
-                Width = (uint)width,
-                Height = (uint)height,
-                Format = DXGI_FORMAT.DXGI_FORMAT_B8G8R8A8_UNORM,
-                Stereo = false,
-                SampleDesc = new DXGI_SAMPLE_DESC { Count = 1, Quality = 0 },
-                BufferUsage = Constants.DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount = 2,
-                Scaling = DXGI_SCALING.DXGI_SCALING_STRETCH,
-                SwapEffect = DXGI_SWAP_EFFECT.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode = DXGI_ALPHA_MODE.DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags = 0,
-            });
+                // WARP software D3D11 device: a 1 FPS taskbar text overlay never needs to pull
+                // the ~40 MB hardware GPU driver DLLs (nvwgf2umx/nvgpucomp64) and driver worker
+                // threads into the resident process, and WARP survives GPU driver resets/sleep.
+                // Fall back to HARDWARE if WARP fails to initialize.
+                IComObject<ID3D11DeviceContext> deviceContext = null;
+                try
+                {
+                    s.D3dDevice = D3D11Functions.D3D11CreateDevice(
+                        null,
+                        D3D_DRIVER_TYPE.D3D_DRIVER_TYPE_WARP,
+                        D3D11_CREATE_DEVICE_FLAG.D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        out deviceContext);
+                }
+                catch (Exception warpEx)
+                {
+                    Logger.WarnOnce("d3d-warp-fallback", "WARP D3D11 初始化失敗，改用硬體裝置", warpEx);
+                    deviceContext?.Dispose();
+                    deviceContext = null;
+                    s.D3dDevice = D3D11Functions.D3D11CreateDevice(
+                        null,
+                        D3D_DRIVER_TYPE.D3D_DRIVER_TYPE_HARDWARE,
+                        D3D11_CREATE_DEVICE_FLAG.D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        out deviceContext);
+                }
+                finally
+                {
+                    deviceContext?.Dispose();
+                }
 
-            s.D2dFactory = D2D1Functions.D2D1CreateFactory1(D2D1_FACTORY_TYPE.D2D1_FACTORY_TYPE_SINGLE_THREADED);
-            s.D2dDevice = s.D2dFactory.Object.CreateDevice<ID2D1Device>(s.DxgiDevice);
-            s.D2dContext = s.D2dDevice.CreateDeviceContext<ID2D1DeviceContext>(D2D1_DEVICE_CONTEXT_OPTIONS.D2D1_DEVICE_CONTEXT_OPTIONS_NONE);
-            s.D2dContext.Object.SetDpi(dpi, dpi);
-            // The back-buffer wrappers live on the state, NOT in locals: DXGI rejects a
-            // ResizeBuffers while ANY reference to a back buffer is alive, and a DirectN
-            // wrapper only releases on Dispose/finalization (ResizeBackBuffer's remark).
-            s.BackBufferSurface = s.SwapChain.GetBuffer<IDXGISurface>(0);
-            s.BackBufferBitmap = s.D2dContext.CreateBitmapFromDxgiSurface<ID2D1Bitmap1>(s.BackBufferSurface, BitmapProps(dpi));
-            s.D2dContext.SetTarget(s.BackBufferBitmap);
+                s.DxgiDevice = s.D3dDevice.As<IDXGIDevice>();      // for D2D device + DComposition
+                s.DxgiDevice1 = s.D3dDevice.As<IDXGIDevice1>();    // for swap chain
 
-            // Brushes (varying alpha; colour re-tinted by ApplyTaskbarTheme). LabelBrush is
-            // the dimmed companion of TextBrush: labels recede, values pop. Created
-            // black-on-light; the CALLER re-tints them (ApplyTaskbarTheme) before drawing.
-            s.TextBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 1f });
-            s.LabelBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 0.7f });
-            s.HighlightBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 0.15f });
-            s.HoverBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 0.07f });
-            s.SeparatorBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 0.12f });
-            // 悬浮模式's card fill — the widget's own background. The Win11 taskbar form never
-            // draws it (its surface IS the taskbar); the 经典任务栏(Win10) form draws it as the
-            // opaque backdrop (the 残影 cure — DrawHorizontal). Created black like the rest
-            // and re-tinted by ApplyTaskbarTheme, which is the live theme flip.
-            s.CardBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 1f });
-            // The card's outline brush — the edge DWM's window border used to draw (it left with
-            // the frame), re-tinted by ApplyTaskbarTheme with the rest.
-            s.CardBorderBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 1f });
+                s.DxgiFactory = DXGIFunctions.CreateDXGIFactory2<IDXGIFactory2>();
+                s.SwapChain = s.DxgiFactory.Object.CreateSwapChainForComposition<IDXGISwapChain1>(s.DxgiDevice1, new DXGI_SWAP_CHAIN_DESC1
+                {
+                    Width = (uint)width,
+                    Height = (uint)height,
+                    Format = DXGI_FORMAT.DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Stereo = false,
+                    SampleDesc = new DXGI_SAMPLE_DESC { Count = 1, Quality = 0 },
+                    BufferUsage = Constants.DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount = 2,
+                    Scaling = DXGI_SCALING.DXGI_SCALING_STRETCH,
+                    SwapEffect = DXGI_SWAP_EFFECT.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                    AlphaMode = DXGI_ALPHA_MODE.DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    Flags = 0,
+                });
 
-            // DirectComposition → bind the swap chain to the window. The target and the visual
-            // are kept so ReleaseDeviceResources can UNBIND them before a rebuilt pipeline
-            // binds its own target to the same HWND (the old ones are still alive as RCWs).
-            Functions.DCompositionCreateDevice(s.DxgiDevice, typeof(IDCompositionDevice).GUID, out IntPtr dcompPtr).ThrowOnError();
-            s.DComp = new ComObject<IDCompositionDevice>(
-                (IDCompositionDevice)Marshal.GetTypedObjectForIUnknown(dcompPtr, typeof(IDCompositionDevice)));
-            // Stored the moment they exist (not after the wiring below): a throw mid-wiring must
-            // still leave teardown able to unbind them.
-            s.DComp.Object.CreateTargetForHwnd(hwnd, true, out var target).ThrowOnError();
-            s.DCompTarget = target;
-            s.DComp.Object.CreateVisual(out var visual).ThrowOnError();
-            s.DCompVisual = visual;
-            visual.SetContent(s.SwapChain.Object).ThrowOnError();
-            target.SetRoot(visual).ThrowOnError();
-            s.DComp.Object.Commit().ThrowOnError();
+                s.D2dFactory = D2D1Functions.D2D1CreateFactory1(D2D1_FACTORY_TYPE.D2D1_FACTORY_TYPE_SINGLE_THREADED);
+                s.D2dDevice = s.D2dFactory.Object.CreateDevice<ID2D1Device>(s.DxgiDevice);
+                s.D2dContext = s.D2dDevice.CreateDeviceContext<ID2D1DeviceContext>(D2D1_DEVICE_CONTEXT_OPTIONS.D2D1_DEVICE_CONTEXT_OPTIONS_NONE);
+                s.D2dContext.Object.SetDpi(dpi, dpi);
+                // The back-buffer wrappers live on the state, NOT in locals: DXGI rejects a
+                // ResizeBuffers while ANY reference to a back buffer is alive, and a DirectN
+                // wrapper only releases on Dispose/finalization (ResizeBackBuffer's remark).
+                s.BackBufferSurface = s.SwapChain.GetBuffer<IDXGISurface>(0);
+                s.BackBufferBitmap = s.D2dContext.CreateBitmapFromDxgiSurface<ID2D1Bitmap1>(s.BackBufferSurface, BitmapProps(dpi));
+                s.D2dContext.SetTarget(s.BackBufferBitmap);
+
+                // Brushes (varying alpha; colour re-tinted by ApplyTaskbarTheme). LabelBrush is
+                // the dimmed companion of TextBrush: labels recede, values pop. Created
+                // black-on-light; the CALLER re-tints them (ApplyTaskbarTheme) before drawing.
+                s.TextBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 1f });
+                s.LabelBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 0.7f });
+                s.HighlightBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 0.15f });
+                s.HoverBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 0.07f });
+                s.SeparatorBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 0.12f });
+                // 悬浮模式's card fill — the widget's own background. The Win11 taskbar form never
+                // draws it (its surface IS the taskbar); the 经典任务栏(Win10) form draws it as the
+                // opaque backdrop (the 残影 cure — DrawHorizontal). Created black like the rest
+                // and re-tinted by ApplyTaskbarTheme, which is the live theme flip.
+                s.CardBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 1f });
+                // The card's outline brush — the edge DWM's window border used to draw (it left with
+                // the frame), re-tinted by ApplyTaskbarTheme with the rest.
+                s.CardBorderBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 1f });
+
+                // DirectComposition → bind the swap chain to the window. The target and the visual
+                // are kept so ReleaseDeviceResources can UNBIND them before a rebuilt pipeline
+                // binds its own target to the same HWND (the old ones are still alive as RCWs).
+                // GetTypedObjectForIUnknown AddRefs the raw pointer, so the original dcompPtr
+                // must be Marshal.Release'd here — otherwise the IDCompositionDevice (and its
+                // underlying DXGI/D3D11 device + driver threads) stays alive forever after teardown.
+                IntPtr dcompPtr = IntPtr.Zero;
+                try
+                {
+                    Functions.DCompositionCreateDevice(s.DxgiDevice, typeof(IDCompositionDevice).GUID, out dcompPtr).ThrowOnError();
+                    s.DComp = new ComObject<IDCompositionDevice>(
+                        (IDCompositionDevice)Marshal.GetTypedObjectForIUnknown(dcompPtr, typeof(IDCompositionDevice)));
+                }
+                finally
+                {
+                    if (dcompPtr != IntPtr.Zero) Marshal.Release(dcompPtr);
+                }
+                // Stored the moment they exist (not after the wiring below): a throw mid-wiring must
+                // still leave teardown able to unbind them.
+                s.DComp.Object.CreateTargetForHwnd(hwnd, true, out var target).ThrowOnError();
+                s.DCompTarget = target;
+                s.DComp.Object.CreateVisual(out var visual).ThrowOnError();
+                s.DCompVisual = visual;
+                visual.SetContent(s.SwapChain.Object).ThrowOnError();
+                target.SetRoot(visual).ThrowOnError();
+                s.DComp.Object.Commit().ThrowOnError();
+            }
+            catch
+            {
+                ReleaseDeviceResources(s);
+                throw;
+            }
         }
 
         // Tear the pipeline down — every step best-effort: a REMOVED device answers calls with

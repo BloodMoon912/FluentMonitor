@@ -31,5 +31,15 @@ namespace FluentMonitor.Bench
         static readonly bool _noPrewarm =
             System.IO.File.Exists(System.IO.Path.Combine(AppContext.BaseDirectory, "memory-no-prewarm.flag"));
 
+        /// <summary>Close the popup the pre-Option-A way: destroy the WinUI window instead of
+        /// hiding it for reuse. Also read from disk, because the close path runs on the UI thread
+        /// outside a scenario's reach. It lets ONE binary measure both paths over the same scenario,
+        /// which is the only clean A/B for the ~8.4 MB, 128 handles and 11 threads per open the
+        /// destroyed window used to leave behind.</summary>
+        internal static bool NoPark => _noPark;
+
+        static readonly bool _noPark =
+            System.IO.File.Exists(System.IO.Path.Combine(AppContext.BaseDirectory, "memory-no-park.flag"));
+
     }
 }

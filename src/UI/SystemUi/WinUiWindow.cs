@@ -378,6 +378,7 @@ namespace FluentMonitor.UI.SystemUi
             {
                 if (_surface != null)
                 {
+                    _surface.ThemeSource = null;
                     _surface.PaintedChanged -= OnSurfacePaintedChanged;
                     _surface = null;
                 }
@@ -413,6 +414,7 @@ namespace FluentMonitor.UI.SystemUi
         {
             if (_surface != null)
             {
+                _surface.ThemeSource = null;
                 _surface.PaintedChanged -= OnSurfacePaintedChanged;
                 _surface = null;
             }
@@ -421,6 +423,7 @@ namespace FluentMonitor.UI.SystemUi
             _window = null;
             _onClosed = null;
             if (window == null) return;
+            try { window.SystemBackdrop = null; } catch { }
             try
             {
                 window.Close();

@@ -93,6 +93,14 @@ namespace FluentMonitor.UI.SystemUi
         private bool _closed;
         private bool _disposed;
 
+        // Option A (2026-11-30): a closed popup is hidden and kept, not destroyed. App parks the
+        // instance in its spare slot and hands it back to the next click, so the WinUI window, its
+        // XAML shell and its composition plumbing are built once per process instead of once per
+        // click — measured 2026-11-29/30, every destroyed window left ~8.4 MB committed, ~128
+        // handles and ~11 threads behind (18 opens = +151 MB in a real 13 h session). While parked
+        // the instance owns no page: the tree is emptied so only the shell stays warm.
+        private bool _parked;
+
         // Popup-lifetime listener for the system colour/theme broadcast (task 2).
         private Windows.UI.ViewManagement.UISettings _uiSettings;
 
@@ -128,9 +136,13 @@ namespace FluentMonitor.UI.SystemUi
         /// keep-out band on this (the WPF shell used SizeChanged/LocationChanged).</summary>
         internal event Action BoundsChanged;
 
-        /// <summary>Raised once the WinUI window is really gone (user close, click-outside or
+        /// <summary>Raised once the WinUI window is really gone (user close or
         /// <see cref="Close"/>); the instance is dead afterwards, never reused.</summary>
         internal event Action<DetailWindowUi> Closed;
+
+        /// <summary>Raised after the window was hidden and kept (<see cref="Park"/>). The instance
+        /// is still alive and App owns it in its spare slot; no WinUI object died.</summary>
+        internal event Action<DetailWindowUi> Hidden;
 
         internal int Column => _column;
 
@@ -161,12 +173,34 @@ namespace FluentMonitor.UI.SystemUi
             // The memory trace (§Task B) only counts a real open; a column switch re-targets the
             // window that is already up.
             bool wasOpen = IsOpen;
+            bool reusingHost = _host != null;
             var openWatch = System.Diagnostics.Stopwatch.StartNew();
 
             try
             {
                 EnsureHost();
                 _column = column;
+
+                // A parked window brings its shell back, not its state: the system theme may have
+                // flipped while it sat hidden (the shell is not rebuilt any more, so EnsureHost's
+                // own re-read never runs again). Re-pick the tree theme before the page is built
+                // so every brush resolves against the current palette (§67).
+                if (_parked)
+                {
+                    _parked = false;
+                    if (FluentStyle.RefreshThemeFromSystem())
+                    {
+                        Logger.Info("详情浮窗：系统主题已改变，复用窗口按当前主题重建页面（"
+                            + (FluentStyle.IsLight ? "浅色" : "深色") + "）");
+                    }
+
+                    if (_root != null)
+                    {
+                        _root.RequestedTheme = FluentStyle.IsLight ? ElementTheme.Light : ElementTheme.Dark;
+                        ApplySurfaceLayer(_host != null && _host.HasMaterial);
+                    }
+                }
+
                 BuildPage();
 
                 _scale = DetectScale();
@@ -204,7 +238,9 @@ namespace FluentMonitor.UI.SystemUi
                     // deferring Prewarm() would move into the first click instead of startup.
                     Logger.Info(string.Format(
                         System.Globalization.CultureInfo.InvariantCulture,
-                        "详情浮窗首次构建 {0:F1}ms（建窗+页面+测量+放置+入场）",
+                        reusingHost
+                            ? "详情浮窗复用构建 {0:F1}ms（页面+测量+放置+入场，窗口沿用）"
+                            : "详情浮窗首次构建 {0:F1}ms（建窗+页面+测量+放置+入场）",
                         openWatch.Elapsed.TotalMilliseconds));
                     Logger.MemorySnapshot("详情浮窗打开");
                 }
@@ -220,7 +256,7 @@ namespace FluentMonitor.UI.SystemUi
         /// rewrites text and bar widths.</summary>
         internal void Refresh()
         {
-            if (_disposed || _closed || _page == null)
+            if (_disposed || _closed || _parked || _page == null)
             {
                 return;
             }
@@ -268,7 +304,7 @@ namespace FluentMonitor.UI.SystemUi
         /// flip the content's requested theme (Mica follows the element theme).</summary>
         internal void ApplyTheme()
         {
-            if (_disposed || _closed || _host == null)
+            if (_disposed || _closed || _parked || _host == null)
             {
                 return;
             }
@@ -369,11 +405,109 @@ namespace FluentMonitor.UI.SystemUi
             _owner = null;
         }
 
-        /// <summary>Closes and DESTROYS the window, it does not just hide it. App builds a new
-        /// <c>DetailWindowUi</c> for every click, so hiding bought nothing and kept a whole WinUI
-        /// window, its XAML tree and its composition surfaces alive: measured 2026-11-26, 30
-        /// open/close cycles grew the private working set by 78 MB (about 2.6 MB per cycle) and
-        /// the day log counted one window handle per open (62 for 62 opens).</summary>
+        /// <summary>Whether the window can be parked for reuse instead of destroyed. A pinned
+        /// window is user-placed and keeps its own life cycle, so it never parks.</summary>
+        internal bool CanPark => !_disposed && !_pinned && _host != null;
+
+        /// <summary>True once <see cref="Dispose"/> ran: the instance is dead and must not be
+        /// handed out again (App checks this before reusing its spare).</summary>
+        internal bool IsDead => _disposed;
+
+        /// <summary>The next click may anchor the parked window to a different overlay (another
+        /// display, another column), and <see cref="Park"/> drops the stale owner so a dead overlay
+        /// is not kept alive by the spare.</summary>
+        internal void Retarget(TaskbarWindow owner)
+        {
+            _owner = owner;
+        }
+
+        /// <summary>Option A: hides the window and keeps it warm for the next click instead of
+        /// destroying it. The page tree is emptied (a fresh page is built on every show anyway),
+        /// the timer stops and the material is released by the host's Hide(), so what stays is the
+        /// shell: one borderless WinUI window, its root grid and its band. Never raises
+        /// <see cref="Closed"/> — App moves the instance into its spare slot on return.</summary>
+        internal void Park()
+        {
+            if (_disposed || _parked)
+            {
+                return;
+            }
+
+            if (Bench.BenchSwitches.NoPark)
+            {
+                // A/B arm: the pre-Option-A behaviour. Destroy instead of hiding so the same
+                // binary can price the residue both ways (memory-no-park.flag next to the exe).
+                Logger.Info("详情浮窗关闭：销毁（memory-no-park.flag）");
+                Close();
+                return;
+            }
+
+            if (!CanPark)
+            {
+                // Pinned or never shown: there is nothing worth keeping warm.
+                Close();
+                return;
+            }
+
+            try
+            {
+                StopTimer();
+                _dismissed = false;
+                _fitChecked = false;
+                _parked = true;
+
+                // The page belongs to one open, not to the shell: drop its rows so the brushes,
+                // charts and text of the last open can go on the next GC while the window sits
+                // hidden (the header/pager fields are rebuilt by BuildPage).
+                _page = null;
+                _contentHeightDip = 0;
+                _sectionsPaged = false;
+                _sectionPage = 0;
+                _sectionPageCount = 1;
+                _sections.Clear();
+                _sectionPageOf.Clear();
+                _sectionBaseVisible.Clear();
+                _sectionPager = null;
+                _sectionPagerText = null;
+                _pinIcon = null;
+                _pinButton = null;
+
+                try { _pageHost?.Children.Clear(); }
+                catch (Exception ex) { Logger.WarnOnce("detail-park-page", "隐藏详情浮窗前清空页面失败", ex); }
+                try { _headerHost?.Children.Clear(); }
+                catch (Exception ex) { Logger.WarnOnce("detail-park-header", "隐藏详情浮窗前清空页首失败", ex); }
+
+                // Same reason as Close(): the dropped rows resolved these icons, and holding them
+                // would keep every decoded exe icon alive for the whole parked lifetime.
+                DetailProcessIconBridge.ClearWinUiIcons();
+
+                _host?.Hide();
+                _owner = null;
+
+                Logger.Info("详情浮窗已隐藏保留（下一次点击复用同一个窗口）");
+                Logger.MemorySnapshot("详情浮窗隐藏");
+
+                try
+                {
+                    Hidden?.Invoke(this);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error("详情窗口隐藏回调失败", ex);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("隐藏详情窗口失败，改为销毁", ex);
+                Dispose();
+            }
+        }
+
+        /// <summary>Closes and DESTROYS the window. Only used when the instance cannot be parked
+        /// (pinned, never shown, or App already holds another spare) and at shutdown. Before
+        /// option A (2026-11-30) every close took this path: measured 2026-11-26, 30 open/close
+        /// cycles grew the private working set by 78 MB, and a destroyed WinUI 3 window never
+        /// gives all of its native objects back (microsoft-ui-xaml#9063, #11010).</summary>
         internal void Close()
         {
             if (_disposed)
@@ -1701,7 +1835,10 @@ namespace FluentMonitor.UI.SystemUi
 
             _dismissed = true;
             _owner?.RequestDeselect(_column);
-            Close();
+
+            // Option A: a click-outside close parks the window (App keeps it as its spare) instead
+            // of destroying it; destroying was what leaked 8.4 MB per open forever.
+            Park();
         }
 
         private void MarkClosed()

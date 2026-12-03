@@ -138,14 +138,19 @@ Settings card behavior: the switch reports immediately; the two TextBoxes report
 **测试连接** is a separate one-shot `GET /version` probe on `Task.Run` (never the UI
 thread). Full design: [`gotchas.md` §31](gotchas.md#31-clashmihomo-代理流量).
 
-## 8. 更新检测 — 已移除（2026-11-18）
+## 8. 应用内更新 — `AutoCheckUpdates` (`autoCheckUpdates`, null = on)
 
-The whole startup update check was deleted at the user's request: `UpdateChecker.cs`,
-`UpdateAvailableDialog`, the 设置 → 通用 检查更新 / 更新源 expander, the three yaml keys
-(`updateCheckEnabled` / `updateSource` / `ignoredUpdateVersion`) and their localization ids.
-Nothing to wire up — there is no update path and no startup network request left. The csproj
-`<Version>` is still the only version source (the 关于 page reads it): see
-[`gotchas.md` §33](gotchas.md#33-版本号只有一个来源).
+| | |
+|---|---|
+| Owner | `AppUpdater` + `UpdateApplier` (`src/Update/`) — not a sampler chain |
+| Storage | `autoCheckUpdates` = null (on, default) / `false` (off) |
+| Applied | ~15 s one-shot check after startup when enabled, plus manual controls in 设置 → 关于 |
+
+`AppUpdater` queries GitHub Releases (`BloodMoon912/FluentMonitor`) via a short-lived `HttpClient`
+(created inside `using` and immediately disposed so idle RAM stays unchanged). Verified `.zip` +
+`.zip.sha256` updates extract to `%TEMP%\FluentMonitor-Update\<guid>` and hand off to the staged
+executable via `--apply-update`, preserving `settings.yaml`, `logs/`, and `history/`. Details:
+[`gotchas.md` §73](gotchas.md#73-应用内更新自复制交接--apply-update强制-sha-256-与用户数据保护).
 
 ## 9. 悬浮模式 — `FloatingMode` + home + topmost/out-of-bounds/edge/fullscreen/opacity
 

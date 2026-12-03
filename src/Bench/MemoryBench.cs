@@ -295,6 +295,39 @@ namespace FluentMonitor.Bench
                     plan.ExpectedSamples = 5;
                     break;
 
+                case "reuse3":
+                    // Option A verification (2026-11-30): the first open builds the window, the next
+                    // three opens reuse the parked one. The three "开合N次" samples are taken after
+                    // the close, so a flat line proves the per-open residue is gone (the destroyed
+                    // window left ~8.4 MB, 128 handles and 11 threads per open: 18 opens = +151 MB).
+                    plan.SettleMs = 15000;
+                    plan.SettleTag = "稳定15秒";
+                    plan.Cycles = 3;
+                    plan.SampleEvery = 1;
+                    plan.OpenDwellMs = 3000;
+                    plan.ClosedDwellMs = 3000;
+                    plan.Settings = false;
+                    plan.AfterSettingsMs = 0;
+                    plan.AfterCyclesMs = 45000;
+                    plan.ExpectedSamples = 8;
+                    break;
+
+                case "reuse6":
+                    // Same as reuse3 with twice the cycles so the per-open slope has four points to
+                    // fit instead of one. Paired with memory-no-park.flag (BenchSwitches.NoPark) this
+                    // is the A/B: hide-and-reuse against destroy-and-rebuild on the same binary.
+                    plan.SettleMs = 15000;
+                    plan.SettleTag = "稳定15秒";
+                    plan.Cycles = 6;
+                    plan.SampleEvery = 1;
+                    plan.OpenDwellMs = 3000;
+                    plan.ClosedDwellMs = 3000;
+                    plan.Settings = false;
+                    plan.AfterSettingsMs = 0;
+                    plan.AfterCyclesMs = 45000;
+                    plan.ExpectedSamples = 11;
+                    break;
+
                 case "hold":
                     plan.SettleMs = 15000;
                     plan.Hold = true;

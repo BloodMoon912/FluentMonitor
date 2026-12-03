@@ -308,9 +308,7 @@ the control silently falls back to the Aero scrollbar.
 
 *`src/App.xaml.cs`: `ScheduleIdleTrim`, `src/Interop/SystemInfo.cs`: `TrimMemory`*
 
-`SystemInfo.TrimMemory` runs after the prewarm and when the last WPF window (detail or
-settings) closes, deferred to Background priority (the comments at the site explain why
-inline would be wrong). It performs ONE plain `GC.Collect` and nothing else.
+`SystemInfo.TrimMemory` runs when the last WPF/detail window closes or parks (`OnDetailHidden` / `DetailWindowUi.Closed` / `WinUiWindow` close), deferred to Background priority (the comments at the site explain why inline would be wrong). It performs ONE plain `GC.Collect` and nothing else. WinUI 3 与 iNKORE WPF 主題改採按需初始化（§72），不再於啟動期預熱。
 
 **Never restore `SetProcessWorkingSetSize(-1,-1)` here.** Forcing every not-recently-touched
 page out of the working set right after prewarm (or a close) also evicts the warm WPF
@@ -330,6 +328,8 @@ window a use-after-free shows up in. Without the wait those wrappers are still r
 the finalizer thread, in its own time, exactly as during normal operation. (The real crash
 of that night was the leaked SRUM registration behind the same trigger — §15 — but this is
 the same "don't force finalization under a live drawer" rule.)
+
+**详情窗口关闭时不销毁，只为复用而隐藏（2026-11-30）。** `DetailWindowUi.Park()` 清空页面树、停掉计时器、由 host 的 `Hide()` 释放材质，只留下「一个无边框 WinUI 窗口 + 根网格 + 它的条带」；下一次点击复用它（`DetailWindowUi.cs` 的 `Park`/`CanPark`/`Retarget`，`App.xaml.cs` 的 `_spare`/`OnDetailHidden`/`DisposeSpare`）。取舍来自 A/B 量测（同一颗二进制、只差 exe 旁的 `memory-no-park.flag`，`reuse6` 剧本 6 轮，详见 `docs/memory-measurement.md` §15）：**private working set 两条路都在第 3 轮就持平**（留住 168.8 MB / 销毁 165.0 MB，留住多 3.8 MB），但销毁路径每开一次留 +45 handle、+21 GDI 物件且永不回头（6 轮 +223／+104，GDI 上限 10000/process ⇒ 约 480 次开窗后停止绘制），留住路径持平。**不要**因为「想找回那 3.8 MB」把 `Park()` 改回销毁：那是拿唯一无界的泄漏换一次性 3.8 MB。同理，别为了 RAM 去「留住页面、不清页树」——量测显示页树的暖机成本（约 +64 MB private WS）无论清不清都已付掉。
 
 **GC 设定随 `runtimeconfig.json` 走（2026-11-26，2026-11-27 收敛成两项）。** 内存优先的设定来自 `FluentMonitor.csproj`：`ConcurrentGarbageCollection=false` 与 `RuntimeHostConfigurationOption System.GC.ConserveMemory=5`；MSBuild 把它们写进 `FluentMonitor.runtimeconfig.json`，所以发布目录**必须**带着这个文件（§70 那 17 个文件之一），漏带就静默退回默认值。第三项 `TieredPGO=false` 已在 `87604b6` 移除：六变体对照（`settle` 剧本、每变体 3 轮、`docs/memory-measurement.md` §10）里它单独开 185.4 MB，落在无设定构建自己 11 MB 的轮间波动内；从全开组里拿掉只差 1.7 MB。有效的是 `ConserveMemory=5`（结束态 191.3 → 132.8 MB）与非并发 GC（→ 160.8 MB，并且是唯一把启动 GC 次数 6/6/6 拉到 18/18/18 的）。两项都没有让 `% Time in GC` 涨超过 2 个百分点、也没有让 UI 最大停顿涨超过 20 ms。要比较引擎设定时**换 `runtimeconfig.json` 即可，不必重新编译**。除错用的量测开关是 exe 旁的 `memory-trace.flag` 文件（不是环境变量，理由同 §63），开启后 `Logger.MemorySnapshot(tag)` 在启动完成/预热完成/详情浮窗开合/设置窗开合处各记一行。**工作集修剪仍然禁止**——这条不因为「要省 RAM」而改变。反过来也量过「拆掉 Costura 内嵌」：只省启动瞬间约 50 MB 私人工作集，2 分钟后只剩 2–3 MB，30 次开合后测不出差异（`docs/memory-measurement.md` §8.1）——所以别为了内存去拆包。**预热也分两半量过（2026-11-29，`docs/memory-measurement.md` §14）**：五个页面树值 4.8 MB 闲置内存换 22.6 ms 首次点开，已去掉（`Prewarm()` 现在只做 `WinUi.EnsureStarted()`；每打开时 `MeasureTallestPageDip` 本来就要把五页建一遍）；WinUI 核心与样式那半段保留，它值 6.5 MB 换 29 ms。同一轮还试了 `ConserveMemory` 7 与 9：7 的差别在轮间波动内，9 让启动多 20 MB 而闲置无收益，所以保持 5。
 
@@ -1328,12 +1328,7 @@ back buffer 已按新高度重建，但锚点没变，于是 `MoveWindow` 被跳
 Window / Popup 模板、预热窗口、设置窗口和不可见菜单宿主正好组成多窗口场景，所以设置不
 重绘与菜单弹层失效会同时出现。
 
-修复是在 App 静态构造函数、**任何 WPF 窗口创建之前**设置
-`ShadowAssist.UseBitmapCache = false`。`ScrollCacheDuringTouch` 也必须服从同一开关，避免
-触屏拖拽重新引入一条临时 BitmapCache 路径。保留硬件渲染，不切 `SoftwareOnly`，不杀 DWM，
-最终也没有保留任何“第二次启动跳过 UAC”的规避逻辑。验证用外部 `cmd.exe /c exit` 的 runas
-触发 UAC 并取消：设置滚动/切换与任务栏右键均保持正常。不得仅为阴影或动画性能重新打开
-此开关；要恢复必须先证明当前 WPF/runtime 已解决该 display-reset 缺陷。
+修复是在**任何 WPF 窗口创建之前**设置 `ShadowAssist.UseBitmapCache = false`（現於 `WpfThemeLoader.EnsureLoaded` 按需執行，App 靜態建構函式則設定 `RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly`，避免閒置程序載入 WPF D3D9 驅動）。`ScrollCacheDuringTouch` 也必须服从同一开关，避免触屏拖拽重新引入一条临时 BitmapCache 路径。不得仅为阴影或动画性能重新打开此开关；要恢复必须先证明当前 WPF/runtime 已解决该 display-reset 缺陷。
 
 ## 49. CPU 温度感测包按需载入
 
@@ -1718,4 +1713,21 @@ dotnet publish FluentMonitor.csproj -c Release -r win-x64 --self-contained false
 - **强制 GC 只准出现在基准里**：`ForceCollectAndReport` 连着两次 `GC.Collect` + `WaitForPendingFinalizers`，只在 exe 旁有 `memory-bench.flag` / `memory-trace.flag` 时才会被调用，**永远不许进 `TrimMemory` 或任何常规路径**（§20）。
 - **图示快取**：`DetailProcessIconBridge.s_winUiIcons` 与 `ProcessIconCache._byPath` 都以 exe 路径为键、原本无上限。现在各是 **64 笔 LRU**（`LinkedList` 记最近使用，`TrimToLimit` 淘汰最旧），且在详情浮窗 `Close()` 时清掉 WinUI 那一份——PNG 还在临时目录里，重开只是重新解码，不必再跑 shell 抽取。淘汰一个条目的代价＝它本来也要付的那一次抽取。
 - **量测**：`docs/memory-measurement.md`（`memory-trace.flag` 开关、VMMap/`dotnet-counters`/`dotnet-gcdump` 流程、对照表）；GC 设定的落点见 §20。实测数字都在 §10–§12 与 `docs/memory-measurement.md` §8–§12（同一台机、每个构建 ≥2 轮）；别把「上限 64」当成「已经省了多少」——它量不到。
+
+## 72. 常駐低記憶體設計：WARP D3D11、DComp Refcount 與按需載入 WPF/WinUI
+
+**適用**：`src/UI/TaskbarWindow.cs`（`CreateDeviceResources`）、`src/UI/SystemUi/DetailWindowHost.cs` / `WinUiWindow.cs`、`src/App.xaml` / `src/App.xaml.cs`、`src/UI/Common/WpfThemeLoader.cs`、`src/Sampling/`。
+
+1. **工作列覆蓋層使用 WARP 軟體 D3D11 裝置（失敗才回退 `HARDWARE`），且不得洩漏 COM 指標**：1 FPS 文字覆蓋層不需常駐硬體 GPU 驅動 DLL（`nvwgf2umx.dll`/`nvgpucomp64.dll`）與驅動執行緒池，WARP 也能避開休眠喚醒時的 `0x887A0004` 裝置遺失。`DCompositionCreateDevice(..., out dcompPtr)` 之後 `Marshal.GetTypedObjectForIUnknown` 會 `AddRef`，**必須**在 `finally` 呼叫 `Marshal.Release(dcompPtr)`；`D3D11CreateDevice(..., out deviceContext)` 的 `deviceContext` 也必須立即 `Dispose()`，否則每次覆蓋層重建都會永久洩漏整套 DComp/DXGI/D3D11 物件與數十條執行緒。
+2. **`MicaSurface.ThemeSource` 在 `DetachMaterial`/`Dispose`/`Closed` 必須清為 `null`**：`ThemeSource` 訂閱了 `_root.ActualThemeChanged`，若不清掉，長壽命的停泊 `_root` 會把歷次建立的 `MicaSurface` 全部釘在記憶體中。
+3. **WPF 軟體渲染 + 按需載入 iNKORE / WinUI 3**：`App` 靜態建構函式設 `RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly`（不拉起 WPF D3D9 / `nvd3dumx.dll`）；`App.xaml` 不預載 `ThemeResources`/`XamlControlsResources`/`FluentWpfCore`，改由 `WpfThemeLoader.EnsureLoaded` 在第一個 WPF 視窗開啟前按需載入（並設 `ShadowAssist.UseBitmapCache = false`）；WinUI 3 不再於啟動期 `Prewarm()`，改於第一次點選浮窗／選單／設定時再初始化。主題切換監聽改走 `SystemEvents.UserPreferenceChanged` + 登錄檔 `AppsUseLightTheme`，避免啟動期引用 `iNKORE` 或 `FluentStyle` 觸發提前載入。
+4. **採樣器長跑快取與卸載**：`ProcessCpuSampler`/`ProcessNetSampler`/`ProcessGpuSampler` 的 `_exeByPid` 定期清除已結束 PID；`ClashSampler` 共用靜態 `DataContractJsonSerializer` 並於連續失敗後退避至 5s 輪詢；`SystemSampler.Shutdown()` 一併釋放 `_procGpu`（`PdhCloseQuery`）、`_nvmlGpu`（`NvmlShutdown`）與 `_sensors`。
+
+## 73. 应用内更新：自复制交接（--apply-update）、强制 SHA-256 与用户数据保护
+
+**适用**：`src/Update/AppUpdater.cs`、`src/Update/UpdateApplier.cs`、`src/App.xaml.cs`（`static App()` / `OnStartup` / `OnExit` / `ApplyStagedUpdateAndShutdown`）。
+
+1. **零常驻 HTTP 与受限启动时机**：`AppUpdater` 的每次查询与下载都临时新建并立即 `Dispose` `HttpClient`（不持有长生命周期连接）；启动自动检查在非 `MemoryBench` 时延迟 15s 单次执行（`autoCheckUpdates` 默认 null=开启），静默失败不扰民，仅在发现新版时于右键菜单与 设置 → 关于 提示。
+2. **强制校验与 Zip Slip 防护**：只接受 `https://` 且主机属于 `github.com` / `*.githubusercontent.com` 的发布资源；必须同时具备 `.zip` 与 `.zip.sha256` 才允许自动更新，下载后校验整包 SHA-256、安全解压（拒绝路径穿越）、并二次核对包内 `FluentMonitor.exe.sha256`（若存在）。
+3. **自复制交接早于一切初始化**：从暂存目录拉起新版 `FluentMonitor.exe --apply-update --pid … --source … --target … --cleanup …` 后，旧实例调用 `Shutdown()` 优雅退出（卸载 SRUM、flush 历史、释放互斥体与日志句柄）。`App` 静态构造与 `OnStartup` 最顶部优先截获 `--apply-update`，**绕过** `Logger.Init()`（避免在暂存目录建 `logs/`）、提权门与单实例互斥体；等旧进程退出后以可回滚复制覆盖目标目录，并**严格跳过** `settings.yaml*`、`logs/`、`history/` 等运行期用户数据。更新后启动的新实例自动继承管理员权限（无二次 UAC），并在后台通过 `--cleanup-update` 仅清理 `%TEMP%\FluentMonitor-Update\` 下的对应子目录。
 

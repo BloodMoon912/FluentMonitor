@@ -58,9 +58,9 @@ the working tree, and say it is uncommitted. "Finish the change" (including the 
 **Commit messages are always English** (subject and body), never Chinese — the history is read by
 people who do not read Chinese.
 
-**PowerShell's text cmdlets are NOT text-safe** — `Get-Content`/`Set-Content`/`Out-File` default to
-ANSI (GBK) or UTF-16 and **eat characters** (2026-09-22: 125 lines of `TaskbarWindow.cs`). Read/write
-text ONLY with the UTF-8-safe file tools; a `git HEAD` diff shows damage to HEAD's lines only.
+**PowerShell's text cmdlets corrupt encodings** — use UTF-8-safe file tools only (`Get-Content`/`Set-Content` eat chars).
+
+
 
 ## 发布 / CI/CD
 
@@ -87,7 +87,7 @@ pinned-mode invariants: `docs/architecture.md`; the 设置→sampler chains: `do
 ## Project layout (layered, under src/)
 
 All source is under `src/`, grouped **by layer** (top-level `App.*` · `Logger` · `AppSettings` ·
-`VersionInfo` · `StartupTask`, then `Sampling/` · `Interop/` · `UI/` with
+`VersionInfo` · `StartupTask` · `Update/` · `Sampling/` · `Interop/` · `UI/` with
 `Common/` `Details/` `Charts/` `Settings/` `SystemUi/`); tree: `docs/architecture.md`. Root-level rest
 is build plumbing; `assets/` holds `logo.*` + the README banner. One `FluentMonitor` namespace — folders
 are physical only.
@@ -151,12 +151,12 @@ statement is a comment at the code site named there. Companions:
 19. **Scroll stack** — `Style="{DynamicResource {x:Type ScrollViewer}}"` on every scroller, or it silently falls back to the Aero bar.
 20. **Idle GC at event points only** — no timer/burst, `WaitForPendingFinalizers`, or working-set trim (`TrimMemory`: 30 s limit, one plain `GC.Collect`); GC knobs live in `runtimeconfig.json`.
 21. **开机自启动 = a logon scheduled task, never the Run key** (XML-registered, not schtasks switches).
-49. **CPU 温度感測包按需載入** — LHM 型別只允許出現在 `Sampling/Sensors/LhmWorker.cs`；別處引用（或放進欄位初始/啟動路徑）就會在啟動時解析內嵌組件，按需設計歸零（gotchas §49）。
-50. **工作列欄寬 = 量測文字，不是常數** — `GroupWidths` 只是 floor；儲備最寬值（`100%`/`212°F`/`999.9 MB/s`）而非即時值，量完由 tick resize、視窗寬取 ceil；同一裝置的使用率+溫度合成一個圖磚（一個標題、兩列數值、整欄可按、不畫中線，gotchas §50–51）。
-52. **动效跟随 Windows「动画效果」** — 三个入场（右键菜单/设置换页/详情浮窗）都过 `Motion` 的 `SystemEffects.AnimationsEnabled` 闸门；基础值=终态 + `FillBehavior.Stop`，绝不抢调用方的 RenderTransform（gotchas §52）。
-53. **WinUI 3 表面有三件套** — `IXamlMetadataProvider` + `WindowsXamlManager.InitializeForCurrentThread()` + `XamlControlsResources` 缺一就是「无样式的方块」；设置必须是真 WinUI `Window`（WPF 窗挡 Mica）；菜单要自装 light-dismiss（gotchas §53）。
-54. **详情浮窗＝真 WinUI `Window`（`DetailWindowHost`）** — 每 tick 只改 `Text`；`Activate()`+`ForceForeground()` 之后才设边框，且保留边框（gotchas §54、§65）。
-55. **`read` 只回 ~978 行** — 别整读再整写（截断后 CS1513）；只做字串替换或分段拼回；已毁就从源码 zip 取档重套改动（gotchas §55）。
+49. **CPU 温度感測包按需載入** — LHM 型別限 `Sampling/Sensors/LhmWorker.cs`；別處引用會於啟動解析內嵌組件（§49）。
+50. **工作列欄寬 = 量測文字，不是常數** — `GroupWidths` 只是 floor；儲備最寬值（`100%`/`212°F`/`999.9 MB/s`），量完由 tick resize 取 ceil；同裝置使用率+溫度合成一個圖磚（§50–51）。
+52. **动效跟随 Windows「动画效果」** — 入场过 `Motion` 的 `SystemEffects.AnimationsEnabled` 闸门；基础值=终态 + `FillBehavior.Stop`，不抢 RenderTransform（§52）。
+53. **WinUI 3 表面有三件套** — `IXamlMetadataProvider` + `WindowsXamlManager.InitializeForCurrentThread()` + `XamlControlsResources`；设置是真 WinUI `Window`；菜单自装 light-dismiss（§53）。
+54. **详情浮窗＝真 WinUI `Window`（`DetailWindowHost`）** — 每 tick 只改 `Text`；`Activate()`+`ForceForeground()` 后设边框且保留边框（§54、§65）。
+55. **`read` 只回 ~978 行** — 别整读再整写；只做字串替换或分段拼回（§55）。
 56. **岛内 flyout 三坑** — 锚点 `IsLoaded` 恒 false、未就绪 `ShowAt` 静默 no-op、`constrain=false` 在岛内等于不显示（gotchas §56）。
 57. **材质＝`MicaSurface` + 树内一层** — 根恒 `Transparent`，最底层铺材质层画刷（无材质换不透明系统画刷），树内才跟主题、只盖内容区；别树外解析/写死色码/`RemoveWindowBorder`（§57、§64）。
 58. **别去掉 WinUI 窗边框** — `SetBorderAndTitleBar(true,false)` 才留 DWM 圆角/高光/阴影；`ResizeClient` 差 31 px caption band、落点用 `ClientToScreen` 反推（§65）。
@@ -164,11 +164,13 @@ statement is a comment at the code site named there. Companions:
 60. **详情窗主题与材质同源** — 材质读根元素 `ActualTheme`，`RequestedTheme` 用 `FluentStyle.IsLight`（§67）。
 61. **选单 light-dismiss 看 `PopupWindowSiteBridge` HWND**，`ShowAt` 按 `IsOpen` 重试 40ms×8（§59）；悬浮坐标用 `MonitorFromPoint(DEFAULTTONULL)` 校验（§60）。
 62. **`dotnet build` 会假成功** — 一律 `-t:Rebuild` 且先停 app，再核 dll mtime/内含字符串；runas 不继承环境变量；WinUI 全黑先杀 `dwm`（§62–63、§61）。
-71. **详情窗关闭即销窗、隐藏即释材质；图示有上限**（§71）。
+71. **详情窗停泊復用、隐藏释材质；图示有上限**（§20、§71）。
+72. **低常駐設計** — 覆蓋層用 WARP D3D11（`DCompositionCreateDevice` `Marshal.Release`、`deviceContext` `Dispose`）；WPF `SoftwareOnly` 並由 `WpfThemeLoader` 按需載入 iNKORE；WinUI 3 按需啟動；`MicaSurface.ThemeSource` 釋放必置 `null`（§72）。
+73. **应用内更新** — 临时 `HttpClient`（零常驻）查 GitHub Releases + 强制 `.zip.sha256`；`--apply-update` 在 `Logger.Init`/提权前接管，等旧 PID 退出后可回滚覆盖并保留 `settings.yaml`/`logs/`/`history/`（§73）。
 
 **UI / theme / settings**
 
-22. **深浅色 = `ThemeManager.Current.ApplicationTheme`**; never `GetActualTheme(window)` on DetailWindow; the native overlay tracks the system theme separately.
+22. **深浅色 = `AppSettings.Theme` + `UserPreferenceChanged`**（WPF 按需載入後同步 `ThemeManager`）；never `GetActualTheme(window)` on DetailWindow; native overlay tracks system theme separately.
 23. **Never `<StaticResource …/>`-alias a theme brush in `Window.Resources`** — it freezes the startup scheme.
 24. **采样间隔 is runtime state** — rate samplers normalize over REAL elapsed time, never "1 tick = 1s".
 25. **Sampling mask ≠ pinned-window click mask** — unpinning must not re-enable a sampling-disabled slot (toggle posts `WM_APP_SET_METRICS`; enable primes baselines).
@@ -189,19 +191,19 @@ statement is a comment at the code site named there. Companions:
 37. **A native crash is invisible to managed handlers** — `CrashTrace`'s VEH is the only record; don't add a WndProc handler for one. Crashless stalls → per-thread `CheckOverlayHealth`, trace slots and `SystemSampler.Timed`.
 38. **贴边隐藏 — home owns dock + clip, slide owns position** — ≤8 DIP (左/右/上); home point selects monitor; clip region to home work area, unclip while pressed; re-hide only when the cursor is outside the visible clip. Ordinary clamp depends on out-of-bounds; slides/held buttons suspend reposition; slides never write home.
 39. **全屏时隐藏 — probe owns VISIBILITY, never position** — per-tick, DWM extended-frame bounds (MAXIMIZED never counts); `SW_HIDE`/`SW_SHOWNOACTIVATE` only; tick, heartbeat and sampling keep running; held button defers hiding; dodge suppressed while hidden.
-40. **细节窗没有亚克力** — 自绘圆角已废，由 §58 的真 WinUI 窗取代（§40）。
-41. **Prewarm 永不抛出，`_stopping` 时跳过；启动时在 mutex 之后清残留 sentinel**。
+40. **细节窗无亚克力** — 自绘圆角已废，走 §58 真 WinUI 窗。
+41. **停泊/退出竞态** — `_stopping` 时跳过，启动在 mutex 后清残留 sentinel（§41）。
 42. **经典任务栏(Win10)下覆盖层自画不透明底色** — `WS_CLIPCHILDREN` 残影只能遮盖（`CardBrush` alpha 恒 1）；底色每 tick 采样 `SampleTaskbarBackdropColor`；Win11 保持全透明（§42）。
 43. **窗口死后必须退出消息循环；僵尸要自愈** — 裸 `WM_NCDESTROY` 也 teardown+quit；foreign calls 走有界 worker（`SetParent` inline）；entry 清理 worker/trace；watchdog 5s 唤醒、45s 重启。
-48. **UAC/锁屏后 WPF 不渲染 = 多窗口 BitmapCache 缺陷** — 首个窗口前设 `ShadowAssist.UseBitmapCache=false`；触屏缓存同此开关（§48）。
+48. **UAC/锁屏后 WPF 不渲染 = 多窗口 BitmapCache 缺陷** — 經 `WpfThemeLoader` 首个 WPF 窗口前设 `ShadowAssist.UseBitmapCache=false`；触屏缓存同此开关（§48）。
 
 ## Maintaining this file
 
 **Keep it in sync with the code — update it in the same change, not later.** Stale guidance is worse
 than none; fix or delete any claim that no longer matches the code.
 
-**每次更新本文件前，先检查它的体积，整个文件控制在 20 KB 以内。** 加入内容后将超过 20 KB 时，
-要想清楚是否真的需要加入；必须加入的话，精简语序，并考虑是否需要优化（压缩或迁移到 docs/）已有内容。
+**每次更新本文件前先检查体积，整体控制 ≤ 20 KB**；新增条目应精简或迁入 `docs/`。
+
 
 **Route each fact to exactly one place, and point at it elsewhere** (a fact held in two prose copies
 WILL drift — it already drifted once (合并相同程序)):

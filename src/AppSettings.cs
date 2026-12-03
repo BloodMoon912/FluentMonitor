@@ -389,6 +389,14 @@ namespace FluentMonitor
         /// </summary>
         public string ClashApiSecret { get; set; }
 
+        /// <summary>
+        /// 启动时自动检查更新 (设置 → 常规, settings.yaml <c>autoCheckUpdates</c>):
+        /// null = on (the default — only the disabled state is written). When on, a
+        /// single one-shot GitHub Releases check runs ~15 s after startup and disposes
+        /// its HttpClient immediately (zero resident overhead).
+        /// </summary>
+        public bool? AutoCheckUpdates { get; set; }
+
         public static string FilePath { get; } =
             Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.yaml");
 
