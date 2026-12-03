@@ -1,3 +1,21 @@
+## v26.12.1
+
+### 新增
+
+ 1. **應用程式內自動更新**：直連 GitHub Releases（`BloodMoon912/FluentMonitor`），支援啟動約 15 秒後單次背景自動檢查（可於「設定 → 一般」開關，檢查後立即釋放連線，無常駐記憶體開銷）。
+ 2. 右鍵選單與「設定 → 關於」提供新版通知、即時下載進度條、可取消下載與更新說明（Release Notes）檢視；下載後強制校驗 `.zip.sha256` 與主程式雜湊並做 Zip Slip 防護，交由 `--apply-update` 安全覆寫、保留 `settings.yaml`／`logs/`／`history/` 且支援失敗回滾與直接重啟提權。
+
+### 變更
+
+ 1. 工作列覆蓋層改用 WARP 軟體 D3D11 裝置（失敗才回退硬體），不常駐 GPU 驅動 DLL 與驅動執行緒池；WPF 設為 `SoftwareOnly` 軟體渲染。
+ 2. iNKORE WPF 主題資源（`WpfThemeLoader`）與 WinUI 3 核心改為按需初始化，詳情浮窗隱藏時複用視窗殼並即時釋放材質，大幅降低閒置與重複開合後的常駐記憶體。
+
+### 修復
+
+ 1. 修復工作列覆蓋層重建時 `DCompositionCreateDevice` 參考計數未釋放與 `deviceContext` 未關閉導致的 COM 物件／執行緒永久洩漏。
+ 2. 修復 `MicaSurface.ThemeSource` 在隱藏／釋放時未解除事件訂閱導致的記憶體洩漏。
+ 3. 定期清理各行程採樣器已結束 PID 的路徑快取，並於退出時完整釋放 PDH／NVML／LHM 等原生資源。
+
 ## v26.11.2
 
 ### 變更

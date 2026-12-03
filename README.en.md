@@ -6,16 +6,16 @@ Real-time performance monitoring that stays in the Windows taskbar. The overlay 
 taskbar; clicking an item opens a detail window with device and per-process data.
 
 <p align="center">
-  <img src="assets/header.png" alt="FluentMonitor 26.11.2">
+  <img src="assets/header.png" alt="FluentMonitor 26.12.1">
 </p>
 
-- **Version**: 26.11.2
+- **Version**: 26.12.1
 - **Platform**: Windows 10 1809+ / Windows 11 (x64)
 - **Interface languages**: Traditional Chinese, Simplified Chinese, English
 
 ## Download
 
-Portable build: download `FluentMonitor-26.11.2-win-x64.zip`, extract it anywhere (say
+Portable build: download `FluentMonitor-26.12.1-win-x64.zip`, extract it anywhere (say
 `D:\Apps\FluentMonitor`) and run `FluentMonitor.exe`.
 
 - Archive about 21 MiB; extracted about 22 MiB in 17 files.
