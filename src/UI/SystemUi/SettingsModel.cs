@@ -22,6 +22,9 @@ namespace FluentMonitor.UI.SystemUi
         public int IntervalMs;
         public Action<int> IntervalChanged;
 
+        public bool AutoCheckUpdates;
+        public Action<bool> AutoCheckUpdatesChanged;
+
         // ---------- 外觀 → 主題與版面 ----------
         public int ThemeIndex;                       // 0 system, 1 light, 2 dark
         public Action<int> ThemeChanged;
@@ -108,5 +111,9 @@ namespace FluentMonitor.UI.SystemUi
 
         // ---------- 關於 ----------
         public Func<SystemSnapshot> SnapshotProvider;
+        public Func<UpdateSnapshot> GetUpdateSnapshot;
+        public Action CheckForUpdates;
+        public Action DownloadAndInstallUpdate;
+        public Action CancelUpdateDownload;
     }
 }

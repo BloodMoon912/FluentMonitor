@@ -56,9 +56,9 @@ namespace FluentMonitor
         private const int ItemStatusOffset = 0x8;
         private const int ItemValueOffset = 0x10;
 
-        private readonly IntPtr _query;
-        private readonly IntPtr _counter;
-        private readonly bool _available;
+        private IntPtr _query;
+        private IntPtr _counter;
+        private bool _available;
 
         // Grow-only buffer for the counter-array read (processes × engines instances).
         private IntPtr _buf = IntPtr.Zero;
@@ -67,6 +67,7 @@ namespace FluentMonitor
         // PID → exe path cache (path query is an OpenProcess per miss; keep across ticks).
         // A null value is cached too (protected process we can't open) so we don't retry it.
         private readonly Dictionary<int, string> _exeByPid = new Dictionary<int, string>();
+        private int _pruneTicks;
 
         public ProcessGpuSampler()
         {
@@ -93,6 +94,24 @@ namespace FluentMonitor
                 // best-effort: run disabled; the GPU panel's process list just stays empty
                 Logger.Warn("PDH 初始化抛异常——按进程 GPU 列表保持为空", ex);
             }
+        }
+
+        public void Shutdown()
+        {
+            _available = false;
+            if (_query != IntPtr.Zero)
+            {
+                try { SystemInfo.PdhCloseQuery(_query); } catch { }
+                _query = IntPtr.Zero;
+            }
+            _counter = IntPtr.Zero;
+            if (_buf != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(_buf);
+                _buf = IntPtr.Zero;
+                _bufSize = 0;
+            }
+            _exeByPid.Clear();
         }
 
         /// <summary>The per-(adapter LUID, phys, eng) totals from the latest collect that was
@@ -168,6 +187,7 @@ namespace FluentMonitor
                     EngineMap = engineMap;
                 }
 
+                PruneExeCache(pidToName);
                 if (byPid.Count == 0) return empty;
 
                 var rows = new List<KeyValuePair<int, GpuProcAgg>>(byPid);
@@ -205,6 +225,17 @@ namespace FluentMonitor
                 Logger.WarnOnce("proc-gpu-sample", "按进程 GPU 采样失败——本 tick 列表为空", ex);
                 return empty; // never let a sampling failure take down the overlay
             }
+        }
+
+        private void PruneExeCache(Dictionary<int, string> livePids)
+        {
+            if (++_pruneTicks < 60 && _exeByPid.Count <= 512) return;
+            _pruneTicks = 0;
+            if (livePids == null || livePids.Count == 0) return;
+            var stale = new List<int>();
+            foreach (int pid in _exeByPid.Keys)
+                if (!livePids.ContainsKey(pid)) stale.Add(pid);
+            foreach (int pid in stale) _exeByPid.Remove(pid);
         }
 
         private sealed class GpuProcAgg

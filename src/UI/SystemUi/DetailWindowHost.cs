@@ -188,6 +188,7 @@ namespace FluentMonitor.UI.SystemUi
             }
 
             _surface.PaintedChanged -= OnSurfacePaintedChanged;
+            _surface.ThemeSource = null;
 
             try
             {
@@ -201,6 +202,7 @@ namespace FluentMonitor.UI.SystemUi
                 Logger.WarnOnce("detail-mica-detach", "释放详情浮窗的 Mica 控制器失败", ex);
             }
 
+            _surface.ThemeSource = null;
             Bench.InstanceTracker.Released("MicaSurface");
             Bench.InstanceTracker.Track("MicaSurface", _surface);
             _surface = null;
@@ -613,6 +615,7 @@ namespace FluentMonitor.UI.SystemUi
             _dismissTimer?.Stop();
             if (_surface != null)
             {
+                _surface.ThemeSource = null;
                 _surface.PaintedChanged -= OnSurfacePaintedChanged;
                 _surface = null;
             }

@@ -2,21 +2,11 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:local="clr-namespace:FluentMonitor"
-             xmlns:ui="http://schemas.inkore.net/lib/ui/wpf/modern"
              ShutdownMode="OnExplicitShutdown">
     <Application.Resources>
-        <ResourceDictionary>
-            <ResourceDictionary.MergedDictionaries>
-                <!-- Core theming: palettes, brushes, light/dark/high-contrast schemes. -->
-                <ui:ThemeResources />
-                <!-- Modern Fluent styles for standard WPF controls (Button, TextBox, ...). -->
-                <ui:XamlControlsResources />
-                <!-- FluentWpfCore: its theme resources + the smooth-scroll controls the WPF
-                     surfaces still use (TouchDragScrollViewer / SnappyScrollPhysics). The taskbar
-                     context menu no longer uses its ContextMenu styles — it uses iNKORE's, above. -->
-                <ResourceDictionary Source="pack://application:,,,/FluentWpfCore;component/Themes/Generic.xaml" />
-            </ResourceDictionary.MergedDictionaries>
-
-        </ResourceDictionary>
+        <!-- iNKORE ThemeResources / XamlControlsResources are merged lazily by WpfThemeLoader
+             right before the first WPF window/dialog opens, so idle taskbar runs do not pull
+             the WPF Fluent theme assemblies into memory. -->
+        <ResourceDictionary />
     </Application.Resources>
 </Application>

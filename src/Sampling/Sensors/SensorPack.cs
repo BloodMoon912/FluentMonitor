@@ -211,5 +211,11 @@ namespace FluentMonitor
             _lastReadTick = 0;
             Logger.Info("硬件感測包已释放（无使用需求）");
         }
+
+        public void Shutdown()
+        {
+            Enabled = false;
+            CloseWorker();
+        }
     }
 }

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net.NetworkInformation;
+using System.Runtime.CompilerServices;
 using System.Security.Principal;
 using System.Threading;
 using System.Windows;
@@ -12,9 +13,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using FluentMonitor.UI.SystemUi;
-using iNKORE.UI.WPF.Modern;
-using iNKORE.UI.WPF.Modern.Common.IconKeys;
-using iNKORE.UI.WPF.Modern.Controls;
+using Microsoft.Win32;
 
 namespace FluentMonitor
 {
@@ -32,6 +31,8 @@ namespace FluentMonitor
         private TaskbarOverlayManager _taskbars;
         // 顯示器變更（拔副屏／DPI 變更）時重新檢查浮動卡片的位置是否還有意義（§7）。
         private EventHandler _displayChangedHandler;
+        private UserPreferenceChangedEventHandler _userPrefChangedHandler;
+        private bool _winUiTouched;
         // The transient (unpinned) flyout — at most one; torn down on every toggle.
         private UI.SystemUi.DetailWindowUi _detail;
         // Option A (2026-11-30): the flyout that was just closed, hidden instead of destroyed.
@@ -89,16 +90,27 @@ namespace FluentMonitor
             // Releases ship only the exe, not its .config. Opt in before WPF creates any
             // window so each one scales to its own monitor under the PerMonitorV2 manifest.
             AppContext.SetSwitch("Switch.System.Windows.DoNotScaleForDpiChanges", false);
-            // WPF multi-window BitmapCache defect: a UAC/lock-screen display reset can leave
-            // later windows unrenderable while the Dispatcher stays alive. iNKORE enables this
-            // cache in its Window/Popup templates by default; disable it before ANY window.
-            iNKORE.UI.WPF.Modern.Common.ShadowAssist.UseBitmapCache = false;
-            Logger.Init();
-            CrashReporter.Install();
+            // Taskbar overlay uses DirectN WARP and popups/settings use WinUI 3; WPF only
+            // renders occasional dialogs/history, so force software rendering to avoid loading
+            // WPF's D3D9 pipeline (nvd3dumx.dll, ~42 MB). iNKORE's ShadowAssist.UseBitmapCache
+            // is disabled lazily inside WpfThemeLoader.EnsureLoaded before any WPF window opens.
+            RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
+            if (!UpdateApplier.IsApplyMode(Environment.GetCommandLineArgs()))
+            {
+                Logger.Init();
+                CrashReporter.Install();
+            }
         }
 
         protected override void OnStartup(StartupEventArgs e)
         {
+            if (UpdateApplier.IsApplyMode(e.Args))
+            {
+                int exitCode = UpdateApplier.Run(e.Args);
+                Environment.Exit(exitCode);
+                return;
+            }
+
             // UI-thread crash hook FIRST — before the elevation gate, so even the
             // ConsentDialog path is covered. One fault must never silently kill the
             // process: report it, and only exit when the user picks 退出 in the dialog.
@@ -169,18 +181,18 @@ namespace FluentMonitor
 
             Logger.Info($"启动 — 版本 {VersionInfo.Current}，OS {Environment.OSVersion}，Win11+={TaskbarWindow.IsWin11OrLater}");
 
-            // Repaint already-open detail windows on ANY effective theme flip — the 设置
-            // 主题 combo, or a system-theme change while 跟随系统 (the iNKORE ThemeManager
-            // tracks it and fires this; everything DynamicResource-driven — the settings
-            // window, the context menu — restyles itself and needs nothing here).
-            ThemeManager.Current.ActualApplicationThemeChanged += (s, e2) =>
+            // 監聽系統主題變更（不依賴 iNKORE ThemeManager，讓啟動期保持不載入 WPF 主題庫）：
+            // 僅在「跟隨系統」時同步懸浮卡片，若 WinUI 3 已啟動則一併重繪已開啟的詳情視窗。
+            _userPrefChangedHandler = (s, e2) =>
             {
-                _detail?.ApplyTheme();
-                foreach (var w in _pinned) w.ApplyTheme();
-                // 悬浮模式的自绘卡片用的是 detail 弹窗那套色调常量，所以它的卡片颜色和文字颜色
-                // 跟 APP 主题走（DetailWindowUi.ApplyTheme 同源），不是任务栏的系统主题。
-                _taskbars?.SetFloatingDark(ThemeManager.Current.ActualApplicationTheme == ApplicationTheme.Dark);
+                if (e2.Category != UserPreferenceCategory.General) return;
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_stopping || _config?.Theme != null) return;
+                    OnEffectiveThemeChanged();
+                }));
             };
+            SystemEvents.UserPreferenceChanged += _userPrefChangedHandler;
 
             if (ShouldShowStartupGuide()) ShowStartupGuide();
             StartTaskbar();
@@ -199,49 +211,9 @@ namespace FluentMonitor
             // in the log, because the stalled thread is the very thread that would write it.
             StartOverlayWatchdog();
 
-            // Pre-warm the WinUI stack + the five page trees: the overlay is a native Win32
-            // window, so without this the FIRST WinUI surface ever built is the user's first
-            // click, which then eats the whole cold-start tax (XAML metadata, control styles,
-            // brush/font resolution, JIT). The pages are plain data trees, so warming them
-            // costs one throwaway build and nothing is shown. Deferred past OnStartup so the
-            // extra work can't disturb WPF's first-window bookkeeping; it still completes long
-            // before the user can click.
-            // NOTE: the right-click menu host stays LAZILY created (first right-click) —
-            // showing it at startup regressed the menu: it stopped opening at all.
-            Dispatcher.BeginInvoke(new Action(() =>
-            {
-                // This Background-priority slot can be reached MID-SHUTDOWN: OnExit's
-                // Join of the taskbar thread keeps pumping the STA queue, dispatching
-                // whatever is still queued (2026-09-29: a stale sentinel exited the app
-                // 2s in, and the prewarm then ran against resources that were already
-                // being torn down — NRE inside WPF's DeferredAppResourceReference, crash
-                // dialog on a graceful exit). Skip when stopping; Prewarm itself also
-                // never throws (it is a pure optimization).
-                if (_stopping) return;
-                if (Bench.BenchSwitches.NoPrewarm)
-                {
-                    // Attribution only: a settle run with memory-no-prewarm.flag exists to show
-                    // what the process holds when WinUI is never initialised, which is the floor a
-                    // two-process split would actually buy. The shipped app never sets it.
-                    Logger.Info("预热跳过：memory-no-prewarm.flag");
-                    Logger.MemorySnapshot("预热跳过");
-                    return;
-                }
-                // Measured either side of the warm-up so the "defer Prewarm" proposal can be
-                // argued with numbers: 预热前 is everything startup built, 预热后 differs only by
-                // the warm-up in front of it.
-                Logger.MemorySnapshot("预热前");
-                var prewarmWatch = System.Diagnostics.Stopwatch.StartNew();
-                new UI.SystemUi.DetailWindowUi(null, _sampling).Prewarm();
-                prewarmWatch.Stop();
-                Logger.Info($"预热耗时：{prewarmWatch.Elapsed.TotalMilliseconds:F1}ms（WinUI core + 控制项样式）");
-                Logger.MemorySnapshot("预热后");
-                // The warm-up leaves nothing throwaway behind any more (the page trees are no
-                // longer built here, docs/memory-measurement.md §14), so this trim only returns
-                // the JIT/style pages touched once — see ScheduleIdleTrim / SystemInfo.TrimMemory.
-                SystemInfo.TrimMemory();
-                Logger.MemorySnapshot("预热完成");
-            }), System.Windows.Threading.DispatcherPriority.Background);
+            // WinUI 3 採按需初始化（第一次右鍵選單、點擊詳情浮窗或開啟設定時再啟動），
+            // 避免啟動即常駐 WinUI 3 核心、合成器與驅動執行緒，壓低閒置記憶體佔用。
+            Logger.Info("WinUI 3 採按需初始化（略過啟動預熱以降低常駐記憶體）");
 
             // The memory trace's baseline: everything startup built, before any user surface.
             Logger.MemorySnapshot("启动完成");
@@ -253,6 +225,16 @@ namespace FluentMonitor
             {
                 Bench.MemoryBench.Start(this);
             }
+            else
+            {
+                UpdateApplier.ScheduleCleanupFromArgs(e.Args);
+                _updater = new AppUpdater();
+                _updater.StateChanged += OnUpdateStateChanged;
+                if (_config.AutoCheckUpdates != false)
+                {
+                    _updater.ScheduleStartupCheck();
+                }
+            }
         }
 
         protected override void OnExit(ExitEventArgs e)
@@ -263,6 +245,11 @@ namespace FluentMonitor
             {
                 Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= _displayChangedHandler;
                 _displayChangedHandler = null;
+            }
+            if (_userPrefChangedHandler != null)
+            {
+                SystemEvents.UserPreferenceChanged -= _userPrefChangedHandler;
+                _userPrefChangedHandler = null;
             }
 
             _secondInstanceWait?.Unregister(null);
@@ -279,6 +266,12 @@ namespace FluentMonitor
             }
             // 監控歷史: flush completed minutes before the sampler dies (the periodic flush is
             // every 5 minutes, so a quick exit would otherwise lose the tail).
+            _updater?.Dispose();
+            _updater = null;
+            try { _settings?.Dispose(); } catch (Exception ex) { Logger.Warn("退出时关闭设置窗口失败", ex); }
+            _settings = null;
+            try { _systemMenu?.Dispose(); } catch (Exception ex) { Logger.Warn("退出时释放右键菜单失败", ex); }
+            _systemMenu = null;
             DisposeSpare();
             _sampling?.History?.FlushNow();
             // 先撤入口再撤任务栏：快捷鍵回调指向本实例的 Dispatcher，晚撤会打到死窗口。
@@ -291,6 +284,7 @@ namespace FluentMonitor
             // nothing to release — just drop the handle. Done explicitly so the lifetime
             // is unambiguous; process death would close it regardless.
             _singleInstanceMutex?.Dispose();
+            Logger.ReleaseHandle();
             base.OnExit(e);
         }
 
@@ -334,6 +328,7 @@ namespace FluentMonitor
                 ? Loc.T("dialog.already-running.rebuilding")
                 : Loc.T("dialog.already-running.location-header") + "\n" + string.Join("\n", locations);
             Logger.Info("收到二次启动通知，显示已运行提示");
+            WpfThemeLoader.EnsureLoaded(_config?.Theme);
             var dialog = new AlreadyRunningDialog(message);
             _alreadyRunningDialog = dialog;
             dialog.Closed += (s, e2) =>
@@ -379,6 +374,7 @@ namespace FluentMonitor
 
             // First run (or previously refused — nothing was written then): ask.
             bool consented = false;
+            WpfThemeLoader.EnsureLoaded(_config?.Theme);
             if (new ConsentDialog().ShowDialog() == true)
             {
                 consented = true;
@@ -680,6 +676,7 @@ namespace FluentMonitor
         private void ShowStartupGuide()
         {
             var displays = TaskbarDisplayCatalog.GetDisplays();
+            WpfThemeLoader.EnsureLoaded(_config?.Theme);
             var guide = new StartupGuideWindow(SupportsSnapToStart(displays, _config.TaskbarDisplays));
             if (guide.ShowDialog() == true)
             {
@@ -751,7 +748,7 @@ namespace FluentMonitor
             _taskbars.SetFloatingOpacity(_config.FloatingOpacity ?? 1.0);
             _taskbars.SetFloatingEdgeHide(_config.FloatingEdgeHide == true);
             _taskbars.SetFloatingFullscreenHide(_config.FloatingFullscreenHide != false);
-            _taskbars.SetFloatingDark(ThemeManager.Current.ActualApplicationTheme == ApplicationTheme.Dark);
+            _taskbars.SetFloatingDark(IsAppDark());
             _taskbars.FloatingPositionChanged = (x, y) => Dispatcher.BeginInvoke(new Action(() =>
             {
                 _config.FloatingX = x;
@@ -857,6 +854,7 @@ namespace FluentMonitor
                 return;
             }
 
+            _winUiTouched = true;
             // Option A: reuse the parked window when there is one. Re-targeting is what
             // ShowColumn already does for a column switch, so nothing in the popup itself
             // changes except that its window was never destroyed.
@@ -1072,9 +1070,9 @@ namespace FluentMonitor
             else
             {
                 try { w.Close(); } catch (Exception ex) { Logger.Warn("释放多余详情窗口失败", ex); }
-                ScheduleIdleTrim();
             }
 
+            ScheduleIdleTrim();
             ScheduleDetailKeepOut();
         }
 
@@ -1228,6 +1226,7 @@ namespace FluentMonitor
         // rebuilt from live state on every right-click, so there is no cached menu to rebuild
         // when the language, font size or a switch changes.
         private SystemMenu _systemMenu;
+        private AppUpdater _updater;
         // The settings window — at most one; a second menu click re-activates it.
         // The settings surface is a real WinUI 3 window now (Mica + WinUI title bar); the old WPF
         // SettingsWindow is gone, and with it every Sync*/Refresh* poke below.
@@ -1237,6 +1236,7 @@ namespace FluentMonitor
         // taken one or more message hops after the click, and the menu could land somewhere else.
         private void ShowTaskbarMenu(int screenX, int screenY)
         {
+            _winUiTouched = true;
             if (_systemMenu == null) _systemMenu = new SystemMenu();
             _systemMenu.Show(BuildTaskbarMenu(), screenX, screenY);
         }
@@ -1250,7 +1250,7 @@ namespace FluentMonitor
         private List<MenuEntry> BuildTaskbarMenu()
         {
             bool isFloating = _config.FloatingMode == true;
-            return new List<MenuEntry>
+            var entries = new List<MenuEntry>
             {
                 MenuEntry.Toggle(MenuGlyph.Floating, Loc.T("menu.floating"), isFloating,
                     on => OnFloatingModeChanged(on)),
@@ -1281,9 +1281,20 @@ namespace FluentMonitor
                         _ => OnFontScaleChanged(Typography.Small))),
                 MenuEntry.Action(MenuGlyph.History, Loc.T("menu.metric.history"), ShowHistory),
                 MenuEntry.Separator(),
-                MenuEntry.Action(MenuGlyph.Settings, Loc.T("menu.settings"), ShowSettings),
-                MenuEntry.Action(MenuGlyph.Exit, Loc.T("menu.exit"), Shutdown),
             };
+
+            UpdateSnapshot update = _updater?.Snapshot;
+            if (update?.Phase == UpdatePhase.Available && update.Release != null)
+            {
+                entries.Add(MenuEntry.Action(
+                    MenuGlyph.Update,
+                    Loc.F("menu.update-available", update.Release.Version),
+                    ShowSettingsAbout));
+            }
+
+            entries.Add(MenuEntry.Action(MenuGlyph.Settings, Loc.T("menu.settings"), ShowSettings));
+            entries.Add(MenuEntry.Action(MenuGlyph.Exit, Loc.T("menu.exit"), Shutdown));
+            return entries;
         }
 
         private static bool IsScale(double scale)
@@ -1330,6 +1341,8 @@ namespace FluentMonitor
                 AutoStartChanged = OnAutoStartChanged,
                 IntervalMs = _config.SampleIntervalMs ?? 1000,
                 IntervalChanged = OnSampleIntervalChanged,
+                AutoCheckUpdates = _config.AutoCheckUpdates != false,
+                AutoCheckUpdatesChanged = OnAutoCheckUpdatesChanged,
 
                 ThemeIndex = ThemeIndexOf(_config.Theme),
                 ThemeChanged = OnThemeChanged,
@@ -1393,15 +1406,24 @@ namespace FluentMonitor
                 HotkeyStatus = HotkeyStatusText,
                 HotkeysReset = ResetHotkeys,
                 SnapshotProvider = () => _sampling.LatestSnapshot,
+                GetUpdateSnapshot = () => _updater?.Snapshot ?? UpdateSnapshot.Idle(),
+                CheckForUpdates = () => _updater?.CheckNow(),
+                DownloadAndInstallUpdate = StartUpdateDownload,
+                CancelUpdateDownload = () => _updater?.CancelDownload(),
             };
         }
 
-        private void ShowSettings()
+        private void ShowSettings() => ShowSettings(0);
+
+        private void ShowSettingsAbout() => ShowSettings(4);
+
+        private void ShowSettings(int initialPage)
         {
             if (_settings != null)
             {
                 if (_settings.Activate())
                 {
+                    if (initialPage >= 0) UI.SystemUi.SettingsUi.NavigateTo(initialPage);
                     return;
                 }
 
@@ -1411,18 +1433,21 @@ namespace FluentMonitor
                 Logger.Warn("设置窗口存在但已无法激活，重建");
                 _settings.Dispose();
                 _settings = null;
+                UI.SystemUi.SettingsUi.OnWindowClosed();
             }
 
             try
             {
+                _winUiTouched = true;
                 Logger.Info("设置窗口：开始构建内容与窗口");
                 _settings = new UI.SystemUi.WinUiWindow();
                 _settings.Show(
                     Loc.T("settings.window.title"),
-                    UI.SystemUi.SettingsUi.Build(BuildSettingsModel()),
+                    UI.SystemUi.SettingsUi.Build(BuildSettingsModel(), initialPage),
                     1020, 700,
                     onClosed: () =>
                     {
+                        UI.SystemUi.SettingsUi.OnWindowClosed();
                         _settings = null;
                         ScheduleIdleTrim();
                         Logger.MemorySnapshot("设置窗口关闭");
@@ -1435,8 +1460,89 @@ namespace FluentMonitor
                 // A WinUI 3 window needs the XAML core; if it fails we must not leave a dead
                 // field behind, or 设置 would never open again.
                 Logger.Error("打开设置窗口失败", ex);
+                UI.SystemUi.SettingsUi.OnWindowClosed();
                 _settings?.Dispose();
                 _settings = null;
+            }
+        }
+
+        private void OnAutoCheckUpdatesChanged(bool on)
+        {
+            _config.AutoCheckUpdates = on ? (bool?)null : false;
+            TrySaveConfig();
+        }
+
+        private void OnUpdateStateChanged(UpdateSnapshot snapshot)
+        {
+            if (_stopping) return;
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_stopping) return;
+                    UI.SystemUi.SettingsUi.NotifyUpdateStateChanged(snapshot);
+                }));
+            }
+            catch (Exception ex)
+            {
+                Logger.WarnOnce("update-ui-dispatch", "更新状态派发到 UI 线程失败", ex);
+            }
+        }
+
+        private void StartUpdateDownload()
+        {
+            _updater?.StartDownloadAndInstall((sourceDir, stagingRoot, version) =>
+            {
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(() => ApplyStagedUpdateAndShutdown(sourceDir, stagingRoot, version)));
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error("派发应用更新任务失败", ex);
+                }
+            });
+        }
+
+        private void ApplyStagedUpdateAndShutdown(string sourceDir, string stagingRoot, string version)
+        {
+            if (_stopping) return;
+
+            string targetDir = AppDomain.CurrentDomain.BaseDirectory
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string helperExe = Path.Combine(sourceDir, "FluentMonitor.exe");
+            if (!File.Exists(helperExe))
+            {
+                _updater?.ReportApplyFailure(Loc.T("settings.about.update.err.package"));
+                return;
+            }
+
+            try
+            {
+                Logger.Info($"准备应用更新：目标版本={version}，助手={helperExe}，安装目录={targetDir}");
+                var psi = new ProcessStartInfo
+                {
+                    FileName = helperExe,
+                    UseShellExecute = false,
+                    WorkingDirectory = sourceDir,
+                };
+                psi.ArgumentList.Add(UpdateApplier.ApplyArg);
+                psi.ArgumentList.Add("--pid");
+                psi.ArgumentList.Add(Environment.ProcessId.ToString());
+                psi.ArgumentList.Add("--source");
+                psi.ArgumentList.Add(sourceDir);
+                psi.ArgumentList.Add("--target");
+                psi.ArgumentList.Add(targetDir);
+                psi.ArgumentList.Add("--cleanup");
+                psi.ArgumentList.Add(stagingRoot);
+
+                Process.Start(psi);
+                Shutdown();
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("启动更新助手失败", ex);
+                _updater?.ReportApplyFailure(ex.Message);
             }
         }
 
@@ -1483,6 +1589,7 @@ namespace FluentMonitor
                 return;
             }
             store.PurgeOldFiles();
+            WpfThemeLoader.EnsureLoaded(_config?.Theme);
             _history = new HistoryWindow(store);
             _history.Closed += (s, e) => _history = null;
             _history.Show();
@@ -1763,10 +1870,51 @@ namespace FluentMonitor
 
         private void ApplyThemeSetting()
         {
-            ThemeManager.Current.ApplicationTheme =
-                _config.Theme == AppThemeSetting.Light ? ApplicationTheme.Light
-                : _config.Theme == AppThemeSetting.Dark ? ApplicationTheme.Dark
-                : (ApplicationTheme?)null;
+            if (WpfThemeLoader.IsLoaded)
+            {
+                WpfThemeLoader.ApplyTheme(_config?.Theme);
+            }
+            OnEffectiveThemeChanged();
+        }
+
+        private void OnEffectiveThemeChanged()
+        {
+            bool dark = IsAppDark();
+            _taskbars?.SetFloatingDark(dark);
+            if (_winUiTouched)
+            {
+                ApplyWinUiTheme(dark);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void ApplyWinUiTheme(bool dark)
+        {
+            if (!UI.SystemUi.WinUi.IsReady) return;
+            UI.SystemUi.FluentStyle.SetTheme(!dark, UI.SystemUi.DwmMaterial.IsBackdropSupported);
+            _detail?.ApplyTheme();
+            foreach (var w in _pinned) w.ApplyTheme();
+        }
+
+        private bool IsAppDark() =>
+            _config?.Theme == AppThemeSetting.Dark ? true
+            : _config?.Theme == AppThemeSetting.Light ? false
+            : ReadSystemIsDark();
+
+        private static bool ReadSystemIsDark()
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(
+                           @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
+                {
+                    return !(key?.GetValue("AppsUseLightTheme") is int v && v != 0);
+                }
+            }
+            catch
+            {
+                return true;
+            }
         }
 
         private static int ThemeIndexOf(AppThemeSetting? theme)

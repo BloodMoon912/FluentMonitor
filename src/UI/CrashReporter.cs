@@ -95,6 +95,7 @@ namespace FluentMonitor
         {
             try
             {
+                try { WpfThemeLoader.EnsureLoaded(null); } catch { }
                 var dlg = new CrashDialog(source, ex, fatal, n);
                 dlg.ShowDialog();
                 return dlg.ContinueRun;

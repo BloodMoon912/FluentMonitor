@@ -24,6 +24,7 @@ namespace FluentMonitor.UI.SystemUi
         Language,
         FontSize,
         History,
+        Update,
         Settings,
         Exit,
     }
@@ -737,6 +738,7 @@ namespace FluentMonitor.UI.SystemUi
             MenuGlyph.Language => Symbol.Globe,
             MenuGlyph.FontSize => Symbol.FontSize,
             MenuGlyph.History => Symbol.Clock,
+            MenuGlyph.Update => Symbol.Download,
             MenuGlyph.Settings => Symbol.Setting,
             MenuGlyph.Exit => Symbol.Cancel,
             _ => (Symbol?)null,

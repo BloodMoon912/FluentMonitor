@@ -36,6 +36,16 @@ namespace FluentMonitor
         private bool _initialized;
         private IntPtr[] _devices = Array.Empty<IntPtr>();
 
+        public void Shutdown()
+        {
+            if (_initialized && !_unavailable)
+            {
+                try { NvmlShutdown(); } catch { }
+            }
+            _devices = Array.Empty<IntPtr>();
+            _initialized = false;
+        }
+
         /// <summary>Reads the extra GPU sensors for every NVIDIA adapter. Never throws; an
         /// unavailable nvml.dll / driver permanently disables the source (one log line).</summary>
         public SensorEntry[] Read()
