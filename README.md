@@ -6,16 +6,16 @@
 顯示裝置與各行程的即時資料。
 
 <p align="center">
-  <img src="assets/header.png" alt="FluentMonitor 26.11.2">
+  <img src="assets/header.png" alt="FluentMonitor 26.12.1">
 </p>
 
-- **版本**：26.11.2
+- **版本**：26.12.1
 - **平台**：Windows 10 1809 以上 / Windows 11（x64）
 - **介面語言**：繁體中文、简体中文、English
 
 ## 下載
 
-免安裝版：下載 `FluentMonitor-26.11.2-win-x64.zip`，解壓到任意資料夾（例如 `D:\Apps\FluentMonitor`），
+免安裝版：下載 `FluentMonitor-26.12.1-win-x64.zip`，解壓到任意資料夾（例如 `D:\Apps\FluentMonitor`），
 執行 `FluentMonitor.exe`。
 
 - 壓縮檔約 21 MiB，解壓後約 22 MiB（17 個檔案）。
