@@ -21,9 +21,12 @@ namespace FluentMonitor.UI.SystemUi
         EdgeHide,
         FullScreenHide,
         Compact,
+        IconLabels,
         Language,
         FontSize,
         History,
+        Media,
+        Lyrics,
         Update,
         Settings,
         Exit,
@@ -724,6 +727,9 @@ namespace FluentMonitor.UI.SystemUi
         /// </summary>
         internal static string GlyphOf(MenuGlyph glyph)
         {
+            if (glyph == MenuGlyph.Media) return "\uE8D6";
+            if (glyph == MenuGlyph.Lyrics) return "\uE8D2";
+            if (glyph == MenuGlyph.IconLabels) return "\uE8A9";
             Symbol? symbol = SymbolOf(glyph);
             return symbol.HasValue ? char.ConvertFromUtf32((int)symbol.Value) : null;
         }

@@ -29,6 +29,10 @@ namespace FluentMonitor
     {
         private readonly SamplingController _sampling = new SamplingController();
         private TaskbarOverlayManager _taskbars;
+        private MediaController _media;
+        private MediaTaskbarWindow _mediaBar;
+        private TaskbarSpacerClient _taskbarSpacer;
+        private UI.SystemUi.MediaFlyoutHost _mediaFlyout;
         // 顯示器變更（拔副屏／DPI 變更）時重新檢查浮動卡片的位置是否還有意義（§7）。
         private EventHandler _displayChangedHandler;
         private UserPreferenceChangedEventHandler _userPrefChangedHandler;
@@ -272,6 +276,14 @@ namespace FluentMonitor
             _settings = null;
             try { _systemMenu?.Dispose(); } catch (Exception ex) { Logger.Warn("退出时释放右键菜单失败", ex); }
             _systemMenu = null;
+            try { _mediaFlyout?.Dispose(); } catch (Exception ex) { Logger.Warn("退出时关闭媒体飞出卡片失败", ex); }
+            _mediaFlyout = null;
+            try { _mediaBar?.Dispose(); } catch (Exception ex) { Logger.Warn("退出时关闭媒体与歌词任务栏失败", ex); }
+            _mediaBar = null;
+            try { _media?.Dispose(); } catch (Exception ex) { Logger.Warn("退出时停止媒体控制器失败", ex); }
+            _media = null;
+            try { _taskbarSpacer?.Dispose(); } catch (Exception ex) { Logger.Warn("退出时还原任务栏让位失败", ex); }
+            _taskbarSpacer = null;
             DisposeSpare();
             _sampling?.History?.FlushNow();
             // 先撤入口再撤任务栏：快捷鍵回调指向本实例的 Dispatcher，晚撤会打到死窗口。
@@ -349,6 +361,7 @@ namespace FluentMonitor
         private bool RunElevationGate()
         {
             _config = AppSettings.Load();
+            MigrateTaskbarLayoutIfNeeded();
             // 界面語言 / 字體大小 / 自定義名稱 must be resolved BEFORE any window is built:
             // the consent dialog below and the startup guide come up long before StartTaskbar,
             // and they translate at construction (Loc.ApplyOnce). Setting these there instead
@@ -715,13 +728,14 @@ namespace FluentMonitor
                 Dispatcher.BeginInvoke(new Action(RefreshDetails));
             };
 
-            _taskbars.SetPlacement(_config.OverlayOnLeft != false, _config.OverlaySnapToStart == true);
+            _taskbars.SetMonitorZone(EffectiveMonitorZone());
             // 界面语言 first: every window/menu built below is translated at construction.
             Loc.Current = Loc.Parse(_config.UiLanguage ?? Loc.SystemCode());
             Loc.Overrides = _config.OverlayLabels;   // 自定義名稱 wins over the catalogue
             Typography.Apply(_config.UiFontScale ?? Typography.Normal);
             _taskbars.SetOverlayLayoutScale((float)Typography.Scale);
             _taskbars.SetCompactLayout(_config.CompactLayout == true);
+            _taskbars.SetIconLabels(_config.IconLabels == true);
             _taskbars.SetShowSeparators(_config.ShowSeparators == true);
             _taskbars.SetItemOrder(EffectiveItemOrder().ToArray());
             _taskbars.SetSampleInterval(_config.SampleIntervalMs ?? 1000);
@@ -758,10 +772,26 @@ namespace FluentMonitor
             _taskbars.FloatingDragged = (dx, dy) =>
                 Dispatcher.BeginInvoke(new Action<int, int>(FollowFloatingDrag), dx, dy);
 
+            // Costura.Fody 5.7.0 的 ResolveAssembly 在 ReadExistingAssembly → ReadFromEmbeddedResources
+            // → Assembly.Load(byte[]) 之間沒有同步鎖。在 .NET 8 下，若多條覆蓋層 STA（TaskbarWindow
+            // 與 MediaTaskbarWindow，或多螢幕 N 條 TaskbarWindow）同時首次觸碰 DirectN，會各自呼叫
+            // Assembly.Load(byte[]) 載入兩份獨立的 DirectN 實例，導致整個行程永久拋出
+            // MissingFieldException / MissingMethodException（例如 D2D1_ROUNDED_RECT.rect、
+            // DWriteFunctions.DWriteCreateFactory）。在啟動任何覆蓋層執行緒前先於單線程 UI 路徑
+            // 解析一次 DirectN，確保所有 STA 共用同一份已載入的組件且零額外記憶體成本。
+            PreloadDirectN();
+
             _sampling.Start();
             _taskbars.Start(_config.FloatingMode == true, _config.TaskbarDisplays);
+            StartMediaServices();
             HookDisplayChanges();
             StartRecoverySurfaces();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void PreloadDirectN()
+        {
+            _ = typeof(DirectN.D2D1_ROUNDED_RECT).Assembly;
         }
 
         // ---------- 浮动模式可恢复性（審查報告 P0-C / §7）----------
@@ -837,12 +867,28 @@ namespace FluentMonitor
             foreach (var w in _pinned) w.Refresh();
         }
 
+        private TaskbarWindow _lastLightDismissSource;
+        private int _lastLightDismissColumn = -1;
+
         /// <summary>UI-thread handler for a taskbar column toggle.</summary>
         private void ToggleDetail(TaskbarWindow source, int column)
         {
             if (source == null || !_taskbars.Contains(source)) return;
+            bool sameOpen = _detail != null && ReferenceEquals(_detail.Anchor, source) && _detail.Column == column;
             CloseDetail();
-            if (column < 0) return;
+            _mediaFlyout?.Hide();
+            if (column < 0 || sameOpen) return;
+
+            // 同一個監控欄浮窗剛因這一下點擊的 mouse-down 觸發外部點擊收起：mouse-up 不應再重開
+            if (_spare != null
+                && ReferenceEquals(_lastLightDismissSource, source)
+                && _lastLightDismissColumn == column
+                && (_spare.IsClosing || _spare.WasRecentlyLightDismissed(350)))
+            {
+                _lastLightDismissColumn = -1;
+                source.RequestDeselect(column);
+                return;
+            }
 
             var existing = _pinned.Find(w => w.Column == column);
             if (existing != null)
@@ -1060,6 +1106,11 @@ namespace FluentMonitor
         private void OnDetailHidden(UI.SystemUi.DetailWindowUi w)
         {
             if (w == null) return;
+            if (w.IsClosing || w.WasRecentlyLightDismissed(350))
+            {
+                _lastLightDismissSource = w.Anchor;
+                _lastLightDismissColumn = w.Column;
+            }
             if (ReferenceEquals(_detail, w)) _detail = null;
             _pinned.Remove(w);
 
@@ -1250,38 +1301,45 @@ namespace FluentMonitor
         private List<MenuEntry> BuildTaskbarMenu()
         {
             bool isFloating = _config.FloatingMode == true;
+            bool barEnabled = _config.MediaBarEnabled != false;
+            bool lyricsOn = _config.MediaLyricsEnabled != false;
+
+            // 遵循 Windows 11 Context Menu 規範：僅保留高頻情境快捷命令（語言／字體大小等低頻全域偏好
+            // 歸位至「設定 → 一般」），分為 3 個清晰功能群組 + 獨立置底「退出」；懸浮專屬開關僅於
+            // 懸浮模式開啟時以子選單呈現，避免停靠時佔用 3 行灰色無效項目。
             var entries = new List<MenuEntry>
             {
+                // 群組 1：音樂與歌詞快捷
+                MenuEntry.Toggle(MenuGlyph.Media, Loc.T("menu.media.show-bar"), barEnabled,
+                    on => OnMediaBarEnabledChanged(on)),
+                MenuEntry.Toggle(MenuGlyph.Lyrics, Loc.T("menu.media.show-lyrics"), lyricsOn,
+                    on => OnMediaLyricsEnabledChanged(on)).WithEnabled(barEnabled),
+                MenuEntry.Separator(),
+
+                // 群組 2：工作列模式與外觀快捷
                 MenuEntry.Toggle(MenuGlyph.Floating, Loc.T("menu.floating"), isFloating,
                     on => OnFloatingModeChanged(on)),
-                MenuEntry.Toggle(MenuGlyph.Topmost, Loc.T("menu.floating.topmost"), _config.FloatingTopmost != false,
-                    on => OnFloatingTopmostChanged(on)).WithEnabled(isFloating),
-                MenuEntry.Toggle(MenuGlyph.EdgeHide, Loc.T("menu.floating.edge-hide"), _config.FloatingEdgeHide == true,
-                    on => OnFloatingEdgeHideChanged(on)).WithEnabled(isFloating),
-                MenuEntry.Toggle(MenuGlyph.FullScreenHide, Loc.T("menu.floating.fullscreen-hide"), _config.FloatingFullscreenHide != false,
-                    on => OnFloatingFullscreenHideChanged(on)).WithEnabled(isFloating),
-                MenuEntry.Separator(),
-                MenuEntry.Toggle(MenuGlyph.Compact, Loc.T("menu.compact"), _config.CompactLayout == true,
-                    on => OnCompactLayoutChanged(on)),
-                MenuEntry.Sub(MenuGlyph.Language, Loc.T("menu.language"),
-                    MenuEntry.Toggle(MenuGlyph.None, Loc.T("menu.language.zh-cn"), Loc.Current == Loc.Lang.ZhCn,
-                        _ => OnLanguageChanged(Loc.Lang.ZhCn)),
-                    MenuEntry.Toggle(MenuGlyph.None, Loc.T("menu.language.zh-tw"), Loc.Current == Loc.Lang.ZhTw,
-                        _ => OnLanguageChanged(Loc.Lang.ZhTw)),
-                    MenuEntry.Toggle(MenuGlyph.None, Loc.T("menu.language.en"), Loc.Current == Loc.Lang.En,
-                        _ => OnLanguageChanged(Loc.Lang.En))),
-                MenuEntry.Sub(MenuGlyph.FontSize, Loc.T("menu.font-size"),
-                    MenuEntry.Toggle(MenuGlyph.None, Loc.T("menu.font-size.normal"), IsScale(Typography.Normal),
-                        _ => OnFontScaleChanged(Typography.Normal)),
-                    MenuEntry.Toggle(MenuGlyph.None, Loc.T("menu.font-size.large"), IsScale(Typography.Large),
-                        _ => OnFontScaleChanged(Typography.Large)),
-                    MenuEntry.Toggle(MenuGlyph.None, Loc.T("menu.font-size.xlarge"), IsScale(Typography.ExtraLarge),
-                        _ => OnFontScaleChanged(Typography.ExtraLarge)),
-                    MenuEntry.Toggle(MenuGlyph.None, Loc.T("menu.font-size.small"), IsScale(Typography.Small),
-                        _ => OnFontScaleChanged(Typography.Small))),
-                MenuEntry.Action(MenuGlyph.History, Loc.T("menu.metric.history"), ShowHistory),
-                MenuEntry.Separator(),
             };
+
+            if (isFloating)
+            {
+                entries.Add(MenuEntry.Sub(MenuGlyph.None, Loc.T("menu.floating.options"),
+                    MenuEntry.Toggle(MenuGlyph.None, Loc.T("menu.floating.topmost"), _config.FloatingTopmost != false,
+                        on => OnFloatingTopmostChanged(on)),
+                    MenuEntry.Toggle(MenuGlyph.None, Loc.T("menu.floating.edge-hide"), _config.FloatingEdgeHide == true,
+                        on => OnFloatingEdgeHideChanged(on)),
+                    MenuEntry.Toggle(MenuGlyph.None, Loc.T("menu.floating.fullscreen-hide"), _config.FloatingFullscreenHide != false,
+                        on => OnFloatingFullscreenHideChanged(on))));
+            }
+
+            entries.Add(MenuEntry.Toggle(MenuGlyph.IconLabels, Loc.T("menu.icon-labels"), _config.IconLabels == true,
+                on => OnIconLabelsChanged(on)));
+            entries.Add(MenuEntry.Toggle(MenuGlyph.Compact, Loc.T("menu.compact"), _config.CompactLayout == true,
+                on => OnCompactLayoutChanged(on)));
+            entries.Add(MenuEntry.Separator());
+
+            // 群組 3：工具視窗與設定
+            entries.Add(MenuEntry.Action(MenuGlyph.History, Loc.T("menu.metric.history"), ShowHistory));
 
             UpdateSnapshot update = _updater?.Snapshot;
             if (update?.Phase == UpdatePhase.Available && update.Release != null)
@@ -1293,6 +1351,7 @@ namespace FluentMonitor
             }
 
             entries.Add(MenuEntry.Action(MenuGlyph.Settings, Loc.T("menu.settings"), ShowSettings));
+            entries.Add(MenuEntry.Separator());
             entries.Add(MenuEntry.Action(MenuGlyph.Exit, Loc.T("menu.exit"), Shutdown));
             return entries;
         }
@@ -1343,6 +1402,10 @@ namespace FluentMonitor
                 IntervalChanged = OnSampleIntervalChanged,
                 AutoCheckUpdates = _config.AutoCheckUpdates != false,
                 AutoCheckUpdatesChanged = OnAutoCheckUpdatesChanged,
+                LanguageIndex = Loc.Current == Loc.Lang.ZhTw ? 1 : Loc.Current == Loc.Lang.En ? 2 : 0,
+                LanguageChanged = idx => OnLanguageChanged(idx == 1 ? Loc.Lang.ZhTw : idx == 2 ? Loc.Lang.En : Loc.Lang.ZhCn),
+                FontScaleIndex = IsScale(Typography.Small) ? 0 : IsScale(Typography.Large) ? 2 : IsScale(Typography.ExtraLarge) ? 3 : 1,
+                FontScaleChanged = idx => OnFontScaleChanged(idx == 0 ? Typography.Small : idx == 2 ? Typography.Large : idx == 3 ? Typography.ExtraLarge : Typography.Normal),
 
                 ThemeIndex = ThemeIndexOf(_config.Theme),
                 ThemeChanged = OnThemeChanged,
@@ -1351,6 +1414,8 @@ namespace FluentMonitor
                 PlacementChanged = OnOverlayPlacementChanged,
                 CompactLayout = _config.CompactLayout == true,
                 CompactLayoutChanged = OnCompactLayoutChanged,
+                IconLabels = _config.IconLabels == true,
+                IconLabelsChanged = OnIconLabelsChanged,
                 ShowSeparators = _config.ShowSeparators == true,
                 ShowSeparatorsChanged = OnShowSeparatorsChanged,
                 ItemOrder = _config.ItemOrder,
@@ -1405,6 +1470,52 @@ namespace FluentMonitor
                 HotkeyChanged = ApplyHotkeysFromSettings,
                 HotkeyStatus = HotkeyStatusText,
                 HotkeysReset = ResetHotkeys,
+                MediaBarEnabled = _config.MediaBarEnabled != false,
+                MediaBarEnabledChanged = OnMediaBarEnabledChanged,
+                MonitorZone = EffectiveMonitorZone(),
+                MonitorZoneChanged = OnMonitorZoneChanged,
+                MediaZone = _config.MediaZone ?? TaskbarAnchorZone.LeftEdge,
+                MediaZoneChanged = OnMediaZoneChanged,
+                LyricsZone = _config.LyricsZone ?? TaskbarAnchorZone.LeftEdge,
+                LyricsZoneChanged = OnLyricsZoneChanged,
+                ApplyLayoutPreset = OnApplyLayoutPreset,
+                MediaControlsModeIndex = (_config.MediaControlsMode ?? MediaControlsDisplayMode.OnHover) == MediaControlsDisplayMode.Always ? 1 : 0,
+                MediaControlsModeChanged = OnMediaControlsModeChanged,
+                MediaBarWidth = GetEffectiveMediaBarWidth(),
+                MediaBarWidthChanged = OnMediaBarWidthChanged,
+                MediaTitleScrollModeIndex = (_config.MediaTitleScrollMode ?? LyricsScrollMode.Loop) == LyricsScrollMode.Bounce ? 1 : 0,
+                MediaTitleScrollModeChanged = OnMediaTitleScrollModeChanged,
+                TaskbarAntiCollision = _config.TaskbarAntiCollision != false,
+                TaskbarAntiCollisionChanged = OnTaskbarAntiCollisionChanged,
+                MonitorOffsetPx = _config.MonitorOffsetPx ?? 0,
+                MonitorOffsetChanged = OnMonitorOffsetChanged,
+                MediaOffsetPx = _config.MediaOffsetPx ?? 0,
+                MediaOffsetChanged = OnMediaOffsetChanged,
+                LyricsOffsetPx = _config.LyricsOffsetPx ?? 0,
+                LyricsOffsetChanged = OnLyricsOffsetChanged,
+                ResetLayoutOffsets = OnResetLayoutOffsets,
+                MediaLyricsEnabled = _config.MediaLyricsEnabled != false,
+                MediaLyricsEnabledChanged = OnMediaLyricsEnabledChanged,
+                MediaLyricsBilingual = _config.MediaLyricsBilingual != false,
+                MediaLyricsBilingualChanged = OnMediaLyricsBilingualChanged,
+                MediaLyricsWidth = _config.MediaLyricsWidth ?? TaskbarLayoutCoordinator.DefaultLyricsWidthDip,
+                MediaLyricsWidthChanged = OnMediaLyricsWidthChanged,
+                MediaLyricsScrollModeIndex = (_config.MediaLyricsScrollMode ?? LyricsScrollMode.Loop) == LyricsScrollMode.Bounce ? 1 : 0,
+                MediaLyricsScrollModeChanged = OnMediaLyricsScrollModeChanged,
+                MediaLocalLyricsDir = _config.MediaLocalLyricsDir ?? "",
+                MediaLocalLyricsDirChanged = OnMediaLocalLyricsDirChanged,
+                BrowseMediaLyricsDir = BrowseFolderForLyrics,
+                MediaLyricsOnline = _config.MediaLyricsOnline != false,
+                MediaLyricsOnlineChanged = OnMediaLyricsOnlineChanged,
+                MediaLyricsOffsetMs = _config.MediaLyricsOffsetMs ?? 0,
+                MediaLyricsOffsetChanged = OnMediaLyricsOffsetChanged,
+                ClearLyricsCache = () => _media?.ClearLyricsCache() ?? 0,
+                MediaLayoutOrder = TaskbarLayoutCoordinator.NormalizeOrder(_config.MediaLayoutOrder),
+                MediaLayoutOrderChanged = OnMediaLayoutOrderChanged,
+                IsMusicBeeConnected = () => _media?.IsMusicBeeConnected == true,
+                SubscribeMusicBeeConnection = handler => { if (_media != null) _media.MusicBeeConnectionChanged += handler; },
+                UnsubscribeMusicBeeConnection = handler => { if (_media != null) _media.MusicBeeConnectionChanged -= handler; },
+                InstallMusicBeePlugin = MusicBeePluginInstaller.InstallInteractive,
                 SnapshotProvider = () => _sampling.LatestSnapshot,
                 GetUpdateSnapshot = () => _updater?.Snapshot ?? UpdateSnapshot.Idle(),
                 CheckForUpdates = () => _updater?.CheckNow(),
@@ -1566,13 +1677,429 @@ namespace FluentMonitor
         // 设置 外观 section's placement cards changed: persist, re-anchor the overlay, and
         // drop the transient flyout (its anchor just moved; pinned windows are user-placed
         // and stay where they are).
+        private TaskbarAnchorZone EffectiveMonitorZone() =>
+            _config.MonitorZone ?? TaskbarLayoutCoordinator.MonitorZoneFromFlags(_config.OverlayOnLeft != false, _config.OverlaySnapToStart == true);
+
         private void OnOverlayPlacementChanged(bool onLeft, bool snapToStart)
         {
+            var zone = TaskbarLayoutCoordinator.MonitorZoneFromFlags(onLeft, snapToStart);
+            _config.OverlayOnLeft = onLeft;
+            _config.OverlaySnapToStart = snapToStart;
+            _config.MonitorZone = zone;
+            TrySaveConfig();
+            _taskbars.SetMonitorZone(zone);
+            PushMediaBarSettings();
+            CloseDetail();
+        }
+
+        // ---------- 工作列媒體播放器、固定寬度歌詞欄與 MusicBee 橋接 ----------
+
+        private void MigrateTaskbarLayoutIfNeeded()
+        {
+            if ((_config.LayoutSchemaVersion ?? 0) >= 2) return;
+
+            bool legacyHidden = _config.MediaPlacement == MediaPlacementMode.Hidden;
+            _config.MediaBarEnabled = !legacyHidden;
+
+            if (_config.OverlayOnLeft == null && _config.MediaZone == null && _config.LyricsZone == null)
+            {
+                bool widgetsShown = TaskbarLayoutCoordinator.IsWidgetsButtonShown();
+                if (widgetsShown)
+                {
+                    // TaskbarDa=1（Win11 Widgets 開啟）：三元件預設統一停靠系統匣左側，避免與 Widgets 重疊
+                    _config.OverlayOnLeft = false;
+                    _config.OverlaySnapToStart = false;
+                    _config.MediaZone = TaskbarAnchorZone.LeftOfTray;
+                    _config.LyricsZone = TaskbarAnchorZone.LeftOfTray;
+                    _config.MediaLayoutOrder = new List<string> { "lyrics", "media", "monitor" };
+                }
+                else
+                {
+                    // 首次升級至 v2 獨立空間佈局：自動套用左右語意平衡推薦預設
+                    // （左翼：媒體 210px 懸停顯控 + 歌詞 240px；右翼貼系統匣：系統監控）
+                    _config.OverlayOnLeft = false;
+                    _config.OverlaySnapToStart = false;
+                    _config.MediaZone = TaskbarAnchorZone.LeftEdge;
+                    _config.LyricsZone = TaskbarAnchorZone.LeftEdge;
+                    _config.MediaLayoutOrder = new List<string>(TaskbarLayoutCoordinator.DefaultLayoutOrder);
+                }
+                _config.MediaControlsMode = MediaControlsDisplayMode.OnHover;
+                _config.MediaBarWidth = TaskbarLayoutCoordinator.DefaultMediaWidthHoverDip;
+            }
+            else
+            {
+                var monZ = TaskbarLayoutCoordinator.MonitorZoneFromFlags(_config.OverlayOnLeft != false, _config.OverlaySnapToStart == true);
+                var defaultMedZ = _config.MediaPlacement == MediaPlacementMode.SeparateOpposite
+                    ? (monZ == TaskbarAnchorZone.LeftOfTray ? TaskbarAnchorZone.LeftEdge : TaskbarAnchorZone.LeftOfTray)
+                    : monZ;
+                _config.MediaZone ??= defaultMedZ;
+                _config.LyricsZone ??= defaultMedZ;
+                _config.MediaControlsMode ??= MediaControlsDisplayMode.OnHover;
+            }
+
+            _config.LayoutSchemaVersion = 2;
+            TrySaveConfig();
+            Logger.Info("已升級至工作列獨立三元件空間佈局 v2（預設左右平衡＋懸停顯控）");
+        }
+
+        private int GetEffectiveMediaBarWidth()
+        {
+            if (_config.MediaBarWidth.HasValue)
+                return Math.Clamp(_config.MediaBarWidth.Value, TaskbarLayoutCoordinator.MinMediaWidthDip, TaskbarLayoutCoordinator.MaxMediaWidthDip);
+            return (_config.MediaControlsMode ?? MediaControlsDisplayMode.OnHover) == MediaControlsDisplayMode.Always
+                ? TaskbarLayoutCoordinator.DefaultMediaWidthAlwaysDip
+                : TaskbarLayoutCoordinator.DefaultMediaWidthHoverDip;
+        }
+
+        private TaskbarLayoutCoordinator.LayoutConfig BuildLayoutConfigSnapshot()
+        {
+            bool monFloating = _taskbars?.IsFloating == true;
+            MediaTaskbarWindow.RECT? monRect = null;
+            var primary = _taskbars?.PrimaryTaskbarWindow;
+            if (!monFloating && primary != null && primary.TryGetOverlayBounds(out var rc))
+            {
+                monRect = new MediaTaskbarWindow.RECT
+                {
+                    Left = rc.left,
+                    Top = rc.top,
+                    Right = rc.right,
+                    Bottom = rc.bottom,
+                };
+            }
+
+            return new TaskbarLayoutCoordinator.LayoutConfig
+            {
+                MonitorDocked = !monFloating,
+                MonitorZone = EffectiveMonitorZone(),
+                MonitorOffsetDip = _config.MonitorOffsetPx ?? 0,
+                MonitorScreenRect = monRect,
+                MediaEnabled = _config.MediaBarEnabled != false,
+                MediaZone = _config.MediaZone ?? TaskbarAnchorZone.LeftEdge,
+                MediaWidthDip = GetEffectiveMediaBarWidth(),
+                MediaOffsetDip = _config.MediaOffsetPx ?? 0,
+                LyricsEnabled = _config.MediaLyricsEnabled != false,
+                LyricsZone = _config.LyricsZone ?? TaskbarAnchorZone.LeftEdge,
+                LyricsWidthDip = Math.Clamp(_config.MediaLyricsWidth ?? TaskbarLayoutCoordinator.DefaultLyricsWidthDip, TaskbarLayoutCoordinator.MinLyricsWidthDip, TaskbarLayoutCoordinator.MaxLyricsWidthDip),
+                LyricsOffsetDip = _config.LyricsOffsetPx ?? 0,
+                AntiCollision = _config.TaskbarAntiCollision != false,
+                Order = TaskbarLayoutCoordinator.NormalizeOrder(_config.MediaLayoutOrder),
+            };
+        }
+
+        private void StartMediaServices()
+        {
+            _media = new MediaController();
+            _media.UpdateSettings(
+                _config.MediaLocalLyricsDir ?? "",
+                _config.MediaLyricsOnline != false,
+                _config.MediaLyricsOffsetMs ?? 0);
+            _media.LyricsOffsetAdjustedFromUi += offsetMs =>
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _config.MediaLyricsOffsetMs = Math.Clamp(offsetMs, -2000, 2000);
+                    ScheduleConfigSave();
+                }));
+
+            _mediaBar = new MediaTaskbarWindow(_media, BuildLayoutConfigSnapshot);
+            _mediaBar.ToggleFlyoutRequested = (anchor, mode) =>
+                Dispatcher.BeginInvoke(new Action(() => ToggleMediaFlyout(anchor, mode)));
+            _mediaBar.RightClickRequested = (x, y) =>
+                Dispatcher.BeginInvoke(new Action(() => ShowTaskbarMenu(x, y)));
+
+            _taskbarSpacer = new TaskbarSpacerClient(() =>
+                Dispatcher.BeginInvoke(new Action(RefreshAfterTaskbarSpaceApplied)));
+
+            PushMediaBarSettings();
+            ScheduleSpacerRefreshAfterMonitorResize();
+        }
+
+        private void RefreshAfterTaskbarSpaceApplied()
+        {
+            if (_stopping) return;
+            void RefreshOnce()
+            {
+                if (_stopping) return;
+                _taskbars?.SetMonitorZone(EffectiveMonitorZone());
+                _mediaBar?.RequestLayoutRefresh();
+            }
+
+            RefreshOnce();
+            // Windows 11 XAML 佈局讓位動畫需 ~60–200ms 才同步回 Start HWND 矩形，分兩拍跟進對齊零延遲
+            foreach (int delayMs in new[] { 90, 240 })
+            {
+                var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(delayMs) };
+                t.Tick += (s, e) => { t.Stop(); RefreshOnce(); };
+                t.Start();
+            }
+        }
+
+        private void ToggleMediaFlyout(MediaTaskbarWindow.RECT anchor, MediaFlyoutOpenMode mode)
+        {
+            if (_stopping || _media == null) return;
+            CloseDetail();
+            _winUiTouched = true;
+            if (_mediaFlyout == null)
+            {
+                _mediaFlyout = new UI.SystemUi.MediaFlyoutHost(_media);
+            }
+            _mediaFlyout.ToggleNear(anchor, mode);
+        }
+
+        private void PushMediaBarSettings()
+        {
+            bool barEnabled = _config.MediaBarEnabled != false;
+            bool lyricsEnabled = barEnabled && _config.MediaLyricsEnabled != false;
+            bool bilingualEnabled = _config.MediaLyricsBilingual != false;
+            var controlsMode = _config.MediaControlsMode ?? MediaControlsDisplayMode.OnHover;
+            var scrollMode = _config.MediaLyricsScrollMode ?? LyricsScrollMode.Loop;
+            var mediaScrollMode = _config.MediaTitleScrollMode ?? LyricsScrollMode.Loop;
+
+            var layoutCfg = BuildLayoutConfigSnapshot();
+            TaskbarLayoutCoordinator.ComputeMonitorReserve(
+                layoutCfg,
+                TaskbarLayoutCoordinator.IsTaskbarCenterAligned(),
+                out int reserveLeftDip,
+                out int reserveRightDip,
+                out int monOffsetDip);
+            _taskbars?.SetPrimaryMediaHorizontalReserve(reserveLeftDip, reserveRightDip, monOffsetDip);
+            _taskbarSpacer?.SetRightOfStartWidthDip(TaskbarLayoutCoordinator.ComputeRightOfStartSpacerDip(layoutCfg));
+
+            if (!barEnabled)
+            {
+                _mediaFlyout?.Hide();
+                _mediaBar?.UpdateSettings(false, false, controlsMode, bilingualEnabled, scrollMode, mediaScrollMode);
+                _media?.Stop();
+            }
+            else
+            {
+                _media?.Start();
+                _mediaBar?.UpdateSettings(true, lyricsEnabled, controlsMode, bilingualEnabled, scrollMode, mediaScrollMode);
+            }
+        }
+
+        private void OnMediaBarEnabledChanged(bool enabled)
+        {
+            _config.MediaBarEnabled = enabled;
+            TrySaveConfig();
+            PushMediaBarSettings();
+        }
+
+        private void OnMonitorZoneChanged(TaskbarAnchorZone zone)
+        {
+            TaskbarLayoutCoordinator.FlagsFromMonitorZone(zone, out bool onLeft, out bool snapToStart);
+            _config.MonitorZone = zone;
             _config.OverlayOnLeft = onLeft;
             _config.OverlaySnapToStart = snapToStart;
             TrySaveConfig();
-            _taskbars.SetPlacement(onLeft, snapToStart);
+            _taskbars.SetMonitorZone(zone);
+            PushMediaBarSettings();
             CloseDetail();
+        }
+
+        private void OnMediaZoneChanged(TaskbarAnchorZone zone)
+        {
+            _config.MediaZone = zone;
+            TrySaveConfig();
+            PushMediaBarSettings();
+        }
+
+        private void OnLyricsZoneChanged(TaskbarAnchorZone zone)
+        {
+            _config.LyricsZone = zone;
+            TrySaveConfig();
+            PushMediaBarSettings();
+        }
+
+        private void OnApplyLayoutPreset(string presetId)
+        {
+            TaskbarAnchorZone monZ = TaskbarAnchorZone.LeftOfTray;
+            TaskbarAnchorZone medZ = TaskbarAnchorZone.LeftEdge;
+            TaskbarAnchorZone lyrZ = TaskbarAnchorZone.LeftEdge;
+            string[] ord = TaskbarLayoutCoordinator.DefaultLayoutOrder;
+
+            switch (presetId)
+            {
+                case TaskbarLayoutCoordinator.PresetBalancedLeftMonitor:
+                    monZ = TaskbarAnchorZone.LeftEdge;
+                    medZ = TaskbarAnchorZone.LeftOfTray;
+                    lyrZ = TaskbarAnchorZone.LeftOfTray;
+                    ord = new[] { "monitor", "media", "lyrics" };
+                    break;
+                case TaskbarLayoutCoordinator.PresetAllLeft:
+                    monZ = TaskbarAnchorZone.LeftEdge;
+                    medZ = TaskbarAnchorZone.LeftEdge;
+                    lyrZ = TaskbarAnchorZone.LeftEdge;
+                    ord = new[] { "monitor", "media", "lyrics" };
+                    break;
+                case TaskbarLayoutCoordinator.PresetAllRight:
+                    monZ = TaskbarAnchorZone.LeftOfTray;
+                    medZ = TaskbarAnchorZone.LeftOfTray;
+                    lyrZ = TaskbarAnchorZone.LeftOfTray;
+                    ord = new[] { "lyrics", "media", "monitor" };
+                    break;
+            }
+
+            TaskbarLayoutCoordinator.FlagsFromMonitorZone(monZ, out bool onLeft, out bool snapToStart);
+            _config.MonitorZone = monZ;
+            _config.OverlayOnLeft = onLeft;
+            _config.OverlaySnapToStart = snapToStart;
+            _config.MediaBarEnabled = true;
+            _config.MediaZone = medZ;
+            _config.LyricsZone = lyrZ;
+            _config.MediaLayoutOrder = new List<string>(ord);
+            TrySaveConfig();
+            _taskbars.SetMonitorZone(monZ);
+            PushMediaBarSettings();
+            CloseDetail();
+        }
+
+        private void OnMediaControlsModeChanged(int idx)
+        {
+            _config.MediaControlsMode = idx == 1 ? MediaControlsDisplayMode.Always : MediaControlsDisplayMode.OnHover;
+            TrySaveConfig();
+            PushMediaBarSettings();
+        }
+
+        private void OnMediaBarWidthChanged(int widthPx)
+        {
+            _config.MediaBarWidth = Math.Clamp(widthPx, TaskbarLayoutCoordinator.MinMediaWidthDip, TaskbarLayoutCoordinator.MaxMediaWidthDip);
+            ScheduleConfigSave();
+            PushMediaBarSettings();
+        }
+
+        private void OnTaskbarAntiCollisionChanged(bool enabled)
+        {
+            _config.TaskbarAntiCollision = enabled ? (bool?)null : false;
+            TrySaveConfig();
+            PushMediaBarSettings();
+        }
+
+        private void OnMonitorOffsetChanged(int px)
+        {
+            _config.MonitorOffsetPx = Math.Clamp(px, TaskbarLayoutCoordinator.MinOffsetDip, TaskbarLayoutCoordinator.MaxOffsetDip);
+            ScheduleConfigSave();
+            PushMediaBarSettings();
+        }
+
+        private void OnMediaOffsetChanged(int px)
+        {
+            _config.MediaOffsetPx = Math.Clamp(px, TaskbarLayoutCoordinator.MinOffsetDip, TaskbarLayoutCoordinator.MaxOffsetDip);
+            ScheduleConfigSave();
+            PushMediaBarSettings();
+        }
+
+        private void OnLyricsOffsetChanged(int px)
+        {
+            _config.LyricsOffsetPx = Math.Clamp(px, TaskbarLayoutCoordinator.MinOffsetDip, TaskbarLayoutCoordinator.MaxOffsetDip);
+            ScheduleConfigSave();
+            PushMediaBarSettings();
+        }
+
+        private void OnResetLayoutOffsets()
+        {
+            _config.MonitorOffsetPx = null;
+            _config.MediaOffsetPx = null;
+            _config.LyricsOffsetPx = null;
+            TrySaveConfig();
+            PushMediaBarSettings();
+        }
+
+        private void OnMediaLayoutOrderChanged(IReadOnlyList<string> order)
+        {
+            _config.MediaLayoutOrder = new List<string>(TaskbarLayoutCoordinator.NormalizeOrder(order));
+            TrySaveConfig();
+            PushMediaBarSettings();
+        }
+
+        private void OnMediaLyricsEnabledChanged(bool enabled)
+        {
+            _config.MediaLyricsEnabled = enabled;
+            TrySaveConfig();
+            PushMediaBarSettings();
+        }
+
+        private void OnMediaLyricsBilingualChanged(bool enabled)
+        {
+            _config.MediaLyricsBilingual = enabled ? (bool?)null : false;
+            TrySaveConfig();
+            PushMediaBarSettings();
+        }
+
+        private void OnMediaLyricsWidthChanged(int widthPx)
+        {
+            _config.MediaLyricsWidth = Math.Clamp(widthPx, MediaTaskbarWindow.MinLyricsWidthDip, MediaTaskbarWindow.MaxLyricsWidthDip);
+            ScheduleConfigSave();
+            PushMediaBarSettings();
+        }
+
+        private void OnMediaLyricsScrollModeChanged(int idx)
+        {
+            _config.MediaLyricsScrollMode = idx == 1 ? LyricsScrollMode.Bounce : LyricsScrollMode.Loop;
+            TrySaveConfig();
+            PushMediaBarSettings();
+        }
+
+        private void OnMediaTitleScrollModeChanged(int idx)
+        {
+            _config.MediaTitleScrollMode = idx == 1 ? LyricsScrollMode.Bounce : LyricsScrollMode.Loop;
+            TrySaveConfig();
+            PushMediaBarSettings();
+        }
+
+        private void OnMediaLocalLyricsDirChanged(string dir)
+        {
+            _config.MediaLocalLyricsDir = dir ?? "";
+            TrySaveConfig();
+            _media?.UpdateSettings(_config.MediaLocalLyricsDir, _config.MediaLyricsOnline != false, _config.MediaLyricsOffsetMs ?? 0);
+        }
+
+        private static string BrowseFolderForLyrics(string currentDir)
+        {
+            try
+            {
+                var dlg = new Microsoft.Win32.OpenFolderDialog
+                {
+                    Title = Loc.T("settings.media.lyrics.local-dir.pick-title"),
+                };
+                if (!string.IsNullOrWhiteSpace(currentDir) && Directory.Exists(currentDir))
+                    dlg.InitialDirectory = currentDir;
+                if (dlg.ShowDialog() == true && !string.IsNullOrWhiteSpace(dlg.FolderName))
+                    return dlg.FolderName.Trim();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"開啟本地音樂資料夾選擇器失敗: {ex.Message}");
+            }
+            return null;
+        }
+
+        private void OnMediaLyricsOnlineChanged(bool enabled)
+        {
+            _config.MediaLyricsOnline = enabled;
+            TrySaveConfig();
+            _media?.UpdateSettings(_config.MediaLocalLyricsDir ?? "", enabled, _config.MediaLyricsOffsetMs ?? 0);
+        }
+
+        private void OnMediaLyricsOffsetChanged(int offsetMs)
+        {
+            _config.MediaLyricsOffsetMs = Math.Clamp(offsetMs, -2000, 2000);
+            ScheduleConfigSave();
+            _media?.UpdateSettings(_config.MediaLocalLyricsDir ?? "", _config.MediaLyricsOnline != false, _config.MediaLyricsOffsetMs ?? 0);
+        }
+
+        private void ScheduleConfigSave()
+        {
+            if (_configSaveDebounce == null)
+            {
+                _configSaveDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+                _configSaveDebounce.Tick += (s, e) =>
+                {
+                    _configSaveDebounce.Stop();
+                    TrySaveConfig();
+                };
+            }
+            _configSaveDebounce.Stop();
+            _configSaveDebounce.Start();
         }
 
         private HistoryWindow _history;
@@ -1605,9 +2132,17 @@ namespace FluentMonitor
             _config.UiFontScale = Math.Abs(scale - Typography.Normal) < 0.01 ? (double?)null : scale;
             TrySaveConfig();
             CloseDetail();
+            _mediaFlyout?.Hide();
+            PushMediaBarSettings();
+            ScheduleSpacerRefreshAfterMonitorResize();
+            bool reopenSettings = _settings != null;
             _settings?.Dispose();
+            _settings = null;
+            UI.SystemUi.SettingsUi.OnWindowClosed();
             CloseMenuHost();                     // rebuilt with the new metrics on the next open
             Logger.Info($"字體大小切換為 {scale:0.00}");
+            if (reopenSettings)
+                Dispatcher.BeginInvoke(new Action(() => ShowSettings(0)));
         }
         // 设置 外观 → 紧凑模式 (or the right-click menu's checkable item): persist (null =
         // off — only the enabled state is written) and hand the flip to the taskbar thread,
@@ -1621,7 +2156,37 @@ namespace FluentMonitor
             TrySaveConfig();
             CloseDetail();
             _taskbars.SetCompactLayout(on);
+            _mediaBar?.RequestLayoutRefresh();
+            ScheduleSpacerRefreshAfterMonitorResize();
             UI.SystemUi.SettingsUi.RefreshLive();
+        }
+
+        private void OnIconLabelsChanged(bool on)
+        {
+            _config.IconLabels = on ? true : (bool?)null;
+            TrySaveConfig();
+            CloseDetail();
+            _taskbars.SetIconLabels(on);
+            _mediaBar?.RequestLayoutRefresh();
+            ScheduleSpacerRefreshAfterMonitorResize();
+            UI.SystemUi.SettingsUi.RefreshLive();
+        }
+
+        private void ScheduleSpacerRefreshAfterMonitorResize()
+        {
+            if (EffectiveMonitorZone() != TaskbarAnchorZone.RightOfStart) return;
+            foreach (int delayMs in new[] { 180, 650 })
+            {
+                var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(delayMs) };
+                t.Tick += (s, e) =>
+                {
+                    t.Stop();
+                    if (_stopping) return;
+                    _taskbarSpacer?.SetRightOfStartWidthDip(
+                        TaskbarLayoutCoordinator.ComputeRightOfStartSpacerDip(BuildLayoutConfigSnapshot()));
+                };
+                t.Start();
+            }
         }
 
         private void OnShowSeparatorsChanged(bool on)
@@ -1629,6 +2194,8 @@ namespace FluentMonitor
             _config.ShowSeparators = on ? true : (bool?)null;
             TrySaveConfig();
             _taskbars.SetShowSeparators(on);
+            PushMediaBarSettings();
+            ScheduleSpacerRefreshAfterMonitorResize();
             Logger.Info($"显示分割线{(on ? "开启" : "关闭")}——重绘所有覆盖层");
         }
 
@@ -1645,10 +2212,18 @@ namespace FluentMonitor
             _config.UiLanguage = lang == Loc.Lang.ZhCn ? null : Loc.Code(lang);
             TrySaveConfig();
             CloseDetail();
+            _mediaFlyout?.Dispose();
+            _mediaFlyout = null;
+            bool reopenSettings = _settings != null;
             _settings?.Dispose();
+            _settings = null;
+            UI.SystemUi.SettingsUi.OnWindowClosed();
             CloseMenuHost();                     // rebuilt (translated) on the next right-click
             _taskbars.RedrawAll();               // the overlay labels are baked into the draw pass
+            PushMediaBarSettings();
             Logger.Info($"界面语言切换为 {Loc.Code(lang)}");
+            if (reopenSettings)
+                Dispatcher.BeginInvoke(new Action(() => ShowSettings(0)));
         }
 
         private void OnItemOrderChanged(IReadOnlyList<int> order)
@@ -1658,6 +2233,7 @@ namespace FluentMonitor
             TrySaveConfig();
             CloseDetail();
             _taskbars.SetItemOrder(normalized);
+            ScheduleSpacerRefreshAfterMonitorResize();
         }
 
         // ---------- 獨立項目 (溫度 / 顯存 rows as their own orderable slots) ----------
@@ -1769,6 +2345,7 @@ namespace FluentMonitor
             TrySaveConfig();
             CloseDetail();
             _taskbars.SetFloatingMode(on, _config.FloatingX, _config.FloatingY);
+            PushMediaBarSettings();
             UI.SystemUi.SettingsUi.RefreshLive();
         }
 
@@ -1893,6 +2470,7 @@ namespace FluentMonitor
             if (!UI.SystemUi.WinUi.IsReady) return;
             UI.SystemUi.FluentStyle.SetTheme(!dark, UI.SystemUi.DwmMaterial.IsBackdropSupported);
             _detail?.ApplyTheme();
+            _mediaFlyout?.RefreshTheme();
             foreach (var w in _pinned) w.ApplyTheme();
         }
 
@@ -2111,6 +2689,7 @@ namespace FluentMonitor
             }
             TrySaveConfig();
             _taskbars.SetMetricSamplingMask(SamplingMaskOf(_config));
+            ScheduleSpacerRefreshAfterMonitorResize();
             if (on) return;
             if (_detail?.Column == slot) CloseDetail();
             foreach (var w in _pinned.FindAll(w => w.Column == slot)) w.Close();

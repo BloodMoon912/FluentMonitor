@@ -18,16 +18,16 @@
     <UseWPF>true</UseWPF>
     <!-- Assembly identity + version info. Version drives AssemblyVersion / AssemblyFileVersion
          (and the fallback InformationalVersion), so it must stay four numeric parts; the
-         human-facing "26.12.1" lives in InformationalVersion below. AssemblyInfo.cs keeps
+         human-facing "26.12.21" lives in InformationalVersion below. AssemblyInfo.cs keeps
          what the SDK does NOT generate (the WPF ThemeInfo attribute, ComVisible). -->
-    <Version>26.12.1.0</Version>
+    <Version>26.12.21.0</Version>
     <!-- Human-facing version. Version above must stay four numeric parts (the Win32 resource
-         compiler rejects "26.12.1"), and VersionInfo.Current reads it; the SDK uses this
+         compiler rejects "26.12.21"), and VersionInfo.Current reads it; the SDK uses this
          property verbatim when set, and release.yml accepts a tag
          matching EITHER property. Artifact names come from tools/pack.ps1. -->
-    <InformationalVersion>26.12.1</InformationalVersion>
+    <InformationalVersion>26.12.21</InformationalVersion>
     <!-- The SDK stamps InformationalVersion with the commit hash unless this is off —
-         关于页 shows it, it must stay a clean "26.12.1". -->
+         关于页 shows it, it must stay a clean "26.12.21". -->
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <!-- Win32 FileDescription 来自 AssemblyTitle 属性（不是 NuGet 的 <Title>）。 -->
     <AssemblyTitle>FluentMonitor</AssemblyTitle>
@@ -153,16 +153,16 @@
        attributes) and inherit their WinForms implicit usings (CS0104 Color ambiguous in
        FluentStyle.cs). Keep the whole subtree out of every default glob. -->
   <PropertyGroup>
-    <DefaultItemExcludes>$(DefaultItemExcludes);installer\**</DefaultItemExcludes>
+    <DefaultItemExcludes>$(DefaultItemExcludes);installer\**;tools\**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Remove="installer\**" />
-    <Page Remove="installer\**" />
-    <ApplicationDefinition Remove="installer\**" />
-    <Resource Remove="installer\**" />
-    <EmbeddedResource Remove="installer\**" />
-    <None Remove="installer\**" />
+    <Compile Remove="installer\**;tools\**" />
+    <Page Remove="installer\**;tools\**" />
+    <ApplicationDefinition Remove="installer\**;tools\**" />
+    <Resource Remove="installer\**;tools\**" />
+    <EmbeddedResource Remove="installer\**;tools\**" />
+    <None Remove="installer\**;tools\**" />
   </ItemGroup>
 
   <!-- dotnet publish does not copy the compiled PRI into the publish folder, and without
@@ -171,6 +171,27 @@
        control to an unstyled block. Copy it next to the published exe. -->
   <Target Name="CopyPriToPublish" AfterTargets="Publish">
     <Copy SourceFiles="$(OutputPath)$(AssemblyName).pri" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" Condition="Exists('$(OutputPath)$(AssemblyName).pri')" />
+  </Target>
+
+  <!-- Build and bundle the MusicBee Named Pipe bridge plugin (net48/x86) into plugins\ so the
+       Settings page can offer one-click install/update into MusicBee's Plugins folder. -->
+  <Target Name="BuildAndCopyMusicBeeBridge" AfterTargets="Build" Condition="Exists('$(MSBuildProjectDirectory)\tools\MusicBeeBridge\mb_FluentMonitorBridge.csproj')">
+    <Exec Command="dotnet build &quot;$(MSBuildProjectDirectory)\tools\MusicBeeBridge\mb_FluentMonitorBridge.csproj&quot; -c $(Configuration) --nologo -v:minimal" IgnoreExitCode="true" />
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\tools\MusicBeeBridge\bin\$(Configuration)\net48\mb_FluentMonitorBridge.dll" DestinationFolder="$(OutputPath)plugins" SkipUnchangedFiles="true" Condition="Exists('$(MSBuildProjectDirectory)\tools\MusicBeeBridge\bin\$(Configuration)\net48\mb_FluentMonitorBridge.dll')" />
+  </Target>
+
+  <Target Name="CopyMusicBeeBridgeToPublish" AfterTargets="Publish" Condition="Exists('$(MSBuildProjectDirectory)\tools\MusicBeeBridge\bin\$(Configuration)\net48\mb_FluentMonitorBridge.dll')">
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\tools\MusicBeeBridge\bin\$(Configuration)\net48\mb_FluentMonitorBridge.dll" DestinationFolder="$(PublishDir)plugins" SkipUnchangedFiles="true" />
+  </Target>
+
+  <!-- Bundle native x64 XAML Diagnostics TAP DLL (FluentMonitor.TaskbarTap.dll) next to
+       FluentMonitor.exe so RightOfStart can shift Win11 StartButton.Margin.Right natively. -->
+  <Target Name="CopyTaskbarTapToOutput" AfterTargets="Build" Condition="Exists('$(MSBuildProjectDirectory)\tools\TaskbarTap\bin\x64\FluentMonitor.TaskbarTap.dll')">
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\tools\TaskbarTap\bin\x64\FluentMonitor.TaskbarTap.dll" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="CopyTaskbarTapToPublish" AfterTargets="Publish" Condition="Exists('$(MSBuildProjectDirectory)\tools\TaskbarTap\bin\x64\FluentMonitor.TaskbarTap.dll')">
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\tools\TaskbarTap\bin\x64\FluentMonitor.TaskbarTap.dll" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
   </Target>
 
 </Project>

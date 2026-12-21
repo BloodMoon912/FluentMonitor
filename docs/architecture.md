@@ -208,10 +208,18 @@ src/
   StartupTask.cs   开机自启动 logon task (schtasks /XML) — the task itself is the state (gotchas §21)
   Sampling/        per-metric samplers + SystemSampler facade + SamplingController (unique owner) + ServiceHostMap
   Interop/         P/Invoke boundary per native API (each file's header says what it covers)
+  Media/           MediaController (single source of truth for media + lyrics) · MediaModels ·
+                   MusicBeePipeClient (Named Pipe incremental cache) · SmtcMediaProvider (multi-session) ·
+                   LocalLyricsReader (.lrc / FLAC / MP3) · LyricsEngine (bilingual + disk cache + LRCLIB) ·
+                   MusicBeePluginInstaller (one-click Plugins\ copy)
   UI/
     TaskbarWindow.cs        one overlay + WndProc + per-HWND RenderState (no sampler ownership)
     TaskbarOverlayManager.cs selected-display entries, rebuild, settings broadcast, exit joins
     TaskbarDisplayCatalog.cs monitor IDs ↔ current taskbar HWNDs
+    MediaTaskbarWindow.cs   independent lightweight D2D/DirectWrite/DirectComposition HWND per role (Media vs Lyrics;
+                            Media supports hover-reveal controls at 0 FPS idle; Lyrics runs 30 FPS marquee)
+    TaskbarLayoutCoordinator.cs single spatial-layout & anti-collision engine for primary horizontal taskbar
+                            (LeftEdge / LeftOfStart / LeftOfTray, Start/TrayNotifyWnd probing, lyrics shrink-to-avoid)
     DetailWindow.xaml(.cs)  (retired) — the flyout is now UI/SystemUi/DetailWindowUi.cs
     ConsentDialog           first-run UAC-consent prompt (iNKORE modern window, unelevated)
     AlreadyRunningDialog    二次启动通知（iNKORE modern window — 各覆盖层的实时位置）

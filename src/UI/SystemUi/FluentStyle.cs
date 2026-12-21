@@ -8,6 +8,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using Windows.Foundation;
 using Windows.UI;
+using Windows.UI.ViewManagement;
 using WUX = Microsoft.UI.Xaml;
 using WUXC = Microsoft.UI.Xaml.Controls;
 using WUXM = Microsoft.UI.Xaml.Media;
@@ -170,6 +171,7 @@ namespace FluentMonitor.UI.SystemUi
             _light = light;
             _backdrop = backdrop;
             _themeKnown = true;
+            RefreshSystemAccent();
             // Templates bake the palette's colours into their visual states (the reference caches
             // one template per [light][look] for the same reason), so a theme change retires them.
             _buttonTemplates.Clear();
@@ -203,12 +205,24 @@ namespace FluentMonitor.UI.SystemUi
         {
             EnsureTheme();
             bool light = ReadLightTheme();
-            if (light == _light)
+            Color prevAccent = AccentColor;
+            RefreshSystemAccent();
+            bool accentChanged = AccentColor != prevAccent;
+            if (light == _light && !accentChanged)
             {
                 return false;
             }
 
-            SetTheme(light, DwmMaterial.IsBackdropSupported);
+            if (light != _light)
+            {
+                SetTheme(light, DwmMaterial.IsBackdropSupported);
+            }
+            else
+            {
+                _buttonTemplates.Clear();
+                _buttonTemplatesFailed.Clear();
+                try { ThemeChanged?.Invoke(); } catch { }
+            }
             return true;
         }
 
@@ -255,15 +269,50 @@ namespace FluentMonitor.UI.SystemUi
         // Colour — Fluent() (24514), AccentBrush()/ShadeColor()/ContrastColor(), WindowBackground()
         // =====================================================================================
 
-        /// <summary>The reference's accent default, "102 207 253".</summary>
+        /// <summary>Fallback accent only if Windows UISettings is unavailable.</summary>
         internal static readonly Color DefaultAccent = Color.FromArgb(0xFF, 0x66, 0xCF, 0xFD);
 
         private static Color? _accentOverride;
+        private static Color? _systemAccentDark;
+        private static Color? _systemAccentLight;
+        private static Color? _systemAccentBase;
+        private static bool _systemAccentRead;
+
+        /// <summary>Re-reads Windows system Accent colors (Dark: AccentLight2, Light: AccentDark1).</summary>
+        internal static void RefreshSystemAccent()
+        {
+            try
+            {
+                var ui = new UISettings();
+                _systemAccentBase = ui.GetColorValue(UIColorType.Accent);
+                _systemAccentDark = ui.GetColorValue(UIColorType.AccentLight2);
+                _systemAccentLight = ui.GetColorValue(UIColorType.AccentDark1);
+                _systemAccentRead = true;
+            }
+            catch (Exception ex)
+            {
+                Logger.WarnOnce("fluent-accent", "读取系统强调色失败，回退默认强调色", ex);
+                _systemAccentBase = null;
+                _systemAccentDark = null;
+                _systemAccentLight = null;
+                _systemAccentRead = true;
+            }
+        }
+
+        internal static bool TryGetSystemBaseAccent(out Color color)
+        {
+            if (!_systemAccentRead) RefreshSystemAccent();
+            if (_systemAccentBase.HasValue)
+            {
+                color = _systemAccentBase.Value;
+                return true;
+            }
+            color = DefaultAccent;
+            return false;
+        }
 
         /// <summary>
-        /// Lets a surface re-accent the whole visual language (the reference exposes this as
-        /// <c>SettingsWindowSettings.accentColor</c>; this app has no such setting yet, so the
-        /// reference's default is used unless a host overrides it).
+        /// Lets a surface re-accent the whole visual language; normally null so Windows system Accent is used.
         /// </summary>
         internal static void SetAccent(Color? color) => _accentOverride = color;
 
@@ -272,8 +321,48 @@ namespace FluentMonitor.UI.SystemUi
             get
             {
                 EnsureTheme();
-                return _accentOverride ?? DefaultAccent;
+                if (_accentOverride.HasValue) return _accentOverride.Value;
+                if (!_systemAccentRead) RefreshSystemAccent();
+                Color? sys = _light ? _systemAccentLight : _systemAccentDark;
+                return sys ?? DefaultAccent;
             }
+        }
+
+        internal static Color WarningColor
+        {
+            get
+            {
+                EnsureTheme();
+                return _light
+                    ? Color.FromArgb(0xFF, 0x9D, 0x5D, 0x00)
+                    : Color.FromArgb(0xFF, 0xFC, 0xE1, 0x00);
+            }
+        }
+
+        internal static Color CriticalColor
+        {
+            get
+            {
+                EnsureTheme();
+                return _light
+                    ? Color.FromArgb(0xFF, 0xC4, 0x2B, 0x1C)
+                    : Color.FromArgb(0xFF, 0xFF, 0x99, 0xA4);
+            }
+        }
+
+        internal static Color AccentIconContrast()
+        {
+            EnsureTheme();
+            return _light
+                ? Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF)
+                : Color.FromArgb(0xFF, 0x00, 0x00, 0x00);
+        }
+
+        internal static WUXM.Brush AccentWithOpacity(double opacity)
+        {
+            var c = AccentColor;
+            byte a = (byte)Math.Clamp((int)Math.Round(opacity * 255.0), 0, 255);
+            return new WUXM.SolidColorBrush(Color.FromArgb(a, c.R, c.G, c.B));
         }
 
         /// <summary><c>ShadeColor</c>: delta &gt; 0 lightens toward white, delta &lt; 0 darkens toward black.</summary>
@@ -328,7 +417,7 @@ namespace FluentMonitor.UI.SystemUi
                         Fill = Color.FromArgb(0xB3, 0xFF, 0xFF, 0xFF),
                         FillHover = Color.FromArgb(0x80, 0xF9, 0xF9, 0xF9),
                         FillPressed = Color.FromArgb(0x4D, 0xF9, 0xF9, 0xF9),
-                        SubtleHover = Color.FromArgb(0x09, 0, 0, 0),
+                        SubtleHover = Color.FromArgb(0x0A, 0, 0, 0),
                         SubtlePressed = Color.FromArgb(0x06, 0, 0, 0),
                         InputFocus = Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF),
                     };
@@ -343,7 +432,7 @@ namespace FluentMonitor.UI.SystemUi
                     FillHover = Color.FromArgb(0x15, 0xFF, 0xFF, 0xFF),
                     FillPressed = Color.FromArgb(0x08, 0xFF, 0xFF, 0xFF),
                     SubtleHover = Color.FromArgb(0x0F, 0xFF, 0xFF, 0xFF),
-                    SubtlePressed = Color.FromArgb(0x0A, 0xFF, 0xFF, 0xFF),
+                    SubtlePressed = Color.FromArgb(0x0B, 0xFF, 0xFF, 0xFF),
                     InputFocus = Color.FromArgb(0xFF, 0x1F, 0x1F, 0x1F),
                 };
             }
@@ -409,13 +498,51 @@ namespace FluentMonitor.UI.SystemUi
                 : new WUXM.SolidColorBrush(Color.FromArgb(18, 0xFF, 0xFF, 0xFF));
         }
 
+        internal static WUXM.Brush PrimaryText()
+        {
+            EnsureTheme();
+            return _light
+                ? new WUXM.SolidColorBrush(Color.FromArgb(0xE4, 0, 0, 0))
+                : new WUXM.SolidColorBrush(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
+        }
+
         internal static WUXM.Brush SecondaryText()
         {
             EnsureTheme();
             return _light
-                ? new WUXM.SolidColorBrush(Color.FromArgb(0x9E, 0, 0, 0))
-                : new WUXM.SolidColorBrush(Color.FromArgb(0x9E, 0xFF, 0xFF, 0xFF));
+                ? new WUXM.SolidColorBrush(Color.FromArgb(0x9B, 0, 0, 0))
+                : new WUXM.SolidColorBrush(Color.FromArgb(0xC8, 0xFF, 0xFF, 0xFF));
         }
+
+        internal static WUXM.Brush TertiaryText()
+        {
+            EnsureTheme();
+            return _light
+                ? new WUXM.SolidColorBrush(Color.FromArgb(0x72, 0, 0, 0))
+                : new WUXM.SolidColorBrush(Color.FromArgb(0x8B, 0xFF, 0xFF, 0xFF));
+        }
+
+        internal static WUXM.Brush DisabledText()
+        {
+            EnsureTheme();
+            return _light
+                ? new WUXM.SolidColorBrush(Color.FromArgb(0x5C, 0, 0, 0))
+                : new WUXM.SolidColorBrush(Color.FromArgb(0x5D, 0xFF, 0xFF, 0xFF));
+        }
+
+        internal static Color DividerColor()
+        {
+            EnsureTheme();
+            return _light
+                ? Color.FromArgb(0x0F, 0, 0, 0)
+                : Color.FromArgb(0x15, 0xFF, 0xFF, 0xFF);
+        }
+
+        internal static WUXM.Brush DividerBrush() => new WUXM.SolidColorBrush(DividerColor());
+
+        internal static WUXM.Brush SubtleHoverBrush() => new WUXM.SolidColorBrush(Palette.SubtleHover);
+
+        internal static WUXM.Brush SubtlePressedBrush() => new WUXM.SolidColorBrush(Palette.SubtlePressed);
 
         /// <summary>
         /// <c>BottomEdgeBrush(edge, rest, edgePx)</c>: a one-pixel "shadow" line under a control.

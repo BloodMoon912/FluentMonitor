@@ -214,7 +214,18 @@ namespace FluentMonitor
         // the ask; the two-line block keeps ≥1 DIP of derived line slack at 40. The
         // one-line strip's own 16-DIP pitch is ALREADY the compact form — untouched.
         private static readonly float[] CompactGroupWidths = { 70f, 70f, 70f, 82f, 70f };
-        private static float GroupW(int g, bool compact) => S((compact ? CompactGroupWidths : GroupWidths)[g]);
+        // 圖示化精簡標籤（设置 → 外观）：以 12px Fluent 小圖示取代 CPU/RAM/GPU/磁碟 文字標籤，
+        // 降低欄寬下限約 35%，讓系統監控退居輔助、把工作列視覺中心讓給音樂與歌詞。
+        private static readonly float[] IconGroupWidths = { 48f, 48f, 48f, 78f, 48f };
+        private static readonly float[] CompactIconGroupWidths = { 44f, 44f, 44f, 74f, 44f };
+        private static volatile bool _iconLabels;
+        private static float GroupW(int g, bool compact)
+        {
+            var table = _iconLabels
+                ? (compact ? CompactIconGroupWidths : IconGroupWidths)
+                : (compact ? CompactGroupWidths : GroupWidths);
+            return S(table[g]);
+        }
 
         // ---------------------------------------------------------------
         // A COLUMN IS AS WIDE AS ITS TEXT NEEDS — measured, not hand-tuned (the
@@ -236,6 +247,7 @@ namespace FluentMonitor
         private static int _slotNeedGen;                // bumped whenever the text formats change
         private static int _slotNeedMeasuredGen = -1;   // the generation _slotNeed was filled at
         private const float LABEL_VALUE_GAP = 6f;       // minimum air between a label and its value
+        private const float ICON_LABEL_VALUE_GAP = 4f;  // tighter air beside a 12px icon glyph
         private const float MaxColumnDip = 150f;        // a custom name may not eat the taskbar
 
         // The widest value a slot can ever show: the width reserve, never the live reading.
@@ -290,13 +302,16 @@ namespace FluentMonitor
             if (_slotNeedMeasuredGen == _slotNeedGen) return;
             if (s.LabelFormat == null || s.ValueFormat == null || s.NetFormat == null) return;
             bool compact = s.Owner != null && s.Owner._compactLayout;
+            bool iconMode = _iconLabels;
             float pad = RowInset(compact);
             for (int slot = 0; slot < SlotCount; slot++)
             {
                 bool net = slot == 4;
+                var lblFmt = (iconMode && !net && s.IconLabelFormat != null) ? s.IconLabelFormat : s.LabelFormat;
+                float gap = (iconMode && !net) ? ICON_LABEL_VALUE_GAP : LABEL_VALUE_GAP;
                 _slotNeed[slot] = pad * 2f
-                    + MeasureText(s, _labelWidths, s.LabelFormat, SlotLabelText(slot))
-                    + LABEL_VALUE_GAP
+                    + MeasureText(s, _labelWidths, lblFmt, SlotLabelText(slot))
+                    + gap
                     + MeasureText(s, net ? _netWidths : _valueWidths, net ? s.NetFormat : s.ValueFormat,
                         SlotReserveText(slot));
             }
@@ -315,7 +330,7 @@ namespace FluentMonitor
             float need = 0f;
             if (top >= 0 && top < SlotCount) need = _slotNeed[top];
             if (bottom >= 0 && bottom < SlotCount && _slotNeed[bottom] > need) need = _slotNeed[bottom];
-            float floor = S((compact ? CompactGroupWidths : GroupWidths)[top == 4 || bottom == 4 ? 3 : 0]);
+            float floor = GroupW(top == 4 || bottom == 4 ? 3 : 0, compact);
             if (need < floor) need = floor;
             float cap = S(MaxColumnDip);
             return need > cap ? cap : need;
@@ -651,6 +666,7 @@ namespace FluentMonitor
         private const uint USER_DEFAULT_SCREEN_DPI = 96;
         private const uint TIMER_ID = 1;                   // refresh + DPI poll
         private const uint TIMER_ID_POS = 2;               // classical family only: band re-dock poll
+        private const uint TIMER_ID_COLOR_ANIM = 4;        // 250ms linear alert-color transition (auto-killed at rest)
         private const int DEFAULT_INTERVAL_MS = 1000;      // default sampling cadence
         // TrafficMonitor re-checks the task-buttons band every 100ms: explorer re-expands
         // it as windows open/close, and the (configurable, up to 2s) sample tick would
@@ -756,11 +772,11 @@ namespace FluentMonitor
                 WindowInterop.PostMessageW(OverlayHwnd, WindowInterop.WM_APP_SNAPSHOT, IntPtr.Zero, IntPtr.Zero);
         }
 
-        // Placement settings: which side of the taskbar the overlay sits on, and (on the
-        // left) which anchor. Same volatile contract as _clickDisabledMask — written by the
-        // WPF UI thread (startup / settings page), read on the taskbar thread in CalcPosition.
-        private volatile bool _onLeft;
-        private volatile bool _snapToStart;
+        // Placement settings: single source of truth via TaskbarAnchorZone (5 zones).
+        // Derived _onLeft / _snapToStart stay for vertical & classical taskbar compatibility.
+        private volatile TaskbarAnchorZone _monitorZone = TaskbarAnchorZone.LeftOfTray;
+        private bool _onLeft => TaskbarLayoutCoordinator.IsLeftWing(_monitorZone);
+        private bool _snapToStart => _monitorZone == TaskbarAnchorZone.LeftOfStart;
 
         /// <summary>
         /// Thread-safe: set the overlay's placement (right of the tray vs left side, and
@@ -768,13 +784,37 @@ namespace FluentMonitor
         /// once before <see cref="Start"/> (HWND still zero → flags only, the initial
         /// CalcPosition picks them up) and whenever the settings page changes the values.
         /// </summary>
-        public void SetPlacement(bool onLeft, bool snapToStart)
+        private volatile int _mediaReserveLeftDip;
+        private volatile int _mediaReserveRightDip;
+        private volatile int _mediaOffsetDip;
+
+        /// <summary>
+        /// Thread-safe: reserve horizontal space (DIPs) on the left/right of the primary monitor
+        /// overlay (plus optional user fine-tuning offset) so adjacent media/lyrics surfaces never
+        /// overlap the monitor, Start button, Widgets button, or system tray.
+        /// </summary>
+        internal void SetMediaHorizontalReserve(int leftDip, int rightDip, int offsetDip = 0)
         {
-            _onLeft = onLeft;
-            _snapToStart = snapToStart;
+            int l = Math.Max(0, leftDip);
+            int r = Math.Max(0, rightDip);
+            int o = Math.Clamp(offsetDip, TaskbarLayoutCoordinator.MinOffsetDip, TaskbarLayoutCoordinator.MaxOffsetDip);
+            if (_mediaReserveLeftDip == l && _mediaReserveRightDip == r && _mediaOffsetDip == o) return;
+            _mediaReserveLeftDip = l;
+            _mediaReserveRightDip = r;
+            _mediaOffsetDip = o;
             if (OverlayHwnd != IntPtr.Zero)
                 WindowInterop.PostMessageW(OverlayHwnd, WindowInterop.WM_APP_REPOSITION, IntPtr.Zero, IntPtr.Zero);
         }
+
+        public void SetMonitorZone(TaskbarAnchorZone zone)
+        {
+            _monitorZone = zone;
+            if (OverlayHwnd != IntPtr.Zero)
+                WindowInterop.PostMessageW(OverlayHwnd, WindowInterop.WM_APP_REPOSITION, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        public void SetPlacement(bool onLeft, bool snapToStart)
+            => SetMonitorZone(TaskbarLayoutCoordinator.MonitorZoneFromFlags(onLeft, snapToStart));
 
         /// <summary>
         /// Thread-safe: set the sampling cadence (settings 采样间隔) and ask the taskbar
@@ -837,6 +877,16 @@ namespace FluentMonitor
         {
             if (_compactLayout == on) return;   // change-gated — see SetOverlayMetricSamplingMask
             _compactLayout = on;
+            if (OverlayHwnd != IntPtr.Zero)
+                WindowInterop.PostMessageW(OverlayHwnd, WindowInterop.WM_APP_SET_METRICS, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        /// <summary>Thread-safe: 圖示化精簡標籤（以 12px Fluent 圖示取代文字標籤，縮減欄寬）。</summary>
+        public void SetIconLabels(bool on)
+        {
+            if (_iconLabels == on) return;
+            _iconLabels = on;
+            InvalidateColumnMetrics();
             if (OverlayHwnd != IntPtr.Zero)
                 WindowInterop.PostMessageW(OverlayHwnd, WindowInterop.WM_APP_SET_METRICS, IntPtr.Zero, IntPtr.Zero);
         }
@@ -1407,7 +1457,7 @@ namespace FluentMonitor
             if (floating)
             {
                 (int anchorX, _) = CalcPosition(taskbar, taskbarRect, taskbarRect.right - taskbarRect.left,
-                    physicalWidth, dpi, _onLeft, _snapToStart);
+                    physicalWidth, dpi, _monitorZone);
                 xScreen = _floatingHomeValid ? _floatingX : anchorX;
                 yScreen = _floatingHomeValid ? _floatingY : FloatingDefaultY(taskbar, taskbarRect, physicalHeight, dpi);
                 WindowInterop.RECT dockWork = default;
@@ -1443,7 +1493,7 @@ namespace FluentMonitor
                     xScreen = taskbarRect.left + xRelative;
                 }
                 else
-                    (xScreen, xRelative) = CalcPosition(taskbar, taskbarRect, taskbarRect.right - taskbarRect.left, physicalWidth, dpi, _onLeft, _snapToStart);
+                    (xScreen, xRelative) = CalcPosition(taskbar, taskbarRect, taskbarRect.right - taskbarRect.left, physicalWidth, dpi, _monitorZone, _mediaReserveLeftDip, _mediaReserveRightDip, _mediaOffsetDip);
             }
             else
                 xScreen = taskbarRect.left;
@@ -1791,6 +1841,17 @@ namespace FluentMonitor
                 s.AvailWidthDip, s.Owner._compactLayout, s.Owner._itemOrder);
             if (layout.Width <= 0f) return;   // every metric off — the overlay is a stub
 
+            // 推進警戒狀態機（3s 持續進入 / -3 遲滯退出）與 250ms 線性色值過渡
+            bool anyColorAnimating = UpdateAlertStates(s);
+            SyncColorAnimTimer(s, anyColorAnimating);
+
+            // P2 靜止零重繪：所有可見數值字串、警戒色、互動狀態與尺寸未變時跳過 BeginDraw / Present
+            int drawHash = ComputeDrawStateHash(s, layout);
+            if (!s.ForceNextDraw && drawHash == s.LastDrawHash)
+                return;
+            s.LastDrawHash = drawHash;
+            s.ForceNextDraw = false;
+
             var ctx = s.D2dContext;
             ctx.BeginDraw();
             ctx.Clear();   // IntPtr.Zero → transparent
@@ -1886,7 +1947,7 @@ namespace FluentMonitor
                     ctx.FillRectangle(hlRect, brush);
                 else
                     ctx.FillRoundedRectangle(
-                        new D2D1_ROUNDED_RECT { rect = hlRect, radiusX = 6f, radiusY = 6f },
+                        new D2D1_ROUNDED_RECT { rect = hlRect, radiusX = 4f, radiusY = 4f },
                         brush);
             }
 
@@ -1908,7 +1969,11 @@ namespace FluentMonitor
                     float gx0 = layout.GroupLeft(g);
                     float gx1 = gx0 + layout.GroupW(g);
                     if (boundaryBefore)
-                        ctx.FillRectangle(new D2D_RECT_F { left = gx0 - lineHalf, top = top, right = gx0 + lineHalf, bottom = bottom }, s.SeparatorBrush);
+                    {
+                        float sepTop = s.Floating ? top : Math.Max(top, mid - 8f);
+                        float sepBottom = s.Floating ? bottom : Math.Min(bottom, mid + 8f);
+                        ctx.FillRectangle(new D2D_RECT_F { left = gx0 - lineHalf, top = sepTop, right = gx0 + lineHalf, bottom = sepBottom }, s.SeparatorBrush);
+                    }
                     // The mid line separates the two ITEMS of a shared cell. A lone item has no
                     // second item under it (it draws as one two-band block — GroupIsLone), so a
                     // line there would cut its own label off its value. A FUSED TILE (one device
@@ -1938,7 +2003,7 @@ namespace FluentMonitor
                     right = tileRect.right - tileInset,
                     bottom = bottom,
                 };
-                ctx.DrawText(tileLabel, s.LabelFormat, titleRect, s.LabelBrush);
+                ctx.DrawText(tileLabel, ActiveLabelFormat(s), titleRect, ActiveLabelBrush(s));
             }
 
             // One row per visible slot, in SLOT order — each single-row metric owns exactly one
@@ -1955,9 +2020,9 @@ namespace FluentMonitor
                 var netUp   = new D2D_RECT_F { left = netRect.left + netInset, top = top, right = netRect.right - netInset, bottom = mid };
                 var netDown = new D2D_RECT_F { left = netRect.left + netInset, top = mid, right = netRect.right - netInset, bottom = bottom };
                 ctx.DrawText("↑", s.LabelFormat, netUp, s.LabelBrush);
-                ctx.DrawText(NetRateFormatter.Format(s.Snapshot.NetUpBytesPerSec), s.NetFormat, netUp, s.TextBrush);
+                DrawTabularValue(ctx, s, NetRateFormatter.Format(s.Snapshot.NetUpBytesPerSec), s.NetFormat, netUp, s.TextBrush);
                 ctx.DrawText("↓", s.LabelFormat, netDown, s.LabelBrush);
-                ctx.DrawText(NetRateFormatter.Format(s.Snapshot.NetDownBytesPerSec), s.NetFormat, netDown, s.TextBrush);
+                DrawTabularValue(ctx, s, NetRateFormatter.Format(s.Snapshot.NetDownBytesPerSec), s.NetFormat, netDown, s.TextBrush);
             }
 
             // 悬浮模式: the card's own 1px outline, drawn LAST so the fills above cannot cover it —
@@ -2053,7 +2118,7 @@ namespace FluentMonitor
                 if (!TrySlotRect(layout, 0f, 0f, 0f, i, out var hlRect)) continue;
 
                 ctx.FillRoundedRectangle(
-                    new D2D1_ROUNDED_RECT { rect = hlRect, radiusX = 6f, radiusY = 6f },
+                    new D2D1_ROUNDED_RECT { rect = hlRect, radiusX = 4f, radiusY = 4f },
                     brush);
             }
 
@@ -2117,9 +2182,9 @@ namespace FluentMonitor
                     var netUp   = new D2D_RECT_F { left = netRect.left + netInset, top = netRect.top, right = netRect.right - netInset, bottom = midY };
                     var netDown = new D2D_RECT_F { left = netRect.left + netInset, top = midY, right = netRect.right - netInset, bottom = netRect.bottom };
                     ctx.DrawText("↑", s.LabelFormat, netUp, s.LabelBrush);
-                    ctx.DrawText(NetRateFormatter.Format(s.Snapshot.NetUpBytesPerSec), s.NetFormat, netUp, s.TextBrush);
+                    DrawTabularValue(ctx, s, NetRateFormatter.Format(s.Snapshot.NetUpBytesPerSec), s.NetFormat, netUp, s.TextBrush);
                     ctx.DrawText("↓", s.LabelFormat, netDown, s.LabelBrush);
-                    ctx.DrawText(NetRateFormatter.Format(s.Snapshot.NetDownBytesPerSec), s.NetFormat, netDown, s.TextBrush);
+                    DrawTabularValue(ctx, s, NetRateFormatter.Format(s.Snapshot.NetDownBytesPerSec), s.NetFormat, netDown, s.TextBrush);
                 }
                 return;
             }
@@ -2148,9 +2213,10 @@ namespace FluentMonitor
         {
             if (slot == 4) return;   // 网络: ↑/↓ cluster, drawn by DrawHorizontal/DrawVertical
             SlotLabelValue(s, slot, out string label, out string value);
+            var valueBrush = GetSlotValueBrush(s, slot);
             if (layout.Vertical && layout.TwoLine)
             {
-                DrawStripBlock(ctx, s, layout, slot, label, value);
+                DrawStripBlock(ctx, s, layout, slot, label, value, valueBrush);
                 return;
             }
             int pos = layout.PositionOf(slot);
@@ -2159,7 +2225,7 @@ namespace FluentMonitor
             if (!layout.Vertical && pos >= 0 && !GroupIsLone(layout, pos / 2)
                 && TryColumnLabel(layout, pos / 2, out _))
             {
-                DrawPosValue(ctx, s, layout, top, mid, bottom, pos, value);
+                DrawPosValue(ctx, s, layout, top, mid, bottom, pos, value, valueBrush);
                 return;
             }
             // An item packed ALONE in its two-row cell (the visible item count is odd) fills the
@@ -2169,10 +2235,10 @@ namespace FluentMonitor
             if (!layout.Vertical && pos >= 0 && GroupIsLone(layout, pos / 2))
             {
                 if (TrySlotRect(layout, top, mid, bottom, slot, out var lone))
-                    DrawLoneCell(ctx, s, lone.left, top, lone.right, bottom, label, value);
+                    DrawLoneCell(ctx, s, lone.left, top, lone.right, bottom, label, value, valueBrush);
                 return;
             }
-            DrawSlotRow(ctx, s, layout, top, mid, bottom, slot, label, value);
+            DrawSlotRow(ctx, s, layout, top, mid, bottom, slot, label, value, valueBrush);
         }
 
         // True when a two-row cell holds exactly one item, i.e. its lower row is a HOLE (only
@@ -2234,10 +2300,35 @@ namespace FluentMonitor
             return TrySlotRect(l, top, mid, bottom, slot, out r);
         }
 
+        private static IComObject<IDWriteTextFormat> ActiveLabelFormat(RenderState s)
+            => (_iconLabels && s.IconLabelFormat != null) ? s.IconLabelFormat : s.LabelFormat;
+
+        private static IComObject<IDWriteTextFormat> ActiveStripLabelFormat(RenderState s)
+            => (_iconLabels && s.StripIconLabelFormat != null) ? s.StripIconLabelFormat : s.StripLabelFormat;
+
+        private static IComObject<ID2D1Brush> ActiveLabelBrush(RenderState s)
+            => (_iconLabels && s.IconLabelBrush != null) ? s.IconLabelBrush : s.LabelBrush;
+
+        private static string SlotIconGlyph(int slot)
+        {
+            switch (slot)
+            {
+                case 1: return "\uE964"; // RAM（與詳情頁一致）
+                case 2: return "\uEDA2"; // 硬碟（與詳情頁一致）
+                case 3:
+                case 6: return "\uE7F4"; // GPU 使用率 / GPU 溫度（同圖示自動融合磚）
+                case 4: return "↑";      // 網路保留極簡箭頭
+                case 7: return "\uE7F1"; // VRAM 顯存（區分 GPU 避免誤融合）
+                case 5:
+                default: return "\uE950"; // CPU 使用率 / CPU 溫度（與詳情頁一致，自動融合磚）
+            }
+        }
+
         // What one single-row slot is LABELLED (the width measurement's left half, and the draw
         // pass's label — one source, so a measured column can never disagree with what it draws).
         private static string SlotLabelText(int slot)
         {
+            if (_iconLabels) return SlotIconGlyph(slot);
             switch (slot)
             {
                 case 1: return OverlayLabel("overlay.label.ram");
@@ -2296,15 +2387,15 @@ namespace FluentMonitor
         // DrawStripLines owns the label/value split and the padding around it.
         private static void DrawStripBlock(
             IComObject<ID2D1DeviceContext> ctx, RenderState s, OverlayLayout layout,
-            int slot, string label, string value)
-            => DrawStripPosBlock(ctx, s, layout, layout.PositionOf(slot), label, value);
+            int slot, string label, string value, IComObject<ID2D1Brush> valueBrush)
+            => DrawStripPosBlock(ctx, s, layout, layout.PositionOf(slot), label, value, valueBrush);
 
         private static void DrawStripPosBlock(
             IComObject<ID2D1DeviceContext> ctx, RenderState s, OverlayLayout layout,
-            int pos, string label, string value)
+            int pos, string label, string value, IComObject<ID2D1Brush> valueBrush)
         {
             if (!TryPosRect(layout, 0f, 0f, 0f, pos, out var r)) return;
-            DrawStripLines(ctx, s, r.left, r.top, r.right, r.bottom, label, value);
+            DrawStripLines(ctx, s, r.left, r.top, r.right, r.bottom, label, value, valueBrush);
         }
 
         // The 网络 strip block in BOTH modes: ↑/↓ with their rates as ONE four-line cluster.
@@ -2336,51 +2427,36 @@ namespace FluentMonitor
             y += labelBand + STRIP_LINE_GAP;
             var downRect = new D2D_RECT_F { left = left + inset, top = y, right = right - inset, bottom = y + valueBand };
             ctx.DrawText("↑", s.StripLabelFormat, upLabel, s.LabelBrush);
-            ctx.DrawText(upValue, s.StripValueFormat, upRect, s.TextBrush);
+            DrawTabularValue(ctx, s, upValue, s.StripValueFormat, upRect, s.TextBrush);
             ctx.DrawText("↓", s.StripLabelFormat, downLabel, s.LabelBrush);
-            ctx.DrawText(downValue, s.StripValueFormat, downRect, s.TextBrush);
+            DrawTabularValue(ctx, s, downValue, s.StripValueFormat, downRect, s.TextBrush);
         }
 
         // One row's VALUE only — the rows of a fused tile carry no label of their own (the
         // column title is painted once, centred over the whole cell).
         private static void DrawPosValue(
             IComObject<ID2D1DeviceContext> ctx, RenderState s, OverlayLayout layout,
-            float top, float mid, float bottom, int pos, string value)
+            float top, float mid, float bottom, int pos, string value, IComObject<ID2D1Brush> valueBrush)
         {
             if (!TryPosRect(layout, top, mid, bottom, pos, out var r)) return;
             float inset = RowInset(layout.Compact);
             var cell = new D2D_RECT_F { left = r.left + inset, top = r.top, right = r.right - inset, bottom = r.bottom };
-            ctx.DrawText(value, s.ValueFormat, cell, s.TextBrush);
+            DrawTabularValue(ctx, s, value, s.ValueFormat, cell, valueBrush);
         }
 
-        // The two lines of one strip ROW: a small dim label over a full-size value, both
-        // centred, STRIP_LINE_GAP apart and STRIP_BLOCK_PAD clear of the row's edges — a
-        // two-line row is STRIP_BLOCK_H tall while its pair needs only 2×StripH, and the
-        // leftover is what makes a label read as belonging to the value beneath it rather than
-        // to the next row's (at the first, tight version the two lines collided: the 布局不合理
-        // report). The line height is DERIVED from the row, so STRIP_BLOCK_H is the one knob.
-        // Inset 2 DIP, not the single-line form's 5 — the strip is only ~46 DIP wide and the
-        // text is centred, so the padding keeps the glyphs off the neighbouring taskbar
-        // surface rather than separating a label from a value.
-        // A metric that has no partner in its cell fills the WHOLE cell — one centred line,
-        // label flush left, value flush right, exactly like every other row (LiteMonitor's
-        // TaskbarRenderer draws a single-item column over the full column bounds, vertically
-        // centred). The earlier two-band version (label on the top band, value on the bottom)
-        // made the odd column read as a different KIND of cell; it was the 「排列方式非常之不好」
-        // report: 磁碟 sat alone as a label above an empty row while its neighbours were rows.
         private static void DrawLoneCell(
             IComObject<ID2D1DeviceContext> ctx, RenderState s,
-            float left, float top, float right, float bottom, string label, string value)
+            float left, float top, float right, float bottom, string label, string value, IComObject<ID2D1Brush> valueBrush)
         {
             float inset = RowInset(s.Owner._compactLayout);
             var cell = new D2D_RECT_F { left = left + inset, top = top, right = right - inset, bottom = bottom };
-            ctx.DrawText(label, s.LabelFormat, cell, s.LabelBrush);
-            ctx.DrawText(value, s.ValueFormat, cell, s.TextBrush);
+            ctx.DrawText(label, ActiveLabelFormat(s), cell, ActiveLabelBrush(s));
+            DrawTabularValue(ctx, s, value, s.ValueFormat, cell, valueBrush);
         }
 
         private static void DrawStripLines(
             IComObject<ID2D1DeviceContext> ctx, RenderState s,
-            float left, float top, float right, float bottom, string label, string value)
+            float left, float top, float right, float bottom, string label, string value, IComObject<ID2D1Brush> valueBrush)
         {
             const float inset = 2f;
             float pad = StripBlockPad(s.Owner._compactLayout);
@@ -2389,28 +2465,244 @@ namespace FluentMonitor
             float lineH = (contentBottom - contentTop - STRIP_LINE_GAP) / 2f;
             var labelRect = new D2D_RECT_F { left = left + inset, top = contentTop, right = right - inset, bottom = contentTop + lineH };
             var valueRect = new D2D_RECT_F { left = left + inset, top = contentTop + lineH + STRIP_LINE_GAP, right = right - inset, bottom = contentBottom };
-            ctx.DrawText(label, s.StripLabelFormat, labelRect, s.LabelBrush);
-            ctx.DrawText(value, s.StripValueFormat, valueRect, s.TextBrush);
+            ctx.DrawText(label, ActiveStripLabelFormat(s), labelRect, ActiveLabelBrush(s));
+            DrawTabularValue(ctx, s, value, s.StripValueFormat, valueRect, valueBrush);
         }
 
-        // One metric's row: label flush-left and value flush-right against the same cell
-        // rect — values form one right-aligned column on the group's right edge, labels a
-        // left-aligned column on its left, with the gap floating between them. A hidden
-        // slot (sampling off) has no rect and draws nothing.
         private static void DrawSlotRow(
             IComObject<ID2D1DeviceContext> ctx, RenderState s, OverlayLayout layout,
-            float top, float mid, float bottom, int slot, string label, string value)
-            => DrawPosRow(ctx, s, layout, top, mid, bottom, layout.PositionOf(slot), label, value);
+            float top, float mid, float bottom, int slot, string label, string value, IComObject<ID2D1Brush> valueBrush)
+            => DrawPosRow(ctx, s, layout, top, mid, bottom, layout.PositionOf(slot), label, value, valueBrush);
 
         private static void DrawPosRow(
             IComObject<ID2D1DeviceContext> ctx, RenderState s, OverlayLayout layout,
-            float top, float mid, float bottom, int pos, string label, string value)
+            float top, float mid, float bottom, int pos, string label, string value, IComObject<ID2D1Brush> valueBrush)
         {
             if (!TryPosRect(layout, top, mid, bottom, pos, out var r)) return;
             float inset = RowInset(layout.Compact);
             var cell = new D2D_RECT_F { left = r.left + inset, top = r.top, right = r.right - inset, bottom = r.bottom };
-            ctx.DrawText(label, s.LabelFormat, cell, s.LabelBrush);
-            ctx.DrawText(value, s.ValueFormat, cell, s.TextBrush);
+            ctx.DrawText(label, ActiveLabelFormat(s), cell, ActiveLabelBrush(s));
+            DrawTabularValue(ctx, s, value, s.ValueFormat, cell, valueBrush);
+        }
+
+        /// <summary>套用 OpenType <c>tnum</c> 等寬數字特性並對齊整數裝置像素繪製數值文字。</summary>
+        private static void DrawTabularValue(
+            IComObject<ID2D1DeviceContext> ctx,
+            RenderState s,
+            string text,
+            IComObject<IDWriteTextFormat> format,
+            D2D_RECT_F rect,
+            IComObject<ID2D1Brush> brush)
+        {
+            if (string.IsNullOrEmpty(text) || format == null || brush == null) return;
+            if (s.DWriteFactory == null || s.TabularTypography == null)
+            {
+                ctx.DrawText(text, format, rect, brush);
+                return;
+            }
+            float w = Math.Max(1f, rect.right - rect.left);
+            float h = Math.Max(1f, rect.bottom - rect.top);
+            using (var layout = s.DWriteFactory.CreateTextLayout(format, text, text.Length, w, h))
+            {
+                layout.Object.SetTypography(s.TabularTypography, new DWRITE_TEXT_RANGE { startPosition = 0, length = (uint)text.Length });
+                float scale = s.Dpi > 0 ? s.Dpi / (float)USER_DEFAULT_SCREEN_DPI : 1f;
+                float px = (float)(Math.Round(rect.left * scale) / scale);
+                float py = (float)(Math.Round(rect.top * scale) / scale);
+                ctx.Object.DrawTextLayout(new D2D_POINT_2F(px, py), layout.Object, brush.Object, D2D1_DRAW_TEXT_OPTIONS.D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        }
+
+        private static _D3DCOLORVALUE AlertColorOf(bool light, int level)
+        {
+            if (level == 2) // Critical: Dark #FF99A4 / Light #C42B1C
+                return light
+                    ? new _D3DCOLORVALUE { r = 0xC4 / 255f, g = 0x2B / 255f, b = 0x1C / 255f, a = 1f }
+                    : new _D3DCOLORVALUE { r = 0xFF / 255f, g = 0x99 / 255f, b = 0xA4 / 255f, a = 1f };
+            if (level == 1) // Warning: Dark #FCE100 / Light #9D5D00
+                return light
+                    ? new _D3DCOLORVALUE { r = 0x9D / 255f, g = 0x5D / 255f, b = 0x00 / 255f, a = 1f }
+                    : new _D3DCOLORVALUE { r = 0xFC / 255f, g = 0xE1 / 255f, b = 0x00 / 255f, a = 1f };
+            return light
+                ? new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 0.894f }
+                : new _D3DCOLORVALUE { r = 1f, g = 1f, b = 1f, a = 1f };
+        }
+
+        private static bool TryGetSlotMetricReading(SystemSnapshot snap, int slot, out double val, out double warnIn, out double warnOut, out double critIn, out double critOut)
+        {
+            val = 0; warnIn = 80; warnOut = 77; critIn = 95; critOut = 92;
+            if (snap == null) return false;
+            switch (slot)
+            {
+                case 0: val = snap.CpuPercent; return true;
+                case 1: val = snap.RamPercent; return true;
+                case 2: val = snap.DiskPercent; return true;
+                case 3: val = snap.GpuPercent; return snap.GpuAvailable;
+                case 5: val = snap.CpuTempCelsius; warnIn = 85; warnOut = 82; critIn = 95; critOut = 92; return snap.CpuTempValid;
+                case 6: val = snap.GpuTempCelsius; warnIn = 85; warnOut = 82; critIn = 95; critOut = 92; return snap.GpuTempValid;
+                case 7: val = snap.GpuVramPercent; return snap.GpuVramValid;
+                default: return false;
+            }
+        }
+
+        private static bool UpdateAlertStates(RenderState s)
+        {
+            long now = Stopwatch.GetTimestamp();
+            long sustainTicks = 3L * Stopwatch.Frequency; // 持續 3s 進入
+            bool anyAnimating = false;
+            bool themeFlipped = s.AlertColorThemeLight != s.LightTaskbar || !s.AlertStatesInit;
+            s.AlertColorThemeLight = s.LightTaskbar;
+            s.AlertStatesInit = true;
+
+            for (int slot = 0; slot < SlotCount; slot++)
+            {
+                ref var st = ref s.Alerts[slot];
+                int curLevel = st.Level;
+                int wantLevel = 0;
+                if (TryGetSlotMetricReading(s.Snapshot, slot, out double v, out double wIn, out double wOut, out double cIn, out double cOut))
+                {
+                    if (curLevel == 2)
+                        wantLevel = v >= cOut ? 2 : (v >= wOut ? 1 : 0);
+                    else if (curLevel == 1)
+                        wantLevel = v >= cIn ? 2 : (v >= wOut ? 1 : 0);
+                    else
+                        wantLevel = v >= cIn ? 2 : (v >= wIn ? 1 : 0);
+                }
+
+                bool immediateExit = wantLevel < curLevel;
+                if (wantLevel != curLevel)
+                {
+                    if (immediateExit)
+                    {
+                        st.Level = wantLevel;
+                        st.PendingLevel = wantLevel;
+                        st.PendingSinceTicks = 0;
+                        BeginAlertColorLerp(ref st, s.LightTaskbar, wantLevel, now);
+                    }
+                    else
+                    {
+                        if (st.PendingLevel != wantLevel || st.PendingSinceTicks == 0)
+                        {
+                            st.PendingLevel = wantLevel;
+                            st.PendingSinceTicks = now;
+                        }
+                        else if (now - st.PendingSinceTicks >= sustainTicks)
+                        {
+                            st.Level = wantLevel;
+                            st.PendingSinceTicks = 0;
+                            BeginAlertColorLerp(ref st, s.LightTaskbar, wantLevel, now);
+                        }
+                    }
+                }
+                else
+                {
+                    st.PendingLevel = curLevel;
+                    st.PendingSinceTicks = 0;
+                }
+
+                if (themeFlipped)
+                {
+                    var target = AlertColorOf(s.LightTaskbar, st.Level);
+                    st.FromColor = target;
+                    st.CurColor = target;
+                    st.TargetColor = target;
+                    st.Animating = false;
+                }
+                else if (st.Animating)
+                {
+                    double t = Math.Clamp((now - st.AnimStartTicks) * 1000.0 / (Stopwatch.Frequency * 250.0), 0.0, 1.0);
+                    float ft = (float)t;
+                    st.CurColor = new _D3DCOLORVALUE
+                    {
+                        r = st.FromColor.r + (st.TargetColor.r - st.FromColor.r) * ft,
+                        g = st.FromColor.g + (st.TargetColor.g - st.FromColor.g) * ft,
+                        b = st.FromColor.b + (st.TargetColor.b - st.FromColor.b) * ft,
+                        a = st.FromColor.a + (st.TargetColor.a - st.FromColor.a) * ft,
+                    };
+                    if (t >= 1.0)
+                    {
+                        st.CurColor = st.TargetColor;
+                        st.Animating = false;
+                    }
+                    else
+                    {
+                        anyAnimating = true;
+                    }
+                }
+            }
+            return anyAnimating;
+        }
+
+        private static void BeginAlertColorLerp(ref SlotAlertState st, bool light, int newLevel, long now)
+        {
+            st.FromColor = st.CurColor;
+            st.TargetColor = AlertColorOf(light, newLevel);
+            st.AnimStartTicks = now;
+            st.Animating = true;
+        }
+
+        private static void SyncColorAnimTimer(RenderState s, bool anyAnimating)
+        {
+            IntPtr hwnd = s.Owner?.OverlayHwnd ?? IntPtr.Zero;
+            if (hwnd == IntPtr.Zero) return;
+            if (anyAnimating && !s.ColorAnimTimerActive)
+            {
+                WindowInterop.SetTimer(hwnd, (IntPtr)TIMER_ID_COLOR_ANIM, 16, IntPtr.Zero);
+                s.ColorAnimTimerActive = true;
+            }
+            else if (!anyAnimating && s.ColorAnimTimerActive)
+            {
+                WindowInterop.KillTimer(hwnd, (IntPtr)TIMER_ID_COLOR_ANIM);
+                s.ColorAnimTimerActive = false;
+            }
+        }
+
+        private static IComObject<ID2D1Brush> GetSlotValueBrush(RenderState s, int slot)
+        {
+            if (slot < 0 || slot >= SlotCount || s.AlertValueBrush == null) return s.TextBrush;
+            ref var st = ref s.Alerts[slot];
+            if (st.Level == 0 && !st.Animating) return s.TextBrush;
+            var col = st.CurColor;
+            s.AlertValueBrush.As<ID2D1SolidColorBrush>().SetColor(ref col);
+            return s.AlertValueBrush;
+        }
+
+        private static int ComputeDrawStateHash(RenderState s, OverlayLayout layout)
+        {
+            var hc = new HashCode();
+            hc.Add(s.PhysicalWidth);
+            hc.Add(s.PhysicalHeight);
+            hc.Add(s.Dpi);
+            hc.Add(s.LightTaskbar);
+            hc.Add(s.Hovered);
+            hc.Add(s.Selected);
+            hc.Add(s.Owner._showSeparators);
+            hc.Add(s.Owner._compactLayout);
+            hc.Add(_iconLabels);
+            hc.Add(s.Owner._samplingEnabledMask);
+            hc.Add(s.LastBackdropColor);
+            hc.Add(s.Floating);
+            if (s.Floating) hc.Add((int)Math.Round(s.Owner._floatingOpacity * 100f));
+            for (int slot = 0; slot < SlotCount; slot++)
+            {
+                if (!layout.SlotVisible(slot)) continue;
+                if (slot == 4)
+                {
+                    hc.Add(NetRateFormatter.Format(s.Snapshot.NetUpBytesPerSec));
+                    hc.Add(NetRateFormatter.Format(s.Snapshot.NetDownBytesPerSec));
+                }
+                else
+                {
+                    SlotLabelValue(s, slot, out string lbl, out string val);
+                    hc.Add(lbl);
+                    hc.Add(val);
+                    var c = s.Alerts[slot].CurColor;
+                    hc.Add((int)Math.Round(c.r * 255f));
+                    hc.Add((int)Math.Round(c.g * 255f));
+                    hc.Add((int)Math.Round(c.b * 255f));
+                    hc.Add((int)Math.Round(c.a * 255f));
+                }
+            }
+            return hc.ToHashCode();
         }
 
         // Overlay label with the user-override applied and a hard length cap: the stacked cell
@@ -2569,21 +2861,29 @@ namespace FluentMonitor
                 s.D2dDevice = s.D2dFactory.Object.CreateDevice<ID2D1Device>(s.DxgiDevice);
                 s.D2dContext = s.D2dDevice.CreateDeviceContext<ID2D1DeviceContext>(D2D1_DEVICE_CONTEXT_OPTIONS.D2D1_DEVICE_CONTEXT_OPTIONS_NONE);
                 s.D2dContext.Object.SetDpi(dpi, dpi);
+                s.D2dContext.Object.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE.D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                if (s.TextRenderingParams != null)
+                {
+                    try { s.D2dContext.Object.SetTextRenderingParams(s.TextRenderingParams); } catch { }
+                }
                 // The back-buffer wrappers live on the state, NOT in locals: DXGI rejects a
                 // ResizeBuffers while ANY reference to a back buffer is alive, and a DirectN
                 // wrapper only releases on Dispose/finalization (ResizeBackBuffer's remark).
                 s.BackBufferSurface = s.SwapChain.GetBuffer<IDXGISurface>(0);
                 s.BackBufferBitmap = s.D2dContext.CreateBitmapFromDxgiSurface<ID2D1Bitmap1>(s.BackBufferSurface, BitmapProps(dpi));
                 s.D2dContext.SetTarget(s.BackBufferBitmap);
+                s.ForceNextDraw = true;
 
                 // Brushes (varying alpha; colour re-tinted by ApplyTaskbarTheme). LabelBrush is
                 // the dimmed companion of TextBrush: labels recede, values pop. Created
                 // black-on-light; the CALLER re-tints them (ApplyTaskbarTheme) before drawing.
                 s.TextBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 1f });
-                s.LabelBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 0.7f });
-                s.HighlightBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 0.15f });
-                s.HoverBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 0.07f });
-                s.SeparatorBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 0.12f });
+                s.AlertValueBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 1f });
+                s.LabelBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 0.606f });
+                s.IconLabelBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 0.82f });
+                s.HighlightBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 0.08f });
+                s.HoverBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 0.0373f });
+                s.SeparatorBrush = s.D2dContext.CreateSolidColorBrush(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 0.0578f });
                 // 悬浮模式's card fill — the widget's own background. The Win11 taskbar form never
                 // draws it (its surface IS the taskbar); the 经典任务栏(Win10) form draws it as the
                 // opaque backdrop (the 残影 cure — DrawHorizontal). Created black like the rest
@@ -2659,8 +2959,12 @@ namespace FluentMonitor
             s.BackBufferSurface = null;
             s.TextBrush?.Dispose();
             s.TextBrush = null;
+            s.AlertValueBrush?.Dispose();
+            s.AlertValueBrush = null;
             s.LabelBrush?.Dispose();
             s.LabelBrush = null;
+            s.IconLabelBrush?.Dispose();
+            s.IconLabelBrush = null;
             s.HighlightBrush?.Dispose();
             s.HighlightBrush = null;
             s.HoverBrush?.Dispose();
@@ -2694,46 +2998,68 @@ namespace FluentMonitor
         // lands on the full-alpha value first.
         private static void CreateTextFormats(RenderState s, IComObject<IDWriteFactory> dwrite)
         {
-            // Stacked-group rows are "label … value": label flush-LEFT, value flush-RIGHT, so
-            // every value lines up on the group's right edge (one right-aligned numeric column,
-            // easy to scan across rows) and every label on its left.
-            var labelFormat = dwrite.CreateTextFormat("Segoe UI", S(13f));
-            labelFormat.Object.SetTextAlignment(DWRITE_TEXT_ALIGNMENT.DWRITE_TEXT_ALIGNMENT_LEADING);
-            labelFormat.Object.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT.DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            labelFormat.Object.SetWordWrapping(DWRITE_WORD_WRAPPING.DWRITE_WORD_WRAPPING_NO_WRAP);
-            var valueFormat = dwrite.CreateTextFormat("Segoe UI", S(13f));
-            valueFormat.Object.SetTextAlignment(DWRITE_TEXT_ALIGNMENT.DWRITE_TEXT_ALIGNMENT_TRAILING);
-            valueFormat.Object.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT.DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            valueFormat.Object.SetWordWrapping(DWRITE_WORD_WRAPPING.DWRITE_WORD_WRAPPING_NO_WRAP);
+            string family = !s.Classical ? "Segoe UI Variable Text" : "Segoe UI";
+            float valSz = s.Floating ? S(12f) : 12f;
+            float lblSz = s.Floating ? S(12f) : 12f;
+            float stripLblSz = s.Floating ? S(11f) : 11f;
 
-            // Net column's ↑/↓ rates flush-RIGHT to line up on the column's right edge,
-            // matching the stacked groups' right-aligned numeric column.
-            var netFormat = dwrite.CreateTextFormat("Segoe UI", S(13f));
-            netFormat.Object.SetTextAlignment(DWRITE_TEXT_ALIGNMENT.DWRITE_TEXT_ALIGNMENT_TRAILING);
-            netFormat.Object.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT.DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            netFormat.Object.SetWordWrapping(DWRITE_WORD_WRAPPING.DWRITE_WORD_WRAPPING_NO_WRAP);
-            // The VERTICAL two-line form's pair (a side taskbar's strips are ~46 DIP wide —
-            // StripTwoLineMinW): label and value both CENTRED across the strip, the label
-            // a size smaller and dimmed (LabelBrush) so the value stays the headline. A
-            // side taskbar is the only place these are used.
-            var stripLabelFormat = dwrite.CreateTextFormat("Segoe UI", S(11f));
-            stripLabelFormat.Object.SetTextAlignment(DWRITE_TEXT_ALIGNMENT.DWRITE_TEXT_ALIGNMENT_CENTER);
-            stripLabelFormat.Object.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT.DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            stripLabelFormat.Object.SetWordWrapping(DWRITE_WORD_WRAPPING.DWRITE_WORD_WRAPPING_NO_WRAP);
-            var stripValueFormat = dwrite.CreateTextFormat("Segoe UI", S(13f));
-            stripValueFormat.Object.SetTextAlignment(DWRITE_TEXT_ALIGNMENT.DWRITE_TEXT_ALIGNMENT_CENTER);
-            stripValueFormat.Object.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT.DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            stripValueFormat.Object.SetWordWrapping(DWRITE_WORD_WRAPPING.DWRITE_WORD_WRAPPING_NO_WRAP);
-            // Device-INDEPENDENT (they come from the DWrite factory, not the D3D device):
-            // kept across a device loss — RecoverDevice only rebuilds the pipeline, never the
-            // text formats.
-            s.LabelFormat = labelFormat;
-            s.ValueFormat = valueFormat;
-            s.NetFormat = netFormat;
-            s.StripLabelFormat = stripLabelFormat;
-            s.StripValueFormat = stripValueFormat;
-            // The measured column widths hang off these formats (their size IS the font scale),
-            // so new formats invalidate the text-width cache and the per-slot needs.
+            // 啟用 OpenType tnum 等寬數字特性與 NATURAL_SYMMETRIC 渲染參數
+            if (s.TabularTypography == null)
+            {
+                try
+                {
+                    dwrite.Object.CreateTypography(out IDWriteTypography typo).ThrowOnError();
+                    typo.AddFontFeature(new DWRITE_FONT_FEATURE
+                    {
+                        nameTag = DWRITE_FONT_FEATURE_TAG.DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                        parameter = 1,
+                    }).ThrowOnError();
+                    s.TabularTypography = typo;
+                }
+                catch { }
+            }
+            if (s.TextRenderingParams == null)
+            {
+                try
+                {
+                    dwrite.Object.CreateRenderingParams(out IDWriteRenderingParams defP).ThrowOnError();
+                    try
+                    {
+                        dwrite.Object.CreateCustomRenderingParams(
+                            defP.GetGamma(), defP.GetEnhancedContrast(), 0f,
+                            DWRITE_PIXEL_GEOMETRY.DWRITE_PIXEL_GEOMETRY_FLAT,
+                            DWRITE_RENDERING_MODE.DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                            out IDWriteRenderingParams customP).ThrowOnError();
+                        s.TextRenderingParams = customP;
+                    }
+                    finally { ReleaseRcw(defP); }
+                }
+                catch { }
+            }
+
+            IComObject<IDWriteTextFormat> MakeFmt(string fam, float sz, DWRITE_FONT_WEIGHT weight, DWRITE_TEXT_ALIGNMENT align)
+            {
+                dwrite.Object.CreateTextFormat(
+                    fam, null, weight,
+                    DWRITE_FONT_STYLE.DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH.DWRITE_FONT_STRETCH_NORMAL,
+                    sz, "", out IDWriteTextFormat raw).ThrowOnError();
+                var f = new ComObject<IDWriteTextFormat>(raw);
+                raw.SetTextAlignment(align);
+                raw.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT.DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                raw.SetWordWrapping(DWRITE_WORD_WRAPPING.DWRITE_WORD_WRAPPING_NO_WRAP);
+                return f;
+            }
+
+            string iconFamily = !s.Classical ? "Segoe Fluent Icons" : "Segoe MDL2 Assets";
+            s.LabelFormat = MakeFmt(family, lblSz, DWRITE_FONT_WEIGHT.DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT.DWRITE_TEXT_ALIGNMENT_LEADING);
+            s.IconLabelFormat = MakeFmt(iconFamily, lblSz + 1f, DWRITE_FONT_WEIGHT.DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT.DWRITE_TEXT_ALIGNMENT_LEADING);
+            s.ValueFormat = MakeFmt(family, valSz, DWRITE_FONT_WEIGHT.DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT.DWRITE_TEXT_ALIGNMENT_TRAILING);
+            s.NetFormat = MakeFmt(family, valSz, DWRITE_FONT_WEIGHT.DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT.DWRITE_TEXT_ALIGNMENT_TRAILING);
+            s.StripLabelFormat = MakeFmt(family, stripLblSz, DWRITE_FONT_WEIGHT.DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT.DWRITE_TEXT_ALIGNMENT_CENTER);
+            s.StripIconLabelFormat = MakeFmt(iconFamily, stripLblSz + 1f, DWRITE_FONT_WEIGHT.DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT.DWRITE_TEXT_ALIGNMENT_CENTER);
+            s.StripValueFormat = MakeFmt(family, valSz, DWRITE_FONT_WEIGHT.DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT.DWRITE_TEXT_ALIGNMENT_CENTER);
+            s.ForceNextDraw = true;
             InvalidateColumnMetrics();
         }
 
@@ -2745,9 +3071,11 @@ namespace FluentMonitor
         {
             if (s.DWriteFactory == null) return;   // pipeline not built yet — Start creates them
             ReleaseCom(ref s.StripValueFormat);
+            ReleaseCom(ref s.StripIconLabelFormat);
             ReleaseCom(ref s.StripLabelFormat);
             ReleaseCom(ref s.NetFormat);
             ReleaseCom(ref s.ValueFormat);
+            ReleaseCom(ref s.IconLabelFormat);
             ReleaseCom(ref s.LabelFormat);
             CreateTextFormats(s, s.DWriteFactory);
         }
@@ -2755,10 +3083,16 @@ namespace FluentMonitor
         private static void ReleaseTextResources(RenderState s)
         {
             ReleaseCom(ref s.StripValueFormat);
+            ReleaseCom(ref s.StripIconLabelFormat);
             ReleaseCom(ref s.StripLabelFormat);
             ReleaseCom(ref s.NetFormat);
             ReleaseCom(ref s.ValueFormat);
+            ReleaseCom(ref s.IconLabelFormat);
             ReleaseCom(ref s.LabelFormat);
+            ReleaseRcw(s.TabularTypography);
+            s.TabularTypography = null;
+            ReleaseRcw(s.TextRenderingParams);
+            s.TextRenderingParams = null;
             ReleaseCom(ref s.DWriteFactory);
         }
 
@@ -2845,6 +3179,7 @@ namespace FluentMonitor
                 s.BackBufferSurface = s.SwapChain.GetBuffer<IDXGISurface>(0);
                 s.BackBufferBitmap = s.D2dContext.CreateBitmapFromDxgiSurface<ID2D1Bitmap1>(s.BackBufferSurface, BitmapProps(dpi));
                 s.D2dContext.SetTarget(s.BackBufferBitmap);
+                s.ForceNextDraw = true;
             }
             catch (Exception) when (DeviceGone(s))
             {
@@ -2984,32 +3319,86 @@ namespace FluentMonitor
         // which is the only anchor the Win11 family has there — the classical one carves
         // its slot out of the task-buttons band instead (ClassicalReposition).
         // --------------------------------------------------------------------
-        private static (int screen, int relative) CalcPosition(IntPtr taskbar, WindowInterop.RECT taskbarRect, int taskbarWidth, int windowWidth, uint dpi, bool onLeft, bool snapToStart)
+        private static (int screen, int relative) CalcPosition(IntPtr taskbar, WindowInterop.RECT taskbarRect, int taskbarWidth, int windowWidth, uint dpi, TaskbarAnchorZone zone, int reserveLeftDip = 0, int reserveRightDip = 0, int offsetDip = 0)
         {
             int taskbarLeft = taskbarRect.left;
             int spacing = DpiScaleInt(2, dpi);
+            int reserveLeftPx = reserveLeftDip > 0 ? DpiScaleInt(reserveLeftDip, dpi) : 0;
+            int reserveRightPx = reserveRightDip > 0 ? DpiScaleInt(reserveRightDip, dpi) : 0;
+            int offsetPx = offsetDip != 0 ? DpiScaleInt(offsetDip, dpi) : 0;
+            bool centered = IsTaskbarCenterAligned();
 
-            if (onLeft && IsTaskbarCenterAligned())
+            if (zone == TaskbarAnchorZone.RightOfStart)
+            {
+                // 直接緊貼 Start 按鈕右緣（由 FluentMonitor.TaskbarTap.dll 原生推開 App 圖示）
+                IntPtr start = FindClassChild(taskbar, "Start");
+                if (start != IntPtr.Zero && TryGetWindowRectGuarded(start, 300, out var startRect) && startRect.right > startRect.left)
+                {
+                    int startW = startRect.right - startRect.left;
+                    int startH = Math.Max(32, startRect.bottom - startRect.top);
+                    int effectiveRight = startW > startH + 12 ? (startRect.left + startH) : startRect.right;
+                    int startRightRel = effectiveRight - taskbarLeft + DpiScaleInt(4, dpi);
+                    int xrel = startRightRel + reserveLeftPx + offsetPx;
+                    int maxRight = taskbarWidth - DpiScaleInt(88, dpi);
+                    IntPtr trayRight = WindowInterop.FindWindowExW(taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
+                    if (trayRight != IntPtr.Zero && TryGetWindowRectGuarded(trayRight, 300, out var tr))
+                        maxRight = tr.left - taskbarLeft - spacing;
+                    xrel = Math.Max(0, Math.Min(xrel, Math.Max(0, maxRight - windowWidth)));
+                    if (xrel + windowWidth <= taskbarWidth)
+                        return (taskbarLeft + xrel, xrel);
+                }
+            }
+            else if (TaskbarLayoutCoordinator.IsLeftWing(zone) && centered)
             {
                 int xrel = -1;
-                if (snapToStart)
+                if (zone == TaskbarAnchorZone.LeftOfStart)
                 {
                     // Snap just left of the Start button — follows the centred icon
                     // group as icons come and go (tracked by the per-tick poll).
                     IntPtr start = FindClassChild(taskbar, "Start");
                     if (start != IntPtr.Zero && TryGetWindowRectGuarded(start, 300, out var startRect))
-                        xrel = startRect.left - taskbarLeft - windowWidth - spacing;
+                        xrel = startRect.left - taskbarLeft - windowWidth - spacing - reserveRightPx + offsetPx;
                 }
                 else
                 {
                     // Far-left corner; reserve 160px for the Widgets button when it is
                     // shown (TrafficMonitor's taskbar_left_space_win11), else we'd
                     // render underneath it.
-                    xrel = spacing + (IsWidgetsButtonShown() ? WidgetsReserve(dpi) : 0);
+                    xrel = spacing + (IsWidgetsButtonShown() ? WidgetsReserve(dpi) : 0) + reserveLeftPx + offsetPx;
                 }
                 // Start not found / no room on the left → fall through to the right side.
                 if (xrel >= 0 && xrel + windowWidth <= taskbarWidth)
                     return (taskbarLeft + xrel, xrel);
+            }
+            else if (zone == TaskbarAnchorZone.RightOfIcons && centered)
+            {
+                // 優先實測 ReBarWindow32（所有 App 圖示真實右緣），無則回退對稱計算
+                int iconsRightRel = -1;
+                IntPtr rebar = FindClassChild(taskbar, "ReBarWindow32");
+                if (rebar != IntPtr.Zero && TryGetWindowRectGuarded(rebar, 300, out var rebarRect) && rebarRect.right > rebarRect.left)
+                {
+                    iconsRightRel = rebarRect.right - taskbarLeft + DpiScaleInt(6, dpi);
+                }
+                else
+                {
+                    IntPtr start = FindClassChild(taskbar, "Start");
+                    if (start != IntPtr.Zero && TryGetWindowRectGuarded(start, 300, out var startRect))
+                    {
+                        int startLeftRel = startRect.left - taskbarLeft;
+                        iconsRightRel = Math.Max(taskbarWidth / 2, taskbarWidth - startLeftRel) + DpiScaleInt(8, dpi);
+                    }
+                }
+                if (iconsRightRel > 0)
+                {
+                    int xrel = iconsRightRel + reserveLeftPx + offsetPx;
+                    int maxRight = taskbarWidth - DpiScaleInt(88, dpi);
+                    IntPtr trayRight = WindowInterop.FindWindowExW(taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
+                    if (trayRight != IntPtr.Zero && TryGetWindowRectGuarded(trayRight, 300, out var tr))
+                        maxRight = tr.left - taskbarLeft - spacing;
+                    xrel = Math.Max(0, Math.Min(xrel, Math.Max(0, maxRight - windowWidth)));
+                    if (xrel + windowWidth <= taskbarWidth)
+                        return (taskbarLeft + xrel, xrel);
+                }
             }
             // Fall-through: the caller asked for the right side, the taskbar is
             // left-aligned, or the left request could not be honoured (Start missing / no
@@ -3022,14 +3411,14 @@ namespace FluentMonitor
             IntPtr tray = WindowInterop.FindWindowExW(taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
             if (tray != IntPtr.Zero && TryGetWindowRectGuarded(tray, 300, out var trayRect))
             {
-                xs = trayRect.left - windowWidth - spacing;
-                xr = trayRect.left - taskbarLeft - windowWidth - spacing;
+                xs = trayRect.left - windowWidth - spacing - reserveRightPx + offsetPx;
+                xr = trayRect.left - taskbarLeft - windowWidth - spacing - reserveRightPx + offsetPx;
             }
             else
             {
                 int fallback = DpiScaleInt(88, dpi);
-                xs = taskbarRect.right - windowWidth - fallback;
-                xr = taskbarWidth - windowWidth - fallback;
+                xs = taskbarRect.right - windowWidth - fallback - reserveRightPx + offsetPx;
+                xr = taskbarWidth - windowWidth - fallback - reserveRightPx + offsetPx;
             }
             // TrafficMonitor's avoid_overlap_with_widgets: on a LEFT-aligned Win11 taskbar
             // with the Widgets button shown the icon group lays out from the far left, so the
@@ -3258,49 +3647,23 @@ namespace FluentMonitor
         // 1 = light taskbar, 0 = dark, absent = dark (Win10's default; Win11 always writes
         // it). Read at startup and on the 1s tick, same sub-millisecond pattern as the
         // Explorer anchors above; accent-coloured/high-contrast taskbars are out of scope.
-        private static bool IsTaskbarLightThemed()
-        {
-            try
-            {
-                object v = Microsoft.Win32.Registry.GetValue(
-                    @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-                    "SystemUsesLightTheme", 0);
-                return v is int i && i != 0;
-            }
-            catch { return false; }
-        }
+        private static bool IsTaskbarLightThemed() => TaskbarLayoutCoordinator.IsTaskbarLightSurface();
 
-        // Black text on a light taskbar, white on a dark one; the alphas are fixed so
-        // selection/hover/separators keep their relative subtlety on either background.
+        // Fluent 2 全域 Token：嚴格依工作列底色（含 ColorPrevalence=1 Accent 亮度）上色
         private static void ApplyTaskbarTheme(RenderState s, bool light)
         {
             s.LightTaskbar = light;
+            s.ForceNextDraw = true;
             float c = light ? 0f : 1f;
-            // 悬浮模式's 透明度: BACKGROUND-only. The card's alpha IS k (100% = a fully
-            // opaque card; the see-through tint look sits at 80%) and its outline scales
-            // with it; the TEXT and the interaction chrome — labels, hover/selection
-            // fills, separators — keep their FIXED alphas below, per the user's rule
-            // 文字不要有透明度: the numbers stay fully legible at every opacity, and hover
-            // feedback that faded with the card would vanish exactly when the widget is
-            // subtle. k = 1 in the taskbar forms, which must stay matched to the opaque
-            // taskbar surface. Read from the owner field here (not a parameter) so every
-            // call site — Start, the live update message, the tick's theme flip, device
-            // recovery — picks the current value for free.
             float k = s.Floating ? s.Owner._floatingOpacity : 1f;
-            SetBrushColor(s.TextBrush, c, 1f);
-            SetBrushColor(s.LabelBrush, c, 0.7f);
-            SetBrushColor(s.HighlightBrush, c, 0.15f);
-            SetBrushColor(s.HoverBrush, c, 0.07f);
-            SetBrushColor(s.SeparatorBrush, c, 0.12f);
-            // The card tint — the detail popup's material TINT RGB (0xF3F3F3 light /
-            // 0x202020 dark, the shared constants), alpha = k itself (see above). It is the
-            // 悬浮模式 card fill AND the 经典任务栏 form's opaque backdrop (the 残影 cure —
-            // DrawHorizontal/DrawVertical). On the Win11 taskbar form it stays unused.
-            // CardAlpha remains the POPUP's.
+            SetBrushColor(s.TextBrush, c, light ? 0.894f : 1.0f);
+            SetBrushColor(s.LabelBrush, c, light ? 0.606f : 0.786f);
+            if (s.IconLabelBrush != null) SetBrushColor(s.IconLabelBrush, c, light ? 0.82f : 0.90f);
+            SetBrushColor(s.HighlightBrush, c, light ? 0.08f : 0.11f);
+            SetBrushColor(s.HoverBrush, c, light ? 0.0373f : 0.0605f);
+            SetBrushColor(s.SeparatorBrush, c, light ? 0.0578f : 0.0837f);
             SetBrushColor(s.CardBrush, light ? WindowBackdropInterop.CardRgbLight : WindowBackdropInterop.CardRgbDark,
                 k);
-            // Its outline: the colour DWM's window border used to paint (a dark line over the
-            // light tint, a light one over the dark tint), faint enough to read as an edge.
             SetBrushColor(s.CardBorderBrush, c,
                 (light ? WindowBackdropInterop.CardBorderAlphaLight : WindowBackdropInterop.CardBorderAlphaDark) * k);
         }
@@ -4046,7 +4409,7 @@ namespace FluentMonitor
 
             int taskbarWidth = taskbarRect.right - taskbarRect.left;
             var (_, xRel) = CalcPosition(s.TaskbarHwnd, taskbarRect, taskbarWidth, s.PhysicalWidth, s.Dpi,
-                s.Owner._onLeft, s.Owner._snapToStart);
+                s.Owner._monitorZone, s.Owner._mediaReserveLeftDip, s.Owner._mediaReserveRightDip, s.Owner._mediaOffsetDip);
             s.Owner.PublishLayout(false, 0f);
             // The anchor may be unchanged while the band height changes. Skipping on X/Y alone
             // resizes only the back buffer and leaves the startup-height HWND clipped.
@@ -5300,6 +5663,12 @@ namespace FluentMonitor
 
                 case WindowInterop.WM_TIMER:
                 {
+                    if (wParam == (IntPtr)TIMER_ID_COLOR_ANIM)
+                    {
+                        var cs = StateOf(hwnd);
+                        if (cs != null) Draw(cs);
+                        return IntPtr.Zero;
+                    }
                     // 贴边隐藏's slide step (armed only while a slide is in flight —
                     // StartFloatSlide / StepFloatSlide).
                     if (wParam == (IntPtr)TIMER_ID_FLOAT_SLIDE)
@@ -5510,6 +5879,7 @@ namespace FluentMonitor
             WindowInterop.KillTimer(hwnd, (IntPtr)TIMER_ID);
             WindowInterop.KillTimer(hwnd, (IntPtr)TIMER_ID_POS);
             WindowInterop.KillTimer(hwnd, (IntPtr)TIMER_ID_FLOAT_SLIDE);
+            WindowInterop.KillTimer(hwnd, (IntPtr)TIMER_ID_COLOR_ANIM);
             IntPtr ptr = WindowInterop.GetWindowLongPtr(hwnd, WindowInterop.GWLP_USERDATA);
             if (ptr != IntPtr.Zero)
             {
@@ -5680,6 +6050,18 @@ namespace FluentMonitor
             return -1;
         }
 
+        private struct SlotAlertState
+        {
+            public int Level; // 0=Normal, 1=Warning, 2=Critical
+            public int PendingLevel;
+            public long PendingSinceTicks;
+            public _D3DCOLORVALUE FromColor;
+            public _D3DCOLORVALUE CurColor;
+            public _D3DCOLORVALUE TargetColor;
+            public long AnimStartTicks;
+            public bool Animating;
+        }
+
         /// <summary>Holds the DirectX resources and mutable UI state for one window.</summary>
         private sealed class RenderState
         {
@@ -5706,13 +6088,25 @@ namespace FluentMonitor
             // DirectWrite factory + formats: kept alive for the whole HWND lifetime, not just
             // the Start() stack. Device-loss recovery keeps them; final teardown releases them.
             public IComObject<IDWriteFactory> DWriteFactory;
+            public IDWriteTypography TabularTypography;
+            public IDWriteRenderingParams TextRenderingParams;
             public IComObject<IDWriteTextFormat> LabelFormat;
+            public IComObject<IDWriteTextFormat> IconLabelFormat;
             public IComObject<IDWriteTextFormat> ValueFormat;
             public IComObject<IDWriteTextFormat> NetFormat;   // flush-right (TRAILING), for the net rates
             public IComObject<IDWriteTextFormat> StripLabelFormat;   // vertical two-line form: 11px, CENTRED
-            public IComObject<IDWriteTextFormat> StripValueFormat;   // vertical two-line form: 13px, CENTRED
+            public IComObject<IDWriteTextFormat> StripIconLabelFormat;
+            public IComObject<IDWriteTextFormat> StripValueFormat;   // vertical two-line form: 12px, CENTRED
             public IComObject<ID2D1Brush> TextBrush;
+            public IComObject<ID2D1Brush> AlertValueBrush;
             public IComObject<ID2D1Brush> LabelBrush;   // dimmed TextBrush for metric labels / ↑↓
+            public IComObject<ID2D1Brush> IconLabelBrush; // brighter companion for 13px Fluent icon labels
+            public readonly SlotAlertState[] Alerts = new SlotAlertState[SlotCount];
+            public bool AlertStatesInit;
+            public bool AlertColorThemeLight;
+            public bool ColorAnimTimerActive;
+            public int LastDrawHash;
+            public bool ForceNextDraw = true;
             public IComObject<ID2D1Brush> HighlightBrush;
             public IComObject<ID2D1Brush> HoverBrush;
             public IComObject<ID2D1Brush> SeparatorBrush;

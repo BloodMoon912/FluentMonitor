@@ -84,6 +84,19 @@ namespace FluentMonitor
         public bool? OverlaySnapToStart { get; set; }
 
         /// <summary>
+        /// 系統監控獨立停靠區域（settings.yaml <c>monitorZone</c>）：支援四區（含中央圖示群組右側
+        /// <see cref="TaskbarAnchorZone.RightOfIcons"/>）。null = 由舊欄位 <see cref="OverlayOnLeft"/> /
+        /// <see cref="OverlaySnapToStart"/> 向下相容推導。
+        /// </summary>
+        public TaskbarAnchorZone? MonitorZone { get; set; }
+
+        /// <summary>
+        /// 工作列監控圖示化精簡標籤（settings.yaml <c>iconLabels</c>）：true = 以 Fluent 小圖示取代
+        /// CPU/RAM/GPU/磁碟/VRAM 文字標籤，縮減監控寬度約 30–35%，讓音樂與歌詞成為視覺中心；null/false = 文字標籤。
+        /// </summary>
+        public bool? IconLabels { get; set; }
+
+        /// <summary>
         /// CPU 温度 (设置 → 采样项目 → CPU → 温度, yaml <c>cpuTemperatureEnabled</c>):
         /// null = on. Off forbids the on-demand sensor pack from ever loading. On does NOT
         /// cost anything at idle — the pack only opens when a consumer (the CPU detail
@@ -396,6 +409,66 @@ namespace FluentMonitor
         /// its HttpClient immediately (zero resident overhead).
         /// </summary>
         public bool? AutoCheckUpdates { get; set; }
+
+        /// <summary>舊版媒體擺放設定（僅保留作 settings.yaml 向下相容遷移）。</summary>
+        public MediaPlacementMode? MediaPlacement { get; set; }
+
+        /// <summary>是否啟用工作列媒體播放器（settings.yaml <c>mediaBarEnabled</c>）：null = 開啟。</summary>
+        public bool? MediaBarEnabled { get; set; }
+
+        /// <summary>工作列媒體播放器獨立停靠區域（settings.yaml <c>mediaZone</c>）：null = 工作列最左側（LeftEdge）。</summary>
+        public TaskbarAnchorZone? MediaZone { get; set; }
+
+        /// <summary>工作列同步歌詞獨立停靠區域（settings.yaml <c>lyricsZone</c>）：null = 工作列最左側（LeftEdge）。</summary>
+        public TaskbarAnchorZone? LyricsZone { get; set; }
+
+        /// <summary>媒體區播放按鈕顯示方式（settings.yaml <c>mediaControlsMode</c>）：null = 懸停顯示（OnHover）。</summary>
+        public MediaControlsDisplayMode? MediaControlsMode { get; set; }
+
+        /// <summary>媒體區固定寬度 DIP（settings.yaml <c>mediaBarWidth</c>）：null = 210（懸停）或 272（常駐），範圍 160..340。</summary>
+        public int? MediaBarWidth { get; set; }
+
+        /// <summary>媒體區歌名／歌手超寬水平捲動模式（settings.yaml <c>mediaTitleScrollMode</c>）：null = 無縫循環捲動（Loop）。</summary>
+        public LyricsScrollMode? MediaTitleScrollMode { get; set; }
+
+        /// <summary>是否啟用工作列智慧防碰撞（settings.yaml <c>taskbarAntiCollision</c>）：null = 開啟，空間不足時優先平滑收窄歌詞防壓置中圖示。</summary>
+        public bool? TaskbarAntiCollision { get; set; }
+
+        /// <summary>系統監控水平微調偏移 DIP（settings.yaml <c>monitorOffsetPx</c>）：-200..200。</summary>
+        public int? MonitorOffsetPx { get; set; }
+
+        /// <summary>媒體播放器水平微調偏移 DIP（settings.yaml <c>mediaOffsetPx</c>）：-200..200。</summary>
+        public int? MediaOffsetPx { get; set; }
+
+        /// <summary>同步歌詞水平微調偏移 DIP（settings.yaml <c>lyricsOffsetPx</c>）：-200..200。</summary>
+        public int? LyricsOffsetPx { get; set; }
+
+        /// <summary>工作列佈局結構版本（settings.yaml <c>layoutSchemaVersion</c>）：用於首次升級自動套用左右平衡推薦預設。</summary>
+        public int? LayoutSchemaVersion { get; set; }
+
+        /// <summary>是否顯示工作列即時歌詞（settings.yaml <c>mediaLyricsEnabled</c>）：null = 開啟。</summary>
+        public bool? MediaLyricsEnabled { get; set; }
+
+        /// <summary>歌詞槽位固定寬度 px（settings.yaml <c>mediaLyricsWidth</c>）：null = 240；鎖定寬度以根源消除工作列跳動。</summary>
+        public int? MediaLyricsWidth { get; set; }
+
+        /// <summary>歌詞超寬水平捲動模式（settings.yaml <c>mediaLyricsScrollMode</c>）：null = 無縫循環捲動（Loop）。</summary>
+        public LyricsScrollMode? MediaLyricsScrollMode { get; set; }
+
+        /// <summary>本機 FLAC/MP3 內嵌歌詞根目錄（settings.yaml <c>mediaLocalLyricsDir</c>）：MusicBee 連線時優先直接讀取檔案路徑，SMTC 時以此目錄後備。</summary>
+        public string MediaLocalLyricsDir { get; set; }
+
+        /// <summary>本機找不到歌詞時是否查詢 LRCLIB（settings.yaml <c>mediaLyricsOnline</c>）：null = 開啟。</summary>
+        public bool? MediaLyricsOnline { get; set; }
+
+        /// <summary>歌詞時間軸微調 ms（settings.yaml <c>mediaLyricsOffsetMs</c>）：正值提前、負值延後。</summary>
+        public int? MediaLyricsOffsetMs { get; set; }
+
+        /// <summary>同區工作列區塊由左至右順序（settings.yaml <c>mediaLayoutOrder</c>）：由 "monitor"、"media"、"lyrics" 組成，null = ["media", "lyrics", "monitor"]。</summary>
+        public List<string> MediaLayoutOrder { get; set; }
+
+        /// <summary>工作列是否以雙行精湊呈現雙語翻譯歌詞（settings.yaml <c>mediaLyricsBilingual</c>）：null = 開啟。</summary>
+        public bool? MediaLyricsBilingual { get; set; }
 
         public static string FilePath { get; } =
             Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.yaml");

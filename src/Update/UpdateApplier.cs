@@ -46,6 +46,7 @@ namespace FluentMonitor
             "build-info.txt",
             "logs",
             "history",
+            "cache",
         };
 
         internal static string StagingRootBase =>

@@ -1731,3 +1731,30 @@ dotnet publish FluentMonitor.csproj -c Release -r win-x64 --self-contained false
 2. **强制校验与 Zip Slip 防护**：只接受 `https://` 且主机属于 `github.com` / `*.githubusercontent.com` 的发布资源；必须同时具备 `.zip` 与 `.zip.sha256` 才允许自动更新，下载后校验整包 SHA-256、安全解压（拒绝路径穿越）、并二次核对包内 `FluentMonitor.exe.sha256`（若存在）。
 3. **自复制交接早于一切初始化**：从暂存目录拉起新版 `FluentMonitor.exe --apply-update --pid … --source … --target … --cleanup …` 后，旧实例调用 `Shutdown()` 优雅退出（卸载 SRUM、flush 历史、释放互斥体与日志句柄）。`App` 静态构造与 `OnStartup` 最顶部优先截获 `--apply-update`，**绕过** `Logger.Init()`（避免在暂存目录建 `logs/`）、提权门与单实例互斥体；等旧进程退出后以可回滚复制覆盖目标目录，并**严格跳过** `settings.yaml*`、`logs/`、`history/` 等运行期用户数据。更新后启动的新实例自动继承管理员权限（无二次 UAC），并在后台通过 `--cleanup-update` 仅清理 `%TEMP%\FluentMonitor-Update\` 下的对应子目录。
 
+## 74. Costura.Fody 5.7.0 在 .NET 8 下的並發雙重載入競態（`DirectN` 必須先於 STA 預載）
+
+**適用**：`src/App.xaml.cs`（`StartTaskbar` → `PreloadDirectN`）。
+
+`Costura.Fody 5.7.0` 內嵌的 `ILTemplate.ResolveAssembly` 在 `Common.ReadExistingAssembly` → `Common.ReadFromEmbeddedResources` → `Assembly.Load(byte[])` 之間**無鎖**。2026-12-21 實測：當 `TaskbarWindow` 與 `MediaTaskbarWindow` 兩條 STA 執行緒（或多螢幕 N 條 `TaskbarWindow` STA）在 1ms 內同時首次觸碰 `DirectN`（5.4 MB 解壓約數十 ms），兩邊各自呼叫 `Assembly.Load(byte[])`，在 .NET 8 下會於同一 AppDomain 載入**兩份獨立的 `DirectN` 實例**，導致後續任何跨型別簽章永久拋出 `MissingFieldException`（`D2D1_ROUNDED_RECT.rect`）或 `MissingMethodException`（`DWriteFunctions.DWriteCreateFactory`、`ID2D1DeviceContextExtensions.SetTarget`），覆蓋層完全無法顯示且 watchdog 重啟後仍重現。
+
+- **規則**：不要在 `AssemblyResolve` 內加全域粗鎖（會與 CLR loader lock 形成鎖序反轉死鎖）；改在 `App.StartTaskbar()` 啟動任何覆蓋層 STA 前，於主執行緒單線程呼叫 `[MethodImpl(NoInlining)] PreloadDirectN()` 觸碰 `typeof(DirectN.D2D1_ROUNDED_RECT).Assembly`，確保所有背景 STA 命中 `ReadExistingAssembly` 共用單一實例且零額外常駐記憶體。
+
+## 75. Win11「開始按鈕右側」原生讓位：XAML Diagnostics TAP（`FluentMonitor.TaskbarTap.dll`）與 Windhawk 共存鐵律
+
+**適用**：`tools/TaskbarTap/TaskbarTap.cpp`、`src/UI/TaskbarSpacerClient.cs`、`src/UI/TaskbarLayoutCoordinator.cs`、`src/App.xaml.cs`。
+
+Win11 置中工作列在「開始按鈕右側」並無獨立 Win32 預留槽，覆蓋系統搜尋方塊既醜又受 `UCPD.sys` 限制。改採微軟官方 XAML Diagnostics API（`Windows.UI.Xaml.dll!InitializeXamlDiagnosticsEx` + `IVisualTreeService3` + `IVisualTreeServiceCallback2`）於 `explorer.exe` 內精準設定主工作列 `StartButton.Margin.Right`（零 Windhawk 依賴、零 PDB 下載，實測 Win11 26H2 build `26300` 上 `Start` 與 `ReBarWindow32` 對稱展開精確到 1 px，退出或斷線即時歸零還原）。
+
+2026-12-21 實機排查＋對照 `TranslucentTB`（`ExplorerTAP` commit `b8716c1`）與 `ramensoftware/windhawk-mods`（`windows-11-taskbar-styler` / `taskbar-icon-separators` / `taskbar-margin`）確認的硬規則：
+
+1. **絕對不得持鎖呼叫外部 COM／WinRT**：`AdviseVisualTreeChange` 會在同執行緒同步重入 `OnVisualTreeChange`；若 `SetSite` 持非遞迴 `std::mutex` 呼叫它，MSVC STL 立刻拋 `std::system_error`（`0xe06d7363`）穿透 COM 邊界導致 `explorer.exe` 秒崩並陷入重啟閃爍迴圈。所有 COM 方法必須全程 `try/catch (...)`，且在解鎖後才派發任何 COM 呼叫。
+2. **`AdviseVisualTreeChange` 必須由獨立背景執行緒在 `SetSite` 返回後呼叫，且 watcher 為 non-agile `IVisualTreeServiceCallback2`**：在 `SetSite` 內同步呼叫 `IVisualTreeService::AdviseVisualTreeChange` 只會收到 6 個空殼節點（`PopupRoot`/`FullWindowMediaRoot`/`RootScrollViewer`），永遠收不到 `DesktopWindowXamlSource` 與 `Taskbar.TaskbarFrame`。實作 `IVisualTreeServiceCallback2` 並在獨立 `std::thread` 呼叫 `IVisualTreeService3::AdviseVisualTreeChange` 後立刻收到全部 600+ 工作列節點，且必須以 `SysFreeString` 釋放回呼內 4 個 BSTR。
+3. **每次呼叫 `InitializeXamlDiagnosticsEx` 必須開啟全新執行緒**：`Windows.UI.Xaml.dll` 每個呼叫執行緒只允許初始化一次 XAML Diagnostics（同執行緒重複呼叫不同 `VisualDiagConnection<N>` 會靜默無效）；掃描 `VisualDiagConnection1..64`（跳過 `0x80070490`）並先確認 `Shell_TrayWnd` 已有 `DesktopWindowContentBridge` 子窗。
+4. **取得 `StartButton` 後 1.2s 自動 `UnadviseVisualTreeChange`**：避免 `Windows.UI.Xaml.dll` 持續掛著無鎖的全域 `CompVisualDiag` 與洩漏診斷 handle；僅改寫 `Margin.Right`、完整保留 `Left`/`Top`/`Bottom`；若後續 DPI／主題重建工作列導致 `XamlRoot` 失效，自動驅逐舊節點並重新探測。
+5. **Windhawk 共存與影子複本**：
+   - 不佔用 XAML Diagnostics 的 Windhawk 模組（`taskbar-clock-customization`、`taskbar-icon-separators`、`taskbar-margin`、`dark-menus` 等）完全相容共存（實機雙模組同開已驗證）。
+   - 掛載前掃描 `explorer.exe` 模組清單，若偵測到互斥佔用唯一 XAML Diagnostics 通道的模組（`windows-11-taskbar-styler`、`ExplorerTAP`、`ExplorerBlurMica`）則主動避讓不覆蓋，避免破壞使用者既有主題或觸發衝突視窗。
+   - 掛載前先複製 DLL 至 `cache/tap/` 帶版本戳記的影子複本，防止 `explorer.exe` 鎖住建置輸出目錄的 `FluentMonitor.TaskbarTap.dll`；並設 30 秒 Explorer PID 熔斷器，杜絕任何意外重啟迴圈。
+
+
+

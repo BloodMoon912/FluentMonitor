@@ -150,6 +150,10 @@ namespace FluentMonitor.UI.SystemUi
 
         internal bool IsOpen => _host != null && _host.IsOpen && !_closed;
 
+        internal bool IsClosing => _host != null && _host.IsClosing;
+
+        internal bool WasRecentlyLightDismissed(int windowMs = 350) => _host != null && _host.WasRecentlyLightDismissed(windowMs);
+
         /// <summary>The overlay this window is anchored to, or null once that overlay is gone.</summary>
         internal TaskbarWindow Anchor => _owner;
 
@@ -229,7 +233,15 @@ namespace FluentMonitor.UI.SystemUi
 
                 StartTimer();
                 Refresh();
-                PlayEntrance();
+                if (wasOpen)
+                {
+                    PlayEntrance();
+                }
+                else if (_pageHost != null)
+                {
+                    _pageHost.Opacity = 1;
+                    if (_pageHost.RenderTransform is WUXM.TranslateTransform tr) tr.Y = 0;
+                }
 
                 if (!wasOpen)
                 {
@@ -456,33 +468,8 @@ namespace FluentMonitor.UI.SystemUi
                 _fitChecked = false;
                 _parked = true;
 
-                // The page belongs to one open, not to the shell: drop its rows so the brushes,
-                // charts and text of the last open can go on the next GC while the window sits
-                // hidden (the header/pager fields are rebuilt by BuildPage).
-                _page = null;
-                _contentHeightDip = 0;
-                _sectionsPaged = false;
-                _sectionPage = 0;
-                _sectionPageCount = 1;
-                _sections.Clear();
-                _sectionPageOf.Clear();
-                _sectionBaseVisible.Clear();
-                _sectionPager = null;
-                _sectionPagerText = null;
-                _pinIcon = null;
-                _pinButton = null;
-
-                try { _pageHost?.Children.Clear(); }
-                catch (Exception ex) { Logger.WarnOnce("detail-park-page", "隐藏详情浮窗前清空页面失败", ex); }
-                try { _headerHost?.Children.Clear(); }
-                catch (Exception ex) { Logger.WarnOnce("detail-park-header", "隐藏详情浮窗前清空页首失败", ex); }
-
-                // Same reason as Close(): the dropped rows resolved these icons, and holding them
-                // would keep every decoded exe icon alive for the whole parked lifetime.
-                DetailProcessIconBridge.ClearWinUiIcons();
-
-                _host?.Hide();
-                _owner = null;
+                // 先讓整個浮窗帶著內容平滑向下收起，收起隱藏後再清空頁面樹與圖示快取
+                _host?.Hide(animate: true, onHidden: ClearParkedContent);
 
                 Logger.Info("详情浮窗已隐藏保留（下一次点击复用同一个窗口）");
                 Logger.MemorySnapshot("详情浮窗隐藏");
@@ -495,12 +482,38 @@ namespace FluentMonitor.UI.SystemUi
                 {
                     Logger.Error("详情窗口隐藏回调失败", ex);
                 }
+                _owner = null;
             }
             catch (Exception ex)
             {
                 Logger.Warn("隐藏详情窗口失败，改为销毁", ex);
                 Dispose();
             }
+        }
+
+        private void ClearParkedContent()
+        {
+            if (!_parked || _disposed) return;
+
+            _page = null;
+            _contentHeightDip = 0;
+            _sectionsPaged = false;
+            _sectionPage = 0;
+            _sectionPageCount = 1;
+            _sections.Clear();
+            _sectionPageOf.Clear();
+            _sectionBaseVisible.Clear();
+            _sectionPager = null;
+            _sectionPagerText = null;
+            _pinIcon = null;
+            _pinButton = null;
+
+            try { _pageHost?.Children.Clear(); }
+            catch (Exception ex) { Logger.WarnOnce("detail-park-page", "隐藏详情浮窗前清空页面失败", ex); }
+            try { _headerHost?.Children.Clear(); }
+            catch (Exception ex) { Logger.WarnOnce("detail-park-header", "隐藏详情浮窗前清空页首失败", ex); }
+
+            DetailProcessIconBridge.ClearWinUiIcons();
         }
 
         /// <summary>Closes and DESTROYS the window. Only used when the instance cannot be parked
@@ -669,6 +682,7 @@ namespace FluentMonitor.UI.SystemUi
                 Background = new WUXM.SolidColorBrush(Colors.Transparent),
                 RequestedTheme = dark ? ElementTheme.Dark : ElementTheme.Light,
             };
+            FluentStyle.ApplyAccentResources(root.Resources);
             // Row 0 = pinned-only title band, row 1 = page header, row 2 = the page body. Nothing
             // here scrolls: the body is measured, and paged by section when it cannot fit.
             // The band is a Fluent surface, but the actual title / page header stays in the same
@@ -677,15 +691,13 @@ namespace FluentMonitor.UI.SystemUi
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            // The material's content layer goes in FIRST, so the pin band, the header and the page all
-            // paint above it and rows 0-1 keep the bare material — exactly how a native window paints
-            // its content area and leaves its title area to the material (§64). The initial brush is
-            // the opaque fallback: until the host reports a verdict nothing else is behind the root,
-            // and a translucent layer over an unattached controller is pure black (§57).
+            // 與媒體浮窗（MediaFlyoutHost）採用完全一致的全窗單層材質表面：
+            // 鋪滿 Row 0..2（RowSpan=3），消除頂部標題區與內容區的兩段色差。
             _surfaceLayer = CreateSurfaceLayerElement(!dark, painted: false);
             if (_surfaceLayer != null)
             {
-                WUXC.Grid.SetRow(_surfaceLayer, 2);
+                WUXC.Grid.SetRow(_surfaceLayer, 0);
+                WUXC.Grid.SetRowSpan(_surfaceLayer, 3);
                 root.Children.Add(_surfaceLayer);
                 _surfaceLayerPainted = false;
                 _surfaceLayerLight = !dark;
@@ -787,7 +799,8 @@ namespace FluentMonitor.UI.SystemUi
                 return;
             }
 
-            WUXC.Grid.SetRow(layer, 2);
+            WUXC.Grid.SetRow(layer, 0);
+            WUXC.Grid.SetRowSpan(layer, 3);
             int index = 0;
             if (_surfaceLayer != null)
             {
@@ -1793,10 +1806,10 @@ namespace FluentMonitor.UI.SystemUi
         {
             StopTimer();
 
-            int interval = _sampling.LatestSnapshot?.SampleIntervalMs ?? 1000;
+            int interval = Math.Max(250, _sampling.LatestSnapshot?.SampleIntervalMs ?? 1000);
             _timer = new DispatcherTimer
             {
-                Interval = TimeSpan.FromMilliseconds(Math.Max(250, interval)),
+                Interval = TimeSpan.FromMilliseconds(interval),
             };
             _timer.Tick += (s, e) => Refresh();
             _timer.Start();

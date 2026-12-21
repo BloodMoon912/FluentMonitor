@@ -34,9 +34,9 @@ namespace FluentMonitor
         private bool _floating;
         private int? _floatingX;
         private int? _floatingY;
-        private bool _onLeft;
-        private bool _snapToStart;
+        private TaskbarAnchorZone _monitorZone = TaskbarAnchorZone.LeftOfTray;
         private bool _compactLayout;
+        private bool _iconLabels;
         private bool _showSeparators = true;
         private float _layoutScale = 1f;
         private int[] _itemOrder = TaskbarWindow.NormalizeItemOrder(null);
@@ -53,6 +53,9 @@ namespace FluentMonitor
         private bool _floatingEdgeHide;
         private bool _floatingFullscreenHide = true;
         private IntPtr[] _keepOut = Array.Empty<IntPtr>();
+        private int _mediaReserveLeftDip;
+        private int _mediaReserveRightDip;
+        private int _mediaOffsetDip;
 
         public Action<TaskbarWindow, int> ToggleCallback;
         /// <summary>Right-click on any overlay; carries the cursor in screen pixels.</summary>
@@ -74,6 +77,43 @@ namespace FluentMonitor
                 _reconcileDebounce.Stop();
                 Reconcile();
             };
+        }
+
+        public bool IsFloating => _floating;
+
+        public TaskbarWindow PrimaryTaskbarWindow
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    foreach (var entry in _entries)
+                    {
+                        if (entry.Desired && !entry.Floating && entry.Target?.IsPrimary == true)
+                            return entry.Window;
+                    }
+                }
+                return null;
+            }
+        }
+
+        public void SetPrimaryMediaHorizontalReserve(int leftDip, int rightDip, int offsetDip = 0)
+        {
+            _mediaReserveLeftDip = Math.Max(0, leftDip);
+            _mediaReserveRightDip = Math.Max(0, rightDip);
+            _mediaOffsetDip = Math.Clamp(offsetDip, TaskbarLayoutCoordinator.MinOffsetDip, TaskbarLayoutCoordinator.MaxOffsetDip);
+            lock (_sync)
+            {
+                foreach (var entry in _entries)
+                {
+                    if (!entry.Desired) continue;
+                    bool isPrimaryDocked = !entry.Floating && entry.Target?.IsPrimary == true;
+                    entry.Window.SetMediaHorizontalReserve(
+                        isPrimaryDocked ? _mediaReserveLeftDip : 0,
+                        isPrimaryDocked ? _mediaReserveRightDip : 0,
+                        isPrimaryDocked ? _mediaOffsetDip : 0);
+                }
+            }
         }
 
         public TaskbarWindow DefaultWindow
@@ -178,9 +218,14 @@ namespace FluentMonitor
                 }
                 else
                 {
-                    place = _snapToStart ? Loc.T("dialog.already-running.place.start")
-                        : _onLeft ? Loc.T("dialog.already-running.place.edge")
-                        : Loc.T("dialog.already-running.place.tray");
+                    place = _monitorZone switch
+                    {
+                        TaskbarAnchorZone.LeftEdge => Loc.T("settings.media.zone.left-edge"),
+                        TaskbarAnchorZone.LeftOfStart => Loc.T("settings.media.zone.left-start"),
+                        TaskbarAnchorZone.RightOfStart => Loc.T("settings.media.zone.right-start"),
+                        TaskbarAnchorZone.RightOfIcons => Loc.T("settings.media.zone.right-icons"),
+                        _ => Loc.T("settings.media.zone.left-tray"),
+                    };
                 }
                 string visibility = WindowInterop.IsWindowVisible(entry.Window.OverlayHwnd)
                     ? string.Empty : Loc.T("dialog.already-running.invisible");
@@ -229,17 +274,25 @@ namespace FluentMonitor
             Reconcile();
         }
 
-        public void SetPlacement(bool onLeft, bool snapToStart)
+        public void SetMonitorZone(TaskbarAnchorZone zone)
         {
-            _onLeft = onLeft;
-            _snapToStart = snapToStart;
-            foreach (var window in _windows) window.SetPlacement(onLeft, snapToStart);
+            _monitorZone = zone;
+            foreach (var window in _windows) window.SetMonitorZone(zone);
         }
+
+        public void SetPlacement(bool onLeft, bool snapToStart)
+            => SetMonitorZone(TaskbarLayoutCoordinator.MonitorZoneFromFlags(onLeft, snapToStart));
 
         public void SetCompactLayout(bool on)
         {
             _compactLayout = on;
             foreach (var window in _windows) window.SetCompactLayout(on);
+        }
+
+        public void SetIconLabels(bool on)
+        {
+            _iconLabels = on;
+            foreach (var window in _windows) window.SetIconLabels(on);
         }
 
         public void SetShowSeparators(bool on)
@@ -518,8 +571,14 @@ namespace FluentMonitor
                 if (entry.Desired && !_stopping) ToggleCallback?.Invoke(window, column);
             };
             window.RightClickRequested = (x, y) => RightClickRequested?.Invoke(x, y);
-            window.SetPlacement(_onLeft, _snapToStart);
+            window.SetMonitorZone(_monitorZone);
+            bool isPrimaryDocked = !entry.Floating && entry.Target?.IsPrimary == true;
+            window.SetMediaHorizontalReserve(
+                isPrimaryDocked ? _mediaReserveLeftDip : 0,
+                isPrimaryDocked ? _mediaReserveRightDip : 0,
+                isPrimaryDocked ? _mediaOffsetDip : 0);
             window.SetCompactLayout(_compactLayout);
+            window.SetIconLabels(_iconLabels);
             window.SetShowSeparators(_showSeparators);
             window.SetOverlayLayoutScale(_layoutScale);
             window.SetItemOrder(_itemOrder);

@@ -137,11 +137,11 @@ namespace FluentMonitor.UI.SystemUi
         /// (28249-28251).</summary>
         private static readonly Dictionary<string, bool> _expanderOpen = new Dictionary<string, bool>(StringComparer.Ordinal);
 
-        private static readonly string[] NavIcons = { "\uE713", "\uE790", "\uE9D9", "\uE765", "\uE946" };
+        private static readonly string[] NavIcons = { "\uE713", "\uE790", "\uE9D9", "\uE8D6", "\uE946" };
         private static readonly string[] NavLabels =
         {
-            "settings.nav.general", "settings.nav.appearance", "settings.nav.sampling", "settings.nav.hotkeys",
-            "settings.nav.about",
+            "settings.nav.general", "settings.nav.taskbar", "settings.nav.monitor",
+            "settings.nav.media", "settings.nav.about",
         };
 
         internal static UIElement Build(SettingsModel model, int initialPage = 0)
@@ -310,7 +310,7 @@ namespace FluentMonitor.UI.SystemUi
                 };
                 content.Children.Add(icon);
                 content.Children.Add(label);
-                if (i == 4)
+                if (i == NavLabels.Length - 1)
                 {
                     _aboutUpdateDot = new WUXC.Border
                     {
@@ -732,6 +732,7 @@ namespace FluentMonitor.UI.SystemUi
         private static void RenderPage(int index, bool animate)
         {
             if (_pagePanel == null) return;
+            DetachMusicBeeStatusSubscription();
             _page = index;
             _aboutViews = null;
             UpdateNavSelection();
@@ -741,9 +742,9 @@ namespace FluentMonitor.UI.SystemUi
             UIElement page = index switch
             {
                 0 => BuildGeneralPage(_model),
-                1 => BuildAppearancePage(_model),
-                2 => BuildSamplingPage(_model),
-                3 => BuildHotkeysPage(_model),
+                1 => BuildTaskbarLayoutPage(_model),
+                2 => BuildMonitorPage(_model),
+                3 => BuildMediaPage(_model),
                 _ => BuildAboutPage(_model),
             };
             if (page != null) _pagePanel.Children.Add(page);
@@ -941,54 +942,542 @@ namespace FluentMonitor.UI.SystemUi
             var panel = PagePanel("settings.nav.general");
             panel.Children.Add(Section("settings.general.section.system"));
 
-            panel.Children.Add(Card(Row("settings.general.autostart.title", "settings.general.autostart.desc",
-                Switch(m.AutoStart, on => m.AutoStartChanged?.Invoke(on)))));
+            panel.Children.Add(Card(
+                Row("settings.general.autostart.title", "settings.general.autostart.desc",
+                    Switch(m.AutoStart, on => m.AutoStartChanged?.Invoke(on))),
+                Row("settings.general.auto-update.title", "settings.general.auto-update.desc",
+                    Switch(m.AutoCheckUpdates, on =>
+                    {
+                        m.AutoCheckUpdates = on;
+                        m.AutoCheckUpdatesChanged?.Invoke(on);
+                    })),
+                Row("settings.general.interval.title", "settings.general.interval.desc",
+                    Combo(
+                        new[] { "settings.general.interval.half-second", "settings.general.interval.one-second", "settings.general.interval.two-seconds" },
+                        IntervalToIndex(m.IntervalMs),
+                        i => m.IntervalChanged?.Invoke(IndexToInterval(i))))));
 
-            panel.Children.Add(Card(Row("settings.general.interval.title", "settings.general.interval.desc",
-                Combo(
-                    new[] { "settings.general.interval.half-second", "settings.general.interval.one-second", "settings.general.interval.two-seconds" },
-                    IntervalToIndex(m.IntervalMs),
-                    i => m.IntervalChanged?.Invoke(IndexToInterval(i))))));
+            panel.Children.Add(Section("settings.general.section.display"));
+            panel.Children.Add(Card(
+                Row("settings.appearance.theme.title", "settings.appearance.theme.desc",
+                    Combo(
+                        new[] { "settings.appearance.theme.system", "settings.appearance.theme.light", "settings.appearance.theme.dark" },
+                        m.ThemeIndex, i => m.ThemeChanged?.Invoke(i))),
+                Row("settings.general.language.title", "settings.general.language.desc",
+                    Combo(
+                        new[] { "menu.language.zh-cn", "menu.language.zh-tw", "menu.language.en" },
+                        Math.Clamp(m.LanguageIndex, 0, 2),
+                        i => m.LanguageChanged?.Invoke(i))),
+                Row("settings.general.font-size.title", "settings.general.font-size.desc",
+                    Combo(
+                        new[] { "menu.font-size.small", "menu.font-size.normal", "menu.font-size.large", "menu.font-size.xlarge" },
+                        Math.Clamp(m.FontScaleIndex, 0, 3),
+                        i => m.FontScaleChanged?.Invoke(i)))));
 
-            panel.Children.Add(Card(Row("settings.general.auto-update.title", "settings.general.auto-update.desc",
-                Switch(m.AutoCheckUpdates, on =>
-                {
-                    m.AutoCheckUpdates = on;
-                    m.AutoCheckUpdatesChanged?.Invoke(on);
-                }))));
-
+            AppendHotkeysSections(panel, m);
             return panel;
         }
 
-        private static UIElement BuildAppearancePage(SettingsModel m)
+        private static UIElement BuildTaskbarLayoutPage(SettingsModel m)
         {
-            var panel = PagePanel("settings.nav.appearance");
+            var panel = PagePanel("settings.nav.taskbar");
 
-            panel.Children.Add(Section("settings.appearance.section.layout"));
+            // ==================== 1. 工作列 5 區視覺佈局總控（單一真理來源） ====================
+            panel.Children.Add(Section("settings.media.section.layout"));
 
-            panel.Children.Add(Card(Row("settings.appearance.theme.title", "settings.appearance.theme.desc",
-                Combo(
-                    new[] { "settings.appearance.theme.system", "settings.appearance.theme.light", "settings.appearance.theme.dark" },
-                    m.ThemeIndex, i => m.ThemeChanged?.Invoke(i)))));
+            // 動態預覽條：左翼 (最左 / 開始左) ｜ 中央 (⊞ + 開始右 + App群組) ｜ 右翼 (圖示右 / 系統匣左 + 12:00)
+            var previewLeftEdge = new WUXC.StackPanel { Orientation = WUXC.Orientation.Horizontal, Spacing = 4, VerticalAlignment = WUX.VerticalAlignment.Center };
+            var previewLeftStart = new WUXC.StackPanel { Orientation = WUXC.Orientation.Horizontal, Spacing = 4, HorizontalAlignment = WUX.HorizontalAlignment.Right, VerticalAlignment = WUX.VerticalAlignment.Center };
+            var previewLeftWing = new WUXC.Grid();
+            previewLeftWing.ColumnDefinitions.Add(new WUXC.ColumnDefinition { Width = new WUX.GridLength(1, WUX.GridUnitType.Star) });
+            previewLeftWing.ColumnDefinitions.Add(new WUXC.ColumnDefinition { Width = WUX.GridLength.Auto });
+            WUXC.Grid.SetColumn(previewLeftEdge, 0);
+            WUXC.Grid.SetColumn(previewLeftStart, 1);
+            previewLeftWing.Children.Add(previewLeftEdge);
+            previewLeftWing.Children.Add(previewLeftStart);
 
-            panel.Children.Add(Card(Row("settings.appearance.on-left.title",
-                m.SnapToStartSupported ? "settings.appearance.on-left.desc" : "settings.appearance.on-left.legacy.desc",
-                Switch(m.OverlayOnLeft, on => m.PlacementChanged?.Invoke(on, m.SnapToStart)))));
-
-            if (m.SnapToStartSupported)
+            var previewRightStart = new WUXC.StackPanel { Orientation = WUXC.Orientation.Horizontal, Spacing = 4, VerticalAlignment = WUX.VerticalAlignment.Center };
+            var previewCenter = new WUXC.StackPanel
             {
-                panel.Children.Add(Card(Row("settings.appearance.on-left.position.title", "settings.appearance.on-left.position.desc",
-                    Combo(
-                        new[] { "settings.appearance.on-left.position.edge", "settings.appearance.on-left.position.start" },
-                        m.SnapToStart ? 1 : 0,
-                        i => m.PlacementChanged?.Invoke(m.OverlayOnLeft, i == 1)))));
+                Orientation = WUXC.Orientation.Horizontal,
+                Spacing = 4,
+                VerticalAlignment = WUX.VerticalAlignment.Center,
+                Margin = new Thickness(8, 0, 8, 0),
+            };
+            var startDot = new WUXC.Border
+            {
+                Width = 18,
+                Height = 18,
+                CornerRadius = new CornerRadius(3),
+                Background = FluentStyle.Accent(),
+                Child = new WUXC.FontIcon
+                {
+                    Glyph = "\uE80F",
+                    FontFamily = FluentStyle.IconFont,
+                    FontSize = 10,
+                    Foreground = new WUXM.SolidColorBrush(FluentStyle.Contrast(FluentStyle.AccentColor)),
+                    HorizontalAlignment = WUX.HorizontalAlignment.Center,
+                    VerticalAlignment = WUX.VerticalAlignment.Center,
+                },
+            };
+            previewCenter.Children.Add(startDot);
+            previewCenter.Children.Add(previewRightStart);
+            for (int k = 0; k < 3; k++)
+            {
+                previewCenter.Children.Add(new WUXC.Border
+                {
+                    Width = 16,
+                    Height = 16,
+                    CornerRadius = new CornerRadius(3),
+                    Background = FluentStyle.CardStroke(),
+                    Opacity = 0.65,
+                });
             }
 
-            panel.Children.Add(Card(Row("settings.appearance.compact.title", "settings.appearance.compact.desc",
-                Switch(m.CompactLayout, on => m.CompactLayoutChanged?.Invoke(on)))));
+            var previewRightIcons = new WUXC.StackPanel { Orientation = WUXC.Orientation.Horizontal, Spacing = 4, HorizontalAlignment = WUX.HorizontalAlignment.Left, VerticalAlignment = WUX.VerticalAlignment.Center };
+            var previewRightTray = new WUXC.StackPanel { Orientation = WUXC.Orientation.Horizontal, Spacing = 4, HorizontalAlignment = WUX.HorizontalAlignment.Right, VerticalAlignment = WUX.VerticalAlignment.Center };
+            var mockTray = new WUXC.Border
+            {
+                CornerRadius = new CornerRadius(3),
+                Padding = new Thickness(6, 2, 6, 2),
+                Margin = new Thickness(6, 0, 0, 0),
+                Background = FluentStyle.CardStroke(),
+                Opacity = 0.75,
+                VerticalAlignment = WUX.VerticalAlignment.Center,
+                Child = new WUXC.TextBlock
+                {
+                    Text = "12:00",
+                    FontSize = 10,
+                    Foreground = FluentStyle.SecondaryText(),
+                },
+            };
+            var previewRightWing = new WUXC.Grid();
+            previewRightWing.ColumnDefinitions.Add(new WUXC.ColumnDefinition { Width = WUX.GridLength.Auto });
+            previewRightWing.ColumnDefinitions.Add(new WUXC.ColumnDefinition { Width = new WUX.GridLength(1, WUX.GridUnitType.Star) });
+            previewRightWing.ColumnDefinitions.Add(new WUXC.ColumnDefinition { Width = WUX.GridLength.Auto });
+            WUXC.Grid.SetColumn(previewRightIcons, 0);
+            WUXC.Grid.SetColumn(previewRightTray, 1);
+            WUXC.Grid.SetColumn(mockTray, 2);
+            previewRightWing.Children.Add(previewRightIcons);
+            previewRightWing.Children.Add(previewRightTray);
+            previewRightWing.Children.Add(mockTray);
 
-            panel.Children.Add(Card(Row("settings.appearance.separators.title", "settings.appearance.separators.desc",
-                Switch(m.ShowSeparators, on => m.ShowSeparatorsChanged?.Invoke(on)))));
+            var previewGrid = new WUXC.Grid();
+            previewGrid.ColumnDefinitions.Add(new WUXC.ColumnDefinition { Width = new WUX.GridLength(1, WUX.GridUnitType.Star) });
+            previewGrid.ColumnDefinitions.Add(new WUXC.ColumnDefinition { Width = WUX.GridLength.Auto });
+            previewGrid.ColumnDefinitions.Add(new WUXC.ColumnDefinition { Width = new WUX.GridLength(1, WUX.GridUnitType.Star) });
+            WUXC.Grid.SetColumn(previewLeftWing, 0);
+            WUXC.Grid.SetColumn(previewCenter, 1);
+            WUXC.Grid.SetColumn(previewRightWing, 2);
+            previewGrid.Children.Add(previewLeftWing);
+            previewGrid.Children.Add(previewCenter);
+            previewGrid.Children.Add(previewRightWing);
+
+            var previewStrip = new WUXC.Border
+            {
+                Height = 46,
+                CornerRadius = new CornerRadius(FluentStyle.CardRadius),
+                Background = FluentStyle.InsetBackground(),
+                BorderBrush = FluentStyle.CardStroke(),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(8, 4, 8, 4),
+                Margin = new Thickness(0, 6, 0, 8),
+                Child = previewGrid,
+            };
+
+            static WUXC.Border MakePreviewPill(string glyph, string label, bool accentTint)
+            {
+                var bg = accentTint
+                    ? new WUXM.SolidColorBrush(Windows.UI.Color.FromArgb(0x30, FluentStyle.AccentColor.R, FluentStyle.AccentColor.G, FluentStyle.AccentColor.B))
+                    : FluentStyle.CardFill();
+                var fg = accentTint ? FluentStyle.Accent() : FluentStyle.PrimaryText();
+                var sp = new WUXC.StackPanel { Orientation = WUXC.Orientation.Horizontal, Spacing = 4, VerticalAlignment = WUX.VerticalAlignment.Center };
+                sp.Children.Add(new WUXC.FontIcon { Glyph = glyph, FontFamily = FluentStyle.IconFont, FontSize = 10, Foreground = fg });
+                sp.Children.Add(new WUXC.TextBlock { Text = label, FontSize = 11, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Foreground = fg });
+                return new WUXC.Border
+                {
+                    CornerRadius = new CornerRadius(4),
+                    Padding = new Thickness(6, 3, 7, 3),
+                    Background = bg,
+                    BorderBrush = accentTint ? FluentStyle.Accent() : FluentStyle.CardStroke(),
+                    BorderThickness = new Thickness(1),
+                    VerticalAlignment = WUX.VerticalAlignment.Center,
+                    Child = sp,
+                };
+            }
+
+            WUXC.ComboBox monitorZoneCombo = null;
+            WUXC.ComboBox mediaZoneCombo = null;
+            WUXC.ComboBox lyricsZoneCombo = null;
+            WUXC.StackPanel orderSectionHost = null;
+            WUXC.Button presetBtn1 = null, presetBtn2 = null, presetBtn3 = null, presetBtn4 = null;
+            bool syncingUi = false;
+
+            var curOrder = new List<string>(TaskbarLayoutCoordinator.NormalizeOrder(m.MediaLayoutOrder));
+            var orderListPanel = new WUXC.StackPanel { Spacing = 4, Margin = new Thickness(0, 4, 0, 4) };
+
+            void RefreshLayoutPreviewAndState()
+            {
+                previewLeftEdge.Children.Clear();
+                previewLeftStart.Children.Clear();
+                previewRightStart.Children.Clear();
+                previewRightIcons.Children.Clear();
+                previewRightTray.Children.Clear();
+
+                bool monVisible = !m.FloatingMode;
+                bool mediaOn = m.MediaBarEnabled;
+                bool lyricsOn = mediaOn && m.MediaLyricsEnabled;
+
+                void AddToZone(TaskbarAnchorZone zone, WUXC.Border pill)
+                {
+                    if (zone == TaskbarAnchorZone.LeftEdge) previewLeftEdge.Children.Add(pill);
+                    else if (zone == TaskbarAnchorZone.LeftOfStart) previewLeftStart.Children.Add(pill);
+                    else if (zone == TaskbarAnchorZone.RightOfStart) previewRightStart.Children.Add(pill);
+                    else if (zone == TaskbarAnchorZone.RightOfIcons) previewRightIcons.Children.Add(pill);
+                    else previewRightTray.Children.Add(pill);
+                }
+
+                foreach (string key in curOrder)
+                {
+                    if (key == "monitor" && monVisible)
+                        AddToZone(m.MonitorZone, MakePreviewPill("\uE9D9", Loc.T("settings.media.preview.monitor"), accentTint: false));
+                    else if (key == "media" && mediaOn)
+                        AddToZone(m.MediaZone, MakePreviewPill("\uE8D6", Loc.T("settings.media.preview.media"), accentTint: true));
+                    else if (key == "lyrics" && lyricsOn)
+                        AddToZone(m.LyricsZone, MakePreviewPill("\uE8D2", Loc.T("settings.media.preview.lyrics"), accentTint: false));
+                }
+
+                string activePreset = TaskbarLayoutCoordinator.DetectActivePreset(m.MonitorZone, m.MediaBarEnabled, m.MediaZone, m.LyricsZone);
+                void StylePreset(WUXC.Button b, string id)
+                {
+                    if (b == null) return;
+                    bool on = activePreset == id;
+                    FluentStyle.StyleButton(b, on ? ButtonLook.Standard : ButtonLook.Subtle);
+                    b.FontWeight = on ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
+                }
+                StylePreset(presetBtn1, TaskbarLayoutCoordinator.PresetBalancedLeftMedia);
+                StylePreset(presetBtn2, TaskbarLayoutCoordinator.PresetBalancedLeftMonitor);
+                StylePreset(presetBtn3, TaskbarLayoutCoordinator.PresetAllLeft);
+                StylePreset(presetBtn4, TaskbarLayoutCoordinator.PresetAllRight);
+
+                bool hasSharedZone = false;
+                for (int z = 0; z <= (int)TaskbarAnchorZone.LeftOfTray; z++)
+                {
+                    var tz = (TaskbarAnchorZone)z;
+                    int cnt = (monVisible && m.MonitorZone == tz ? 1 : 0)
+                            + (mediaOn && m.MediaZone == tz ? 1 : 0)
+                            + (lyricsOn && m.LyricsZone == tz ? 1 : 0);
+                    if (cnt >= 2) { hasSharedZone = true; break; }
+                }
+                if (orderSectionHost != null)
+                    orderSectionHost.Visibility = hasSharedZone ? WUX.Visibility.Visible : WUX.Visibility.Collapsed;
+                if (monitorZoneCombo != null)
+                    monitorZoneCombo.IsEnabled = monVisible;
+                if (lyricsZoneCombo != null)
+                    lyricsZoneCombo.IsEnabled = lyricsOn;
+            }
+
+            void SyncZoneCombosFromModel()
+            {
+                syncingUi = true;
+                try
+                {
+                    if (monitorZoneCombo != null) monitorZoneCombo.SelectedIndex = (int)m.MonitorZone;
+                    if (mediaZoneCombo != null) mediaZoneCombo.SelectedIndex = m.MediaBarEnabled ? ((int)m.MediaZone + 1) : 0;
+                    if (lyricsZoneCombo != null) lyricsZoneCombo.SelectedIndex = (int)m.LyricsZone;
+                }
+                finally { syncingUi = false; }
+            }
+
+            void RebuildOrderRows()
+            {
+                orderListPanel.Children.Clear();
+                for (int i = 0; i < curOrder.Count; i++)
+                {
+                    int idx = i;
+                    string key = curOrder[i];
+                    string labelKey = key == "monitor" ? "settings.media.order.monitor"
+                                    : key == "media" ? "settings.media.order.media"
+                                    : "settings.media.order.lyrics";
+
+                    var rowGrid = new WUXC.Grid { ColumnSpacing = 6 };
+                    rowGrid.ColumnDefinitions.Add(new WUXC.ColumnDefinition { Width = new WUX.GridLength(22) });
+                    rowGrid.ColumnDefinitions.Add(new WUXC.ColumnDefinition { Width = new WUX.GridLength(1, WUX.GridUnitType.Star) });
+                    rowGrid.ColumnDefinitions.Add(new WUXC.ColumnDefinition { Width = WUX.GridLength.Auto });
+                    rowGrid.ColumnDefinitions.Add(new WUXC.ColumnDefinition { Width = WUX.GridLength.Auto });
+
+                    var num = FluentStyle.Secondary((i + 1).ToString() + ".");
+                    num.VerticalAlignment = WUX.VerticalAlignment.Center;
+                    var name = new WUXC.TextBlock
+                    {
+                        Text = Loc.T(labelKey),
+                        FontSize = FluentStyle.SectionSize,
+                        VerticalAlignment = WUX.VerticalAlignment.Center,
+                        TextTrimming = WUX.TextTrimming.CharacterEllipsis,
+                    };
+                    var upBtn = FluentStyle.IconButton("\uE74A", "↑");
+                    upBtn.IsEnabled = idx > 0;
+                    upBtn.Width = 28;
+                    upBtn.Height = 28;
+                    upBtn.Click += (s, e) =>
+                    {
+                        if (idx <= 0) return;
+                        (curOrder[idx - 1], curOrder[idx]) = (curOrder[idx], curOrder[idx - 1]);
+                        m.MediaLayoutOrder = new List<string>(curOrder);
+                        m.MediaLayoutOrderChanged?.Invoke(m.MediaLayoutOrder);
+                        RebuildOrderRows();
+                        RefreshLayoutPreviewAndState();
+                    };
+                    var downBtn = FluentStyle.IconButton("\uE74B", "↓");
+                    downBtn.IsEnabled = idx < curOrder.Count - 1;
+                    downBtn.Width = 28;
+                    downBtn.Height = 28;
+                    downBtn.Click += (s, e) =>
+                    {
+                        if (idx >= curOrder.Count - 1) return;
+                        (curOrder[idx + 1], curOrder[idx]) = (curOrder[idx], curOrder[idx + 1]);
+                        m.MediaLayoutOrder = new List<string>(curOrder);
+                        m.MediaLayoutOrderChanged?.Invoke(m.MediaLayoutOrder);
+                        RebuildOrderRows();
+                        RefreshLayoutPreviewAndState();
+                    };
+
+                    WUXC.Grid.SetColumn(num, 0);
+                    WUXC.Grid.SetColumn(name, 1);
+                    WUXC.Grid.SetColumn(upBtn, 2);
+                    WUXC.Grid.SetColumn(downBtn, 3);
+                    rowGrid.Children.Add(num);
+                    rowGrid.Children.Add(name);
+                    rowGrid.Children.Add(upBtn);
+                    rowGrid.Children.Add(downBtn);
+                    orderListPanel.Children.Add(FluentStyle.InsetCard(
+                        FluentStyle.ControlRadius,
+                        new Thickness(10, 5, 8, 5),
+                        rowGrid));
+                }
+            }
+
+            void TriggerPreset(string presetId, TaskbarAnchorZone monZ, TaskbarAnchorZone medZ, TaskbarAnchorZone lyrZ, string[] ord)
+            {
+                m.MediaBarEnabled = true;
+                m.MonitorZone = monZ;
+                TaskbarLayoutCoordinator.FlagsFromMonitorZone(monZ, out m.OverlayOnLeft, out m.SnapToStart);
+                m.MediaZone = medZ;
+                m.LyricsZone = lyrZ;
+                curOrder.Clear();
+                curOrder.AddRange(ord);
+                m.MediaLayoutOrder = new List<string>(curOrder);
+                m.ApplyLayoutPreset?.Invoke(presetId);
+                SyncZoneCombosFromModel();
+                RebuildOrderRows();
+                RefreshLayoutPreviewAndState();
+            }
+
+            WUXC.Button MakePresetBtn(string labelKey, Action onClick)
+            {
+                var btn = FluentStyle.TextButton(Loc.T(labelKey));
+                btn.HorizontalAlignment = WUX.HorizontalAlignment.Stretch;
+                btn.Padding = new Thickness(8, 6, 8, 6);
+                btn.Click += (s, e) => onClick();
+                return btn;
+            }
+
+            presetBtn1 = MakePresetBtn("settings.media.preset.balanced-left-media", () =>
+                TriggerPreset(TaskbarLayoutCoordinator.PresetBalancedLeftMedia, TaskbarAnchorZone.LeftOfTray, TaskbarAnchorZone.LeftEdge, TaskbarAnchorZone.LeftEdge, new[] { "media", "lyrics", "monitor" }));
+            presetBtn2 = MakePresetBtn("settings.media.preset.balanced-left-monitor", () =>
+                TriggerPreset(TaskbarLayoutCoordinator.PresetBalancedLeftMonitor, TaskbarAnchorZone.LeftEdge, TaskbarAnchorZone.LeftOfTray, TaskbarAnchorZone.LeftOfTray, new[] { "monitor", "media", "lyrics" }));
+            presetBtn3 = MakePresetBtn("settings.media.preset.all-left", () =>
+                TriggerPreset(TaskbarLayoutCoordinator.PresetAllLeft, TaskbarAnchorZone.LeftEdge, TaskbarAnchorZone.LeftEdge, TaskbarAnchorZone.LeftEdge, new[] { "monitor", "media", "lyrics" }));
+            presetBtn4 = MakePresetBtn("settings.media.preset.all-right", () =>
+                TriggerPreset(TaskbarLayoutCoordinator.PresetAllRight, TaskbarAnchorZone.LeftOfTray, TaskbarAnchorZone.LeftOfTray, TaskbarAnchorZone.LeftOfTray, new[] { "lyrics", "media", "monitor" }));
+
+            var presetGrid = new WUXC.Grid { ColumnSpacing = 6, Margin = new Thickness(0, 0, 0, 6) };
+            for (int c = 0; c < 4; c++)
+                presetGrid.ColumnDefinitions.Add(new WUXC.ColumnDefinition { Width = new WUX.GridLength(1, WUX.GridUnitType.Star) });
+            WUXC.Grid.SetColumn(presetBtn1, 0);
+            WUXC.Grid.SetColumn(presetBtn2, 1);
+            WUXC.Grid.SetColumn(presetBtn3, 2);
+            WUXC.Grid.SetColumn(presetBtn4, 3);
+            presetGrid.Children.Add(presetBtn1);
+            presetGrid.Children.Add(presetBtn2);
+            presetGrid.Children.Add(presetBtn3);
+            presetGrid.Children.Add(presetBtn4);
+
+            bool taskbarCentered = TaskbarLayoutCoordinator.IsTaskbarCenterAligned();
+            var fiveZones = new[]
+            {
+                "settings.media.zone.left-edge",
+                "settings.media.zone.left-start",
+                "settings.media.zone.right-start",
+                "settings.media.zone.right-icons",
+                "settings.media.zone.left-tray",
+            };
+            var mediaZones = new[]
+            {
+                "settings.media.placement.disabled",
+                "settings.media.zone.left-edge",
+                "settings.media.zone.left-start",
+                "settings.media.zone.right-start",
+                "settings.media.zone.right-icons",
+                "settings.media.zone.left-tray",
+            };
+
+            static void DisableCenteredOnlyItems(WUXC.ComboBox combo, bool centered, int offset)
+            {
+                if (centered) return;
+                if (combo.Items.Count > 1 + offset && combo.Items[1 + offset] is WUXC.ComboBoxItem leftStartItem)
+                    leftStartItem.IsEnabled = false;
+                if (combo.Items.Count > 3 + offset && combo.Items[3 + offset] is WUXC.ComboBoxItem rightIconsItem)
+                    rightIconsItem.IsEnabled = false;
+            }
+
+            monitorZoneCombo = Combo(
+                fiveZones,
+                (int)m.MonitorZone,
+                idx =>
+                {
+                    if (syncingUi) return;
+                    var z = (TaskbarAnchorZone)Math.Clamp(idx, 0, 4);
+                    m.MonitorZone = z;
+                    TaskbarLayoutCoordinator.FlagsFromMonitorZone(z, out m.OverlayOnLeft, out m.SnapToStart);
+                    m.MonitorZoneChanged?.Invoke(z);
+                    RefreshLayoutPreviewAndState();
+                });
+            DisableCenteredOnlyItems(monitorZoneCombo, taskbarCentered, 0);
+
+            mediaZoneCombo = Combo(
+                mediaZones,
+                m.MediaBarEnabled ? ((int)m.MediaZone + 1) : 0,
+                idx =>
+                {
+                    if (syncingUi) return;
+                    if (idx == 0)
+                    {
+                        m.MediaBarEnabled = false;
+                        m.MediaBarEnabledChanged?.Invoke(false);
+                    }
+                    else
+                    {
+                        m.MediaBarEnabled = true;
+                        m.MediaZone = (TaskbarAnchorZone)Math.Clamp(idx - 1, 0, 4);
+                        m.MediaBarEnabledChanged?.Invoke(true);
+                        m.MediaZoneChanged?.Invoke(m.MediaZone);
+                    }
+                    RefreshLayoutPreviewAndState();
+                });
+            DisableCenteredOnlyItems(mediaZoneCombo, taskbarCentered, 1);
+
+            lyricsZoneCombo = Combo(
+                fiveZones,
+                (int)m.LyricsZone,
+                idx =>
+                {
+                    if (syncingUi) return;
+                    m.LyricsZone = (TaskbarAnchorZone)Math.Clamp(idx, 0, 4);
+                    m.LyricsZoneChanged?.Invoke(m.LyricsZone);
+                    RefreshLayoutPreviewAndState();
+                });
+            DisableCenteredOnlyItems(lyricsZoneCombo, taskbarCentered, 0);
+
+            RebuildOrderRows();
+
+            var resetOrderBtn = FluentStyle.TextButton(Loc.T("settings.media.order.reset"));
+            FluentStyle.StyleButton(resetOrderBtn, ButtonLook.Standard);
+            resetOrderBtn.Click += (s, e) =>
+            {
+                curOrder.Clear();
+                curOrder.AddRange(TaskbarLayoutCoordinator.DefaultLayoutOrder);
+                m.MediaLayoutOrder = new List<string>(curOrder);
+                m.MediaLayoutOrderChanged?.Invoke(m.MediaLayoutOrder);
+                RebuildOrderRows();
+                RefreshLayoutPreviewAndState();
+            };
+
+            orderSectionHost = new WUXC.StackPanel { Spacing = 0 };
+            orderSectionHost.Children.Add(FluentStyle.Separator());
+            orderSectionHost.Children.Add(Row("settings.media.order.title", "settings.media.order.desc", resetOrderBtn));
+            orderSectionHost.Children.Add(orderListPanel);
+
+            panel.Children.Add(Card(
+                previewStrip,
+                presetGrid,
+                Row("settings.media.zone.monitor.title", "settings.media.zone.monitor.desc", monitorZoneCombo),
+                Row("settings.media.zone.media.title", "settings.media.zone.media.desc", mediaZoneCombo),
+                Row("settings.media.zone.lyrics.title", "settings.media.zone.lyrics.desc", lyricsZoneCombo),
+                orderSectionHost));
+
+            // 進階防碰撞與水平微調（1 層折疊卡，預設收合）
+            string advExpKey = "settings.media.advanced.title|settings.media.advanced.desc";
+            if (!_expanderOpen.ContainsKey(advExpKey)) _expanderOpen[advExpKey] = false;
+
+            var antiCollisionSwitch = Switch(m.TaskbarAntiCollision, v =>
+            {
+                m.TaskbarAntiCollision = v;
+                m.TaskbarAntiCollisionChanged?.Invoke(v);
+            });
+
+            (WUXC.StackPanel Box, WUXC.Slider Slider, WUXC.TextBlock Label) MakeOffsetSlider(int initVal, Action<int> onChanged)
+            {
+                var txt = FluentStyle.Secondary($"{initVal:+#;-#;0} px");
+                txt.MinWidth = 56;
+                txt.TextAlignment = WUX.TextAlignment.Right;
+                txt.VerticalAlignment = WUX.VerticalAlignment.Center;
+                txt.Margin = new Thickness(8, 0, 0, 0);
+
+                var sl = new WUXC.Slider
+                {
+                    Minimum = TaskbarLayoutCoordinator.MinOffsetDip,
+                    Maximum = TaskbarLayoutCoordinator.MaxOffsetDip,
+                    StepFrequency = 2,
+                    Value = Math.Clamp(initVal, TaskbarLayoutCoordinator.MinOffsetDip, TaskbarLayoutCoordinator.MaxOffsetDip),
+                    MinWidth = 160,
+                    HorizontalAlignment = WUX.HorizontalAlignment.Stretch,
+                };
+                sl.ValueChanged += (s, e) =>
+                {
+                    int v = (int)Math.Round(e.NewValue);
+                    txt.Text = $"{v:+#;-#;0} px";
+                    onChanged(v);
+                };
+                var box = new WUXC.StackPanel
+                {
+                    Orientation = WUXC.Orientation.Horizontal,
+                    VerticalAlignment = WUX.VerticalAlignment.Center,
+                    HorizontalAlignment = WUX.HorizontalAlignment.Right,
+                };
+                box.Children.Add(sl);
+                box.Children.Add(txt);
+                return (box, sl, txt);
+            }
+
+            var monOff = MakeOffsetSlider(m.MonitorOffsetPx, v => { m.MonitorOffsetPx = v; m.MonitorOffsetChanged?.Invoke(v); });
+            var medOff = MakeOffsetSlider(m.MediaOffsetPx, v => { m.MediaOffsetPx = v; m.MediaOffsetChanged?.Invoke(v); });
+            var lyrOff = MakeOffsetSlider(m.LyricsOffsetPx, v => { m.LyricsOffsetPx = v; m.LyricsOffsetChanged?.Invoke(v); });
+
+            var resetOffBtn = FluentStyle.TextButton(Loc.T("settings.media.offset.reset"));
+            FluentStyle.StyleButton(resetOffBtn, ButtonLook.Standard);
+            resetOffBtn.Click += (s, e) =>
+            {
+                monOff.Slider.Value = 0;
+                medOff.Slider.Value = 0;
+                lyrOff.Slider.Value = 0;
+                m.MonitorOffsetPx = 0;
+                m.MediaOffsetPx = 0;
+                m.LyricsOffsetPx = 0;
+                m.ResetLayoutOffsets?.Invoke();
+            };
+
+            panel.Children.Add(ExpanderCard(
+                "settings.media.advanced.title",
+                "settings.media.advanced.desc",
+                antiCollisionSwitch,
+                BodyRows(
+                    Row("settings.media.offset.monitor.title", "settings.media.offset.monitor.desc", monOff.Box),
+                    Row("settings.media.offset.media.title", "settings.media.offset.media.desc", medOff.Box),
+                    Row("settings.media.offset.lyrics.title", "settings.media.offset.lyrics.desc", lyrOff.Box),
+                    Row("settings.media.offset.reset.title", null, resetOffBtn)),
+                on: false,
+                dimWhenOff: false));
 
             panel.Children.Add(Section("settings.appearance.displays.title"));
             panel.Children.Add(DisplaysCard(m));
@@ -996,15 +1485,7 @@ namespace FluentMonitor.UI.SystemUi
             panel.Children.Add(Section("settings.appearance.floating.title"));
             panel.Children.Add(FloatingCard(m));
 
-            panel.Children.Add(Section("settings.appearance.order.title"));
-            panel.Children.Add(ItemOrderCard(m));
-
-            panel.Children.Add(Section("settings.appearance.section.system-effects"));
-            panel.Children.Add(EffectCard("settings.appearance.system-animation.title", "settings.appearance.system-animation.desc",
-                SystemEffects.AnimationsEnabled, SystemEffects.AnimationSettingsUri));
-            panel.Children.Add(EffectCard("settings.appearance.system-transparency.title", "settings.appearance.system-transparency.desc",
-                SystemEffects.TransparencyEnabled, SystemEffects.TransparencySettingsUri));
-
+            RefreshLayoutPreviewAndState();
             return panel;
         }
 
@@ -1503,9 +1984,33 @@ namespace FluentMonitor.UI.SystemUi
             return panel;
         }
 
-        private static UIElement BuildSamplingPage(SettingsModel m)
+        private static UIElement BuildMonitorPage(SettingsModel m)
         {
-            var panel = PagePanel("settings.nav.sampling");
+            var panel = PagePanel("settings.nav.monitor");
+
+            panel.Children.Add(Section("settings.monitor.section.appearance"));
+            panel.Children.Add(Card(
+                Row("settings.appearance.icon-labels.title", "settings.appearance.icon-labels.desc",
+                    Switch(m.IconLabels, on =>
+                    {
+                        m.IconLabels = on;
+                        m.IconLabelsChanged?.Invoke(on);
+                    })),
+                Row("settings.appearance.compact.title", "settings.appearance.compact.desc",
+                    Switch(m.CompactLayout, on =>
+                    {
+                        m.CompactLayout = on;
+                        m.CompactLayoutChanged?.Invoke(on);
+                    })),
+                Row("settings.appearance.separators.title", "settings.appearance.separators.desc",
+                    Switch(m.ShowSeparators, on =>
+                    {
+                        m.ShowSeparators = on;
+                        m.ShowSeparatorsChanged?.Invoke(on);
+                    }))));
+
+            panel.Children.Add(Section("settings.appearance.order.title"));
+            panel.Children.Add(ItemOrderCard(m));
 
             panel.Children.Add(Section("settings.sampling.section.metrics"));
             var metrics = new List<UIElement>();
@@ -1752,9 +2257,8 @@ namespace FluentMonitor.UI.SystemUi
         /// 卡片被藏起来之后唯一的路，所以这一页既是编辑器也是说明书：解析失败的原文显示在状态行，
         /// 冲突（RegisterHotKey 报 1409）由 <see cref="HotkeyService"/> 记在 Failures 里一并显示。
         /// </summary>
-        private static UIElement BuildHotkeysPage(SettingsModel m)
+        private static void AppendHotkeysSections(WUXC.StackPanel panel, SettingsModel m)
         {
-            var panel = PagePanel("settings.nav.hotkeys");
             panel.Children.Add(Section("settings.hotkeys.section"));
 
             var open = new WUXC.TextBox
@@ -1851,7 +2355,373 @@ namespace FluentMonitor.UI.SystemUi
                 Line("settings.hotkeys.recovery.reset"),
                 Line("settings.hotkeys.recovery.show-settings"),
                 Line("settings.hotkeys.recovery.quit")));
+        }
 
+        // ================================ media & lyrics ====================================
+
+        private static Action<bool> _mbConnectionHandler;
+        private static Action<Action<bool>> _mbConnectionUnsubscribe;
+
+        private static void DetachMusicBeeStatusSubscription()
+        {
+            if (_mbConnectionHandler != null && _mbConnectionUnsubscribe != null)
+            {
+                try { _mbConnectionUnsubscribe(_mbConnectionHandler); } catch { }
+            }
+            _mbConnectionHandler = null;
+            _mbConnectionUnsubscribe = null;
+        }
+
+        private static UIElement BuildMediaPage(SettingsModel m)
+        {
+            var panel = PagePanel("settings.nav.media");
+
+            WUXC.StackPanel mediaStyleHost = null;
+            WUXC.StackPanel lyricsSectionHost = null;
+            WUXC.StackPanel lyricsDetailsHost = null;
+
+            void RefreshMediaEnabledState()
+            {
+                bool mediaOn = m.MediaBarEnabled;
+                bool lyricsOn = mediaOn && m.MediaLyricsEnabled;
+                if (mediaStyleHost != null)
+                {
+                    mediaStyleHost.IsHitTestVisible = mediaOn;
+                    mediaStyleHost.Opacity = mediaOn ? 1.0 : FluentStyle.BodyOffOpacity;
+                }
+                if (lyricsSectionHost != null)
+                {
+                    lyricsSectionHost.IsHitTestVisible = mediaOn;
+                    lyricsSectionHost.Opacity = mediaOn ? 1.0 : FluentStyle.BodyOffOpacity;
+                }
+                if (lyricsDetailsHost != null)
+                {
+                    lyricsDetailsHost.IsHitTestVisible = lyricsOn;
+                    lyricsDetailsHost.Opacity = lyricsOn ? 1.0 : FluentStyle.BodyOffOpacity;
+                }
+            }
+
+            // ==================== 1. 媒體播放器外觀與 MusicBee 橋接 ====================
+            panel.Children.Add(Section("settings.media.section.player"));
+
+            var mediaEnabledSwitch = Switch(m.MediaBarEnabled, v =>
+            {
+                m.MediaBarEnabled = v;
+                m.MediaBarEnabledChanged?.Invoke(v);
+                RefreshMediaEnabledState();
+            });
+
+            var controlsModeCombo = Combo(
+                new[]
+                {
+                    "settings.media.controls.hover",
+                    "settings.media.controls.always",
+                },
+                Math.Clamp(m.MediaControlsModeIndex, 0, 1),
+                idx =>
+                {
+                    m.MediaControlsModeIndex = idx;
+                    m.MediaControlsModeChanged?.Invoke(idx);
+                });
+
+            var mediaWidthText = FluentStyle.Secondary($"{m.MediaBarWidth} px");
+            mediaWidthText.MinWidth = 52;
+            mediaWidthText.TextAlignment = WUX.TextAlignment.Right;
+            mediaWidthText.VerticalAlignment = WUX.VerticalAlignment.Center;
+            mediaWidthText.Margin = new Thickness(8, 0, 0, 0);
+
+            var mediaWidthSlider = new WUXC.Slider
+            {
+                Minimum = TaskbarLayoutCoordinator.MinMediaWidthDip,
+                Maximum = TaskbarLayoutCoordinator.MaxMediaWidthDip,
+                StepFrequency = 10,
+                Value = Math.Clamp(m.MediaBarWidth, TaskbarLayoutCoordinator.MinMediaWidthDip, TaskbarLayoutCoordinator.MaxMediaWidthDip),
+                MinWidth = 160,
+                HorizontalAlignment = WUX.HorizontalAlignment.Stretch,
+            };
+            mediaWidthSlider.ValueChanged += (s, e) =>
+            {
+                int px = (int)Math.Round(e.NewValue);
+                mediaWidthText.Text = $"{px} px";
+                m.MediaBarWidth = px;
+                m.MediaBarWidthChanged?.Invoke(px);
+            };
+            var mediaWidthBox = new WUXC.StackPanel
+            {
+                Orientation = WUXC.Orientation.Horizontal,
+                VerticalAlignment = WUX.VerticalAlignment.Center,
+                HorizontalAlignment = WUX.HorizontalAlignment.Right,
+            };
+            mediaWidthBox.Children.Add(mediaWidthSlider);
+            mediaWidthBox.Children.Add(mediaWidthText);
+
+            var mbStatus = new WUXC.TextBlock
+            {
+                FontSize = FluentStyle.SecondarySize,
+                VerticalAlignment = WUX.VerticalAlignment.Center,
+            };
+            void UpdateMusicBeeStatus()
+            {
+                bool connected = m.IsMusicBeeConnected?.Invoke() == true;
+                mbStatus.Text = Loc.T(connected ? "settings.media.musicbee.connected" : "settings.media.musicbee.disconnected");
+                mbStatus.Foreground = connected
+                    ? ThemeBrush("SystemFillColorSuccessBrush")
+                    : FluentStyle.SecondaryText();
+            }
+            UpdateMusicBeeStatus();
+
+            var mbInstallHint = new WUXC.TextBlock
+            {
+                FontSize = FluentStyle.SecondarySize,
+                Foreground = FluentStyle.SecondaryText(),
+                TextWrapping = WUX.TextWrapping.Wrap,
+                Margin = new Thickness(4, 2, 4, 4),
+                Visibility = WUX.Visibility.Collapsed,
+            };
+
+            var mbInstallBtn = FluentStyle.TextButton(Loc.T("settings.media.musicbee.install.btn"));
+            FluentStyle.StyleButton(mbInstallBtn, ButtonLook.Standard);
+            mbInstallBtn.Margin = new Thickness(10, 0, 0, 0);
+            mbInstallBtn.Click += (s, e) =>
+            {
+                if (m.InstallMusicBeePlugin == null) return;
+                var res = m.InstallMusicBeePlugin();
+                if (res.Cancelled) return;
+                if (res.Ok)
+                {
+                    mbInstallHint.Foreground = ThemeBrush("SystemFillColorSuccessBrush");
+                    mbInstallHint.Text = res.NeedsRestart
+                        ? Loc.F("settings.media.musicbee.install.ok-restart", res.TargetPath)
+                        : Loc.F("settings.media.musicbee.install.ok", res.TargetPath);
+                    mbInstallHint.Visibility = WUX.Visibility.Visible;
+                    FluentStyle.FlashButtonLabel(mbInstallBtn, Loc.T("settings.media.musicbee.install.done"), Loc.T("settings.media.musicbee.install.btn"));
+                }
+                else
+                {
+                    mbInstallHint.Foreground = ThemeBrush("SystemFillColorCriticalBrush");
+                    mbInstallHint.Text = string.IsNullOrEmpty(res.ErrorDetail)
+                        ? Loc.T(res.ErrorKey ?? "settings.media.musicbee.install.err-generic")
+                        : Loc.F(res.ErrorKey ?? "settings.media.musicbee.install.err-generic", res.ErrorDetail);
+                    mbInstallHint.Visibility = WUX.Visibility.Visible;
+                }
+                UpdateMusicBeeStatus();
+            };
+
+            var mbRight = new WUXC.StackPanel
+            {
+                Orientation = WUXC.Orientation.Horizontal,
+                VerticalAlignment = WUX.VerticalAlignment.Center,
+                HorizontalAlignment = WUX.HorizontalAlignment.Right,
+            };
+            mbRight.Children.Add(mbStatus);
+            mbRight.Children.Add(mbInstallBtn);
+
+            DetachMusicBeeStatusSubscription();
+            if (m.SubscribeMusicBeeConnection != null)
+            {
+                var dq = mbStatus.DispatcherQueue;
+                Action<bool> handler = _ =>
+                {
+                    try { dq?.TryEnqueue(UpdateMusicBeeStatus); } catch { }
+                };
+                _mbConnectionHandler = handler;
+                _mbConnectionUnsubscribe = m.UnsubscribeMusicBeeConnection;
+                m.SubscribeMusicBeeConnection(handler);
+            }
+
+            var mediaScrollCombo = Combo(
+                new[]
+                {
+                    "settings.media.lyrics.scroll.loop",
+                    "settings.media.lyrics.scroll.bounce",
+                },
+                Math.Max(0, Math.Min(1, m.MediaTitleScrollModeIndex)),
+                idx =>
+                {
+                    m.MediaTitleScrollModeIndex = idx;
+                    m.MediaTitleScrollModeChanged?.Invoke(idx);
+                });
+
+            mediaStyleHost = new WUXC.StackPanel { Spacing = 0 };
+            mediaStyleHost.Children.Add(Row("settings.media.controls.title", "settings.media.controls.desc", controlsModeCombo));
+            mediaStyleHost.Children.Add(FluentStyle.Separator());
+            mediaStyleHost.Children.Add(Row("settings.media.width.title", "settings.media.width.desc", mediaWidthBox));
+            mediaStyleHost.Children.Add(FluentStyle.Separator());
+            mediaStyleHost.Children.Add(Row("settings.media.scroll.title", "settings.media.scroll.desc", mediaScrollCombo));
+
+            panel.Children.Add(Card(
+                Row("menu.media.show-bar", "settings.media.zone.media.desc", mediaEnabledSwitch),
+                mediaStyleHost,
+                Row("settings.media.musicbee.title", "settings.media.musicbee.desc", mbRight),
+                mbInstallHint));
+
+            // ==================== 2. 固定寬度歌詞欄 ====================
+            lyricsSectionHost = new WUXC.StackPanel { Spacing = 0 };
+            lyricsSectionHost.Children.Add(Section("settings.media.section.lyrics"));
+
+            var lyricsSwitch = Switch(m.MediaLyricsEnabled, v =>
+            {
+                m.MediaLyricsEnabled = v;
+                m.MediaLyricsEnabledChanged?.Invoke(v);
+                RefreshMediaEnabledState();
+            });
+
+            var bilingualSwitch = Switch(m.MediaLyricsBilingual, v =>
+            {
+                m.MediaLyricsBilingual = v;
+                m.MediaLyricsBilingualChanged?.Invoke(v);
+            });
+
+            var widthText = FluentStyle.Secondary($"{m.MediaLyricsWidth} px");
+            widthText.MinWidth = 52;
+            widthText.TextAlignment = WUX.TextAlignment.Right;
+            widthText.VerticalAlignment = WUX.VerticalAlignment.Center;
+            widthText.Margin = new Thickness(8, 0, 0, 0);
+
+            var widthSlider = new WUXC.Slider
+            {
+                Minimum = MediaTaskbarWindow.MinLyricsWidthDip,
+                Maximum = MediaTaskbarWindow.MaxLyricsWidthDip,
+                StepFrequency = 10,
+                Value = Math.Clamp(m.MediaLyricsWidth, MediaTaskbarWindow.MinLyricsWidthDip, MediaTaskbarWindow.MaxLyricsWidthDip),
+                MinWidth = 160,
+                HorizontalAlignment = WUX.HorizontalAlignment.Stretch,
+            };
+            widthSlider.ValueChanged += (s, e) =>
+            {
+                int px = (int)Math.Round(e.NewValue);
+                widthText.Text = $"{px} px";
+                m.MediaLyricsWidth = px;
+                m.MediaLyricsWidthChanged?.Invoke(px);
+            };
+            var widthBox = new WUXC.StackPanel
+            {
+                Orientation = WUXC.Orientation.Horizontal,
+                VerticalAlignment = WUX.VerticalAlignment.Center,
+                HorizontalAlignment = WUX.HorizontalAlignment.Right,
+            };
+            widthBox.Children.Add(widthSlider);
+            widthBox.Children.Add(widthText);
+
+            var scrollCombo = Combo(
+                new[]
+                {
+                    "settings.media.lyrics.scroll.loop",
+                    "settings.media.lyrics.scroll.bounce",
+                },
+                Math.Max(0, Math.Min(1, m.MediaLyricsScrollModeIndex)),
+                idx =>
+                {
+                    m.MediaLyricsScrollModeIndex = idx;
+                    m.MediaLyricsScrollModeChanged?.Invoke(idx);
+                });
+
+            var dirInput = new WUXC.TextBox
+            {
+                Text = m.MediaLocalLyricsDir ?? "",
+                MinWidth = 190,
+                HorizontalAlignment = WUX.HorizontalAlignment.Stretch,
+            };
+            FluentStyle.StyleTextBox(dirInput);
+            var dirBrowse = FluentStyle.TextButton(Loc.T("settings.media.lyrics.local-dir.browse"));
+            dirBrowse.Margin = new Thickness(6, 0, 0, 0);
+            dirBrowse.Click += (s, e) =>
+            {
+                string picked = m.BrowseMediaLyricsDir?.Invoke((dirInput.Text ?? "").Trim());
+                if (!string.IsNullOrWhiteSpace(picked))
+                {
+                    dirInput.Text = picked;
+                    m.MediaLocalLyricsDir = picked;
+                    m.MediaLocalLyricsDirChanged?.Invoke(picked);
+                }
+            };
+            var dirApply = FluentStyle.TextButton(Loc.T("settings.media.lyrics.local-dir.apply"));
+            dirApply.Margin = new Thickness(6, 0, 0, 0);
+            dirApply.Click += (s, e) =>
+            {
+                string val = (dirInput.Text ?? "").Trim();
+                m.MediaLocalLyricsDir = val;
+                m.MediaLocalLyricsDirChanged?.Invoke(val);
+                FluentStyle.FlashButtonLabel(dirApply, "✓", Loc.T("settings.media.lyrics.local-dir.apply"));
+            };
+            var dirRow = new WUXC.StackPanel
+            {
+                Orientation = WUXC.Orientation.Horizontal,
+                VerticalAlignment = WUX.VerticalAlignment.Center,
+                HorizontalAlignment = WUX.HorizontalAlignment.Right,
+            };
+            dirRow.Children.Add(dirInput);
+            dirRow.Children.Add(dirBrowse);
+            dirRow.Children.Add(dirApply);
+
+            var onlineSwitch = Switch(m.MediaLyricsOnline, v =>
+            {
+                m.MediaLyricsOnline = v;
+                m.MediaLyricsOnlineChanged?.Invoke(v);
+            });
+
+            var offsetText = FluentStyle.Secondary($"{m.MediaLyricsOffsetMs:+#;-#;0} ms");
+            offsetText.MinWidth = 64;
+            offsetText.TextAlignment = WUX.TextAlignment.Right;
+            offsetText.VerticalAlignment = WUX.VerticalAlignment.Center;
+            offsetText.Margin = new Thickness(8, 0, 0, 0);
+
+            var offsetSlider = new WUXC.Slider
+            {
+                Minimum = -2000,
+                Maximum = 2000,
+                StepFrequency = 50,
+                Value = Math.Max(-2000, Math.Min(2000, m.MediaLyricsOffsetMs)),
+                MinWidth = 160,
+                HorizontalAlignment = WUX.HorizontalAlignment.Stretch,
+            };
+            offsetSlider.ValueChanged += (s, e) =>
+            {
+                int ms = (int)Math.Round(e.NewValue);
+                offsetText.Text = $"{ms:+#;-#;0} ms";
+                m.MediaLyricsOffsetMs = ms;
+                m.MediaLyricsOffsetChanged?.Invoke(ms);
+            };
+            var offsetBox = new WUXC.StackPanel
+            {
+                Orientation = WUXC.Orientation.Horizontal,
+                VerticalAlignment = WUX.VerticalAlignment.Center,
+                HorizontalAlignment = WUX.HorizontalAlignment.Right,
+            };
+            offsetBox.Children.Add(offsetSlider);
+            offsetBox.Children.Add(offsetText);
+
+            var clearCacheBtn = FluentStyle.TextButton(Loc.T("settings.media.lyrics.cache.clear"));
+            FluentStyle.StyleButton(clearCacheBtn, ButtonLook.Standard);
+            clearCacheBtn.Click += (s, e) =>
+            {
+                int n = m.ClearLyricsCache?.Invoke() ?? 0;
+                FluentStyle.FlashButtonLabel(clearCacheBtn, Loc.F("settings.media.lyrics.cache.cleared", n), Loc.T("settings.media.lyrics.cache.clear"));
+            };
+
+            lyricsDetailsHost = new WUXC.StackPanel { Spacing = 0 };
+            var detailRows = new UIElement[]
+            {
+                Row("settings.media.lyrics.bilingual.title", "settings.media.lyrics.bilingual.desc", bilingualSwitch),
+                Row("settings.media.lyrics.width.title", "settings.media.lyrics.width.desc", widthBox),
+                Row("settings.media.lyrics.scroll.title", "settings.media.lyrics.scroll.desc", scrollCombo),
+                Row("settings.media.lyrics.local-dir.title", "settings.media.lyrics.local-dir.desc", dirRow),
+                Row("settings.media.lyrics.online.title", "settings.media.lyrics.online.desc", onlineSwitch),
+                Row("settings.media.lyrics.offset.title", "settings.media.lyrics.offset.desc", offsetBox),
+                Row("settings.media.lyrics.cache.title", "settings.media.lyrics.cache.desc", clearCacheBtn),
+            };
+            for (int i = 0; i < detailRows.Length; i++)
+            {
+                if (i > 0) lyricsDetailsHost.Children.Add(FluentStyle.Separator());
+                lyricsDetailsHost.Children.Add(detailRows[i]);
+            }
+
+            lyricsSectionHost.Children.Add(Card(
+                Row("settings.media.lyrics.enabled.title", "settings.media.lyrics.enabled.desc", lyricsSwitch),
+                lyricsDetailsHost));
+            panel.Children.Add(lyricsSectionHost);
+
+            RefreshMediaEnabledState();
             return panel;
         }
 
@@ -1972,6 +2842,12 @@ namespace FluentMonitor.UI.SystemUi
             panel.Children.Add(Card(headerRow, progressBar, notesHost, actionHost));
             ApplyUpdateSnapshot(m.GetUpdateSnapshot?.Invoke() ?? UpdateSnapshot.Idle());
 
+            panel.Children.Add(Section("settings.appearance.section.system-effects"));
+            panel.Children.Add(EffectCard("settings.appearance.system-animation.title", "settings.appearance.system-animation.desc",
+                SystemEffects.AnimationsEnabled, SystemEffects.AnimationSettingsUri));
+            panel.Children.Add(EffectCard("settings.appearance.system-transparency.title", "settings.appearance.system-transparency.desc",
+                SystemEffects.TransparencyEnabled, SystemEffects.TransparencySettingsUri));
+
             return panel;
         }
 
@@ -2057,6 +2933,7 @@ namespace FluentMonitor.UI.SystemUi
         internal static void OnWindowClosed()
         {
             StopPillBoard();
+            DetachMusicBeeStatusSubscription();
             _aboutViews = null;
             _aboutUpdateDot = null;
             _pagePanel = null;

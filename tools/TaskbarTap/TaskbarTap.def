@@ -1,0 +1,4 @@
+LIBRARY FluentMonitor.TaskbarTap.dll
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE

@@ -28,10 +28,24 @@ namespace FluentMonitor.UI.SystemUi
     internal sealed class DetailWindowHost : IDisposable
     {
         private const int DismissPollMs = 80;
+        private const double OpenAnimMs = 230.0;
+        private const double OpenFadeMs = 110.0;
+        private const double CloseAnimMs = 155.0;
+        private const double SlideDip = 36.0;
+
+        private enum AnimMode { None, Opening, Closing }
 
         private WinUIWindow _window;
         private IntPtr _hwnd;
         private DispatcherTimer _dismissTimer;
+        private DispatcherTimer _animTimer;
+        private AnimMode _animMode;
+        private long _animStartTicks;
+        private int _animFrameLeft;
+        private int _animStartFrameTop;
+        private int _animTargetFrameTop;
+        private double _animStartOpacity = 1.0;
+        private Action _pendingOnHidden;
         private bool _pinned;
         private bool _suppressDismiss;
         private bool _buttonsUp;
@@ -55,6 +69,12 @@ namespace FluentMonitor.UI.SystemUi
         internal event Action<bool> MaterialChanged;
 
         internal bool IsOpen { get; private set; }
+        internal bool IsClosing => _animMode == AnimMode.Closing;
+        internal long LastLightDismissTicks { get; private set; }
+
+        internal bool WasRecentlyLightDismissed(int windowMs = 350)
+            => LastLightDismissTicks > 0
+               && (System.Diagnostics.Stopwatch.GetTimestamp() - LastLightDismissTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency < windowMs;
 
         internal event Action Dismissed;
         internal event Action Closed;
@@ -104,8 +124,9 @@ namespace FluentMonitor.UI.SystemUi
 
             Logger.Info(string.Format(
                 System.Globalization.CultureInfo.InvariantCulture,
-                "详情浮窗已创建：WinUI 窗口 hwnd=0x{0:X8}、材质={1}（MicaSurface 当前状态：{2}）",
-                _hwnd.ToInt64(), HasMaterial ? "Mica" : "不透明 Fluent 表面（无材质）",
+                "详情浮窗已创建：WinUI 窗口 hwnd=0x{0:X8}、材质={1}（状态：{2}）",
+                _hwnd.ToInt64(),
+                HasMaterial ? "Mica" : "不透明 Fluent 表面（无材质）",
                 _surface != null ? _surface.State : "无"));
         }
 
@@ -142,15 +163,17 @@ namespace FluentMonitor.UI.SystemUi
 
         private void AttachMaterial()
         {
-            if (_window == null || _disposed || _surface != null)
+            if (_window == null || _disposed)
             {
                 return;
             }
 
-            // The controller's theme comes from the tree it paints behind, not from a process-wide
-            // flag: a live switch and a per-window RequestedTheme both change ActualTheme only (§67).
-            // Bench isolation only (gdi-nomica): no controller at all, so the popup keeps the
-            // opaque fallback layer and the composition path contributes nothing to the slope.
+
+            if (_surface != null)
+            {
+                return;
+            }
+
             if (Bench.BenchSwitches.SuppressMica)
             {
                 HasMaterial = false;
@@ -182,6 +205,7 @@ namespace FluentMonitor.UI.SystemUi
         /// attach corrects it if attaching fails where it previously succeeded.</summary>
         private void DetachMaterial()
         {
+
             if (_surface == null)
             {
                 return;
@@ -218,6 +242,8 @@ namespace FluentMonitor.UI.SystemUi
                 return;
             }
 
+            bool wasClosing = _animMode == AnimMode.Closing;
+            StopAnim(invokePendingHidden: false);
             _showBecameVisible = false;
 
             // Re-attach before the window is shown: Hide() released it, and doing it here means the
@@ -231,16 +257,24 @@ namespace FluentMonitor.UI.SystemUi
             _suppressDismiss = true;
             try
             {
+                bool animateOpen = (!_visible || wasClosing) && FluentStyle.MotionOn;
+                int slidePx = animateOpen ? GetSlidePx() : 0;
+
                 // ResizeClient is DPI-aware (the settings window renders with it), and the position
                 // has to be applied to the CLIENT rect: with the border kept, AppWindow.Move places
                 // the OUTER frame, which would push the surface right by the border width and hang it
                 // over the taskbar by the bottom border (measured 2026-11-26: client landed at
                 // x=16 for a requested x=8, bottom 1423 for a taskbar top of 1392).
                 ResizeClient(new SizeInt32(Math.Max(1, widthPx), Math.Max(1, heightPx)));
-                PlaceClient(left, top);
+                PlaceClient(left, top + slidePx);
 
                 if (!_visible)
                 {
+                    if (animateOpen && _content != null)
+                        _content.Opacity = 0;
+                    else if (_content != null)
+                        _content.Opacity = 1;
+
                     _visible = true;
                     _showBecameVisible = true;
                     // WinUI needs one real activation for the window to composite its content; it
@@ -257,6 +291,18 @@ namespace FluentMonitor.UI.SystemUi
                         "详情浮窗前台：hwnd=0x{0:X8} 前台=0x{1:X8} 命中={2}",
                         _hwnd.ToInt64(), WindowInterop.GetForegroundWindow().ToInt64(),
                         WindowInterop.GetForegroundWindow() == _hwnd));
+                }
+                else if (!animateOpen && _content != null)
+                {
+                    _content.Opacity = 1;
+                }
+
+                if (animateOpen)
+                {
+                    ComputeFrameOrigin(left, top, out int frameLeft, out int targetFrameTop);
+                    int startFrameTop = targetFrameTop + slidePx;
+                    MoveFrameFast(frameLeft, startFrameTop);
+                    StartWindowAnim(AnimMode.Opening, frameLeft, startFrameTop, targetFrameTop, null);
                 }
 
                 IsOpen = true;
@@ -401,20 +447,177 @@ namespace FluentMonitor.UI.SystemUi
             }
         }
 
-        internal void Hide()
+        internal void Hide(bool animate = true, Action onHidden = null)
         {
             IsOpen = false;
             _dismissTimer?.Stop();
 
+            if (_disposed || _hwnd == IntPtr.Zero || !_visible)
+            {
+                StopAnim(invokePendingHidden: false);
+                DetachMaterial();
+                try { onHidden?.Invoke(); } catch { }
+                return;
+            }
+
+            if (!animate || !FluentStyle.MotionOn)
+            {
+                FinishHideNow(onHidden);
+                return;
+            }
+
+            // 若已在收起動畫中（例如 Dismiss() 觸發後 Park() 再次呼叫 Hide），不重頭滑動，只掛上收尾回呼
+            if (_animMode == AnimMode.Closing)
+            {
+                if (onHidden != null)
+                {
+                    var prev = _pendingOnHidden;
+                    _pendingOnHidden = prev == null ? onHidden : () => { prev(); onHidden(); };
+                }
+                return;
+            }
+
+            // 像開始選單一樣由當前位置平滑向下收起並淡出，完成後再真正隱藏並釋放材質
+            StopAnim(invokePendingHidden: false);
+            int slidePx = GetSlidePx();
+            if (WindowInterop.GetWindowRect(_hwnd, out WindowInterop.RECT frame))
+            {
+                StartWindowAnim(AnimMode.Closing, frame.left, frame.top, frame.top + slidePx, onHidden);
+            }
+            else
+            {
+                FinishHideNow(onHidden);
+            }
+        }
+
+        private void FinishHideNow(Action onHidden)
+        {
+            StopAnim(invokePendingHidden: false);
             if (_hwnd != IntPtr.Zero && _visible)
             {
                 WindowInterop.ShowWindow(_hwnd, WindowInterop.SW_HIDE);
                 _visible = false;
             }
+            if (_content != null) _content.Opacity = 1;
 
             // Nothing is visible any more: give the compositor target and the controller's buffers back
             // instead of keeping them for a hidden window. Show() attaches a fresh surface.
             DetachMaterial();
+            try { onHidden?.Invoke(); } catch { }
+        }
+
+        private int GetSlidePx()
+        {
+            uint dpi = 96;
+            try { if (_hwnd != IntPtr.Zero) dpi = WindowInterop.GetDpiForWindow(_hwnd); } catch { }
+            if (dpi < 48) dpi = 96;
+            return Math.Max(12, (int)Math.Round(SlideDip * (dpi / 96.0)));
+        }
+
+        private void ComputeFrameOrigin(int clientLeft, int clientTop, out int frameLeft, out int frameTop)
+        {
+            frameLeft = clientLeft;
+            frameTop = clientTop;
+            try
+            {
+                if (WindowInterop.GetWindowRect(_hwnd, out WindowInterop.RECT frame))
+                {
+                    var origin = new WindowInterop.POINT { x = 0, y = 0 };
+                    if (WindowInterop.ClientToScreen(_hwnd, ref origin))
+                    {
+                        frameLeft = clientLeft - (origin.x - frame.left);
+                        frameTop = clientTop - (origin.y - frame.top);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void MoveFrameFast(int frameLeft, int frameTop)
+        {
+            if (_hwnd == IntPtr.Zero) return;
+            try
+            {
+                WindowInterop.SetWindowPos(_hwnd, IntPtr.Zero, frameLeft, frameTop, 0, 0,
+                    WindowInterop.SWP_NOSIZE | WindowInterop.SWP_NOZORDER | WindowInterop.SWP_NOACTIVATE);
+            }
+            catch { }
+        }
+
+        private void StartWindowAnim(AnimMode mode, int frameLeft, int startFrameTop, int targetFrameTop, Action onHidden)
+        {
+            _animMode = mode;
+            _animStartTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            _animFrameLeft = frameLeft;
+            _animStartFrameTop = startFrameTop;
+            _animTargetFrameTop = targetFrameTop;
+            _animStartOpacity = _content != null ? _content.Opacity : 1.0;
+            _pendingOnHidden = onHidden;
+
+            if (_animTimer == null)
+            {
+                _animTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(12) };
+                _animTimer.Tick += OnAnimTick;
+            }
+            _animTimer.Start();
+        }
+
+        private void StopAnim(bool invokePendingHidden)
+        {
+            _animTimer?.Stop();
+            _animMode = AnimMode.None;
+            var cb = _pendingOnHidden;
+            _pendingOnHidden = null;
+            if (invokePendingHidden && cb != null)
+            {
+                try { cb(); } catch { }
+            }
+        }
+
+        private void OnAnimTick(object sender, object e)
+        {
+            if (_disposed || _hwnd == IntPtr.Zero || _animMode == AnimMode.None)
+            {
+                StopAnim(invokePendingHidden: false);
+                return;
+            }
+
+            double elapsedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - _animStartTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+            if (_animMode == AnimMode.Opening)
+            {
+                double t = Math.Clamp(elapsedMs / OpenAnimMs, 0.0, 1.0);
+                double ease = 1.0 - Math.Pow(1.0 - t, 4.0); // Strong ease-out（開始選單向上彈出感）
+                int curTop = (int)Math.Round(_animStartFrameTop + (_animTargetFrameTop - _animStartFrameTop) * ease);
+                MoveFrameFast(_animFrameLeft, curTop);
+
+                if (_content != null)
+                    _content.Opacity = Math.Clamp(elapsedMs / OpenFadeMs, 0.0, 1.0);
+
+                if (t >= 1.0)
+                {
+                    MoveFrameFast(_animFrameLeft, _animTargetFrameTop);
+                    if (_content != null) _content.Opacity = 1.0;
+                    StopAnim(invokePendingHidden: false);
+                }
+            }
+            else if (_animMode == AnimMode.Closing)
+            {
+                double t = Math.Clamp(elapsedMs / CloseAnimMs, 0.0, 1.0);
+                double ease = t * t * t; // Cubic ease-in（開始選單向下收起感）
+                int curTop = (int)Math.Round(_animStartFrameTop + (_animTargetFrameTop - _animStartFrameTop) * ease);
+                MoveFrameFast(_animFrameLeft, curTop);
+
+                if (_content != null)
+                    _content.Opacity = Math.Max(0.0, _animStartOpacity * (1.0 - Math.Pow(t, 1.4)));
+
+                if (t >= 1.0)
+                {
+                    var cb = _pendingOnHidden;
+                    _pendingOnHidden = null;
+                    FinishHideNow(cb);
+                }
+            }
         }
 
         public void Dispose()
@@ -426,6 +629,8 @@ namespace FluentMonitor.UI.SystemUi
 
             _disposed = true;
             IsOpen = false;
+            StopAnim(invokePendingHidden: false);
+            _animTimer = null;
             _dismissTimer?.Stop();
             _dismissTimer = null;
 
@@ -497,6 +702,7 @@ namespace FluentMonitor.UI.SystemUi
                 Logger.WarnOnce("detail-material-event", "详情浮窗材质状态回调失败", ex);
             }
         }
+
 
         /// <summary>Best-effort foreground hand-off for an elevated process: plain
         /// SetForegroundWindow is refused, so the calling thread temporarily attaches to the
@@ -603,6 +809,7 @@ namespace FluentMonitor.UI.SystemUi
         {
             if (_disposed) return;
 
+            LastLightDismissTicks = System.Diagnostics.Stopwatch.GetTimestamp();
             IsOpen = false;
             _dismissTimer?.Stop();
             Hide();
@@ -619,6 +826,7 @@ namespace FluentMonitor.UI.SystemUi
                 _surface.PaintedChanged -= OnSurfacePaintedChanged;
                 _surface = null;
             }
+
             IsOpen = false;
             _visible = false;
             _hwnd = IntPtr.Zero;

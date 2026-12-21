@@ -1,4 +1,4 @@
-# 一键打包（.NET 8 + Windows App SDK）：Release 发布 → 解析版本号 → 产出可分发文件夹 + zip + sha256（可选签名）。
+﻿# 一键打包（.NET 8 + Windows App SDK）：Release 发布 → 解析版本号 → 产出可分发文件夹 + zip + sha256（可选签名）。
 # 人类与 CI 共用；CI 的签名凭证全部经环境变量交给 tools/sign.ps1（见其顶部的证书来源列表）。
 # 兼容 Windows PowerShell 5.1 与 PowerShell 7：不使用三元运算符、??、-AsHashtable 等 PS7 专有语法。
 #
@@ -114,7 +114,7 @@ try {
         throw "发布目录缺少 FluentMonitor.exe：$payload（先跑 dotnet publish，或去掉 -SkipPublish）"
     }
     # 发布目录里不要混进调试符号
-    Get-ChildItem -LiteralPath $payload -Filter *.pdb -File -ErrorAction SilentlyContinue |
+    Get-ChildItem -LiteralPath $payload -Filter *.pdb -Recurse -File -ErrorAction SilentlyContinue |
         ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
 
     # 3. 签名（必须在算 sha256 之前：发布出去的校验和必须对应发布出去的二进制）

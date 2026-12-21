@@ -394,6 +394,30 @@ count); 24 h stay in memory, older days are read back from `history\yyyy-MM-dd.c
 (`SeriesFromFiles`, today always comes from memory). Ranges ≤24 h use the memory ring, longer ones
 (7 days) mix CSV + memory.
 
+## 21. 媒體播放器、工作列獨立空間佈局與同步歌詞
+
+| settings.yaml key | 預設值 | 接線與作用對象 |
+|---|---|---|
+| `layoutSchemaVersion` | `2` | `App.MigrateTaskbarLayoutIfNeeded`（首次升級若未手動設定 `overlayOnLeft`，自動套用左右平衡預設） |
+| `mediaBarEnabled` | `true` | `App.OnMediaBarEnabledChanged` → 啟停 `_media`、`_mediaBar`、`_lyricsBar` |
+| `monitorZone` / `mediaZone` / `lyricsZone` | 自動 / `LeftEdge` / `LeftEdge` | `App.OnMonitorZoneChanged` / `OnMediaZoneChanged` / `OnLyricsZoneChanged` → `TaskbarLayoutCoordinator`（五區獨立停靠：`LeftEdge`／`LeftOfStart`／`RightOfStart`／`RightOfIcons`／`LeftOfTray`；統一經 `TaskbarOverlayManager.SetMonitorZone` 傳遞；`RightOfStart` 經 `TaskbarSpacerClient` 透過 Windows 官方 `InitializeXamlDiagnosticsEx` 載入 `FluentMonitor.TaskbarTap.dll` 至 `explorer.exe` 動態調整主工作列 `StartButton.Margin.Right` 原生推開圖示，退出或管線中斷時自動歸零還原） |
+| `iconLabels` | `false` (`null`) | `App.OnIconLabelsChanged` → `TaskbarOverlayManager.SetIconLabels` → `TaskbarWindow`（`WM_APP_SET_METRICS`：以 13px Fluent 圖示取代文字標籤、調降欄寬下限約 35%，並通知 `_mediaBar.RequestLayoutRefresh()` 即時補位） |
+| `mediaLayoutOrder` | `["media","lyrics","monitor"]` | 同區域多元件的由左至右順序（`TaskbarLayoutCoordinator` 計算監控保留寬度與排列） |
+| `mediaControlsMode` | `OnHover` | `MediaTaskbarWindow[Media]` 播放按鈕顯示方式（`OnHover` 平時極簡僅封面＋曲名、移入零跳動平滑浮現；或 `Always` 常駐） |
+| `mediaBarWidth` | `210` (`160..340` DIP) | 媒體播放器固定寬度（`Always` 未設定時回退 `272` DIP） |
+| `taskbarAntiCollision` | `true` | `TaskbarLayoutCoordinator` 即時偵測 Start／TrayNotifyWnd 邊界，空間不足優先收窄／暫隱歌詞防碰撞 |
+| `monitorOffsetPx` / `mediaOffsetPx` / `lyricsOffsetPx` | `0` (`-200..200` DIP) | 三元件獨立水平微調偏移 |
+| `mediaLyricsEnabled` | `true` | 啟停獨立 `_lyricsBar` 視窗與重算保留寬度 |
+| `mediaLyricsBilingual` | `true` | `_lyricsBar` 工作列雙行雙語精湊／僅原文切換 |
+| `mediaLyricsWidth` | `240` (`120..480` DIP) | `_lyricsBar` 槽位固定寬度（防抖寫檔） |
+| `mediaTitleScrollMode` | `Loop` | `_mediaBar` 歌名／歌手捲動（`Loop`／`Bounce`） |
+| `mediaLyricsScrollMode` | `Loop` | `_lyricsBar`（`Loop`／`Bounce`） |
+| `mediaLocalLyricsDir` | `""` | `MediaController.UpdateSettings` → `LyricsEngine` 清快取重查 |
+| `mediaLyricsOnline` | `true` | `MediaController.UpdateSettings`（開關 LRCLIB 查詢） |
+| `mediaLyricsOffsetMs` | `0` (`-2000..2000`) | `App.OnMediaLyricsOffsetChanged` 或浮窗 `±100ms` 微調（防抖寫檔） |
+
+此外，LRCLIB 線上結果快取存放於安裝目錄下的 `cache/lyrics/*.json`（上限 300 檔，由 `UpdateApplier.ProtectedTopLevelNames` 保護，設定頁可一鍵清除）。
+
 ## Not in settings.yaml at all
 
 **开机自启动** — the scheduled task itself is the state (`src/StartupTask.cs`). Never add a

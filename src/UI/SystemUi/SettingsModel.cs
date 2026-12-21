@@ -25,6 +25,12 @@ namespace FluentMonitor.UI.SystemUi
         public bool AutoCheckUpdates;
         public Action<bool> AutoCheckUpdatesChanged;
 
+        public int LanguageIndex;                    // 0 zh-CN, 1 zh-TW, 2 en
+        public Action<int> LanguageChanged;
+
+        public int FontScaleIndex;                   // 0 small, 1 normal, 2 large, 3 xlarge
+        public Action<int> FontScaleChanged;
+
         // ---------- 外觀 → 主題與版面 ----------
         public int ThemeIndex;                       // 0 system, 1 light, 2 dark
         public Action<int> ThemeChanged;
@@ -35,6 +41,9 @@ namespace FluentMonitor.UI.SystemUi
 
         public bool CompactLayout;
         public Action<bool> CompactLayoutChanged;
+
+        public bool IconLabels;
+        public Action<bool> IconLabelsChanged;
 
         public bool ShowSeparators;
         public Action<bool> ShowSeparatorsChanged;
@@ -108,6 +117,54 @@ namespace FluentMonitor.UI.SystemUi
         public string ClashApiAddress;
         public string ClashApiSecret;
         public Action<bool, string, string> ClashApiChanged;
+
+        // ---------- 媒體與歌詞 / 工作列空間佈局 ----------
+        public bool MediaBarEnabled;
+        public Action<bool> MediaBarEnabledChanged;
+        public TaskbarAnchorZone MonitorZone;
+        public Action<TaskbarAnchorZone> MonitorZoneChanged;
+        public TaskbarAnchorZone MediaZone;
+        public Action<TaskbarAnchorZone> MediaZoneChanged;
+        public TaskbarAnchorZone LyricsZone;
+        public Action<TaskbarAnchorZone> LyricsZoneChanged;
+        public Action<string> ApplyLayoutPreset;
+        public int MediaControlsModeIndex;           // 0 OnHover, 1 Always
+        public Action<int> MediaControlsModeChanged;
+        public int MediaBarWidth;
+        public Action<int> MediaBarWidthChanged;
+        public int MediaTitleScrollModeIndex;        // 0 Loop, 1 Bounce
+        public Action<int> MediaTitleScrollModeChanged;
+        public bool TaskbarAntiCollision;
+        public Action<bool> TaskbarAntiCollisionChanged;
+        public int MonitorOffsetPx;
+        public Action<int> MonitorOffsetChanged;
+        public int MediaOffsetPx;
+        public Action<int> MediaOffsetChanged;
+        public int LyricsOffsetPx;
+        public Action<int> LyricsOffsetChanged;
+        public Action ResetLayoutOffsets;
+        public bool MediaLyricsEnabled;
+        public Action<bool> MediaLyricsEnabledChanged;
+        public bool MediaLyricsBilingual;
+        public Action<bool> MediaLyricsBilingualChanged;
+        public int MediaLyricsWidth;
+        public Action<int> MediaLyricsWidthChanged;
+        public int MediaLyricsScrollModeIndex;       // 0 Loop, 1 Bounce
+        public Action<int> MediaLyricsScrollModeChanged;
+        public string MediaLocalLyricsDir;
+        public Action<string> MediaLocalLyricsDirChanged;
+        public Func<string, string> BrowseMediaLyricsDir;
+        public bool MediaLyricsOnline;
+        public Action<bool> MediaLyricsOnlineChanged;
+        public int MediaLyricsOffsetMs;
+        public Action<int> MediaLyricsOffsetChanged;
+        public Func<int> ClearLyricsCache;
+        public IReadOnlyList<string> MediaLayoutOrder;
+        public Action<IReadOnlyList<string>> MediaLayoutOrderChanged;
+        public Func<bool> IsMusicBeeConnected;
+        public Action<Action<bool>> SubscribeMusicBeeConnection;
+        public Action<Action<bool>> UnsubscribeMusicBeeConnection;
+        public Func<MusicBeePluginInstaller.InstallResult> InstallMusicBeePlugin;
 
         // ---------- 關於 ----------
         public Func<SystemSnapshot> SnapshotProvider;
