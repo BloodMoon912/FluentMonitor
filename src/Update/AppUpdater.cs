@@ -611,32 +611,56 @@ namespace FluentMonitor
         }
 
         /// <summary>
-        /// Compares numeric version cores (e.g. "v26.11.3" vs "26.11.2-BM" -> +1).
-        /// Strips any branding suffix after '-' so "26.11.2-BM" and "v26.11.2" compare equal.
-        /// Returns 0 if either string cannot be parsed safely.
+        /// Compares version strings with optional post-'-' suffixes (e.g. "26.12.22-FixUI" vs
+        /// "26.12.22" -> +1, "26.12.23" vs "26.12.22-FixUI" -> +1).
+        /// Numeric cores are compared first; when equal, the legacy branding suffix "-BM" is
+        /// treated as empty while meaningful release suffixes (e.g. "-FixUI") compare as newer
+        /// than a bare numeric release of the same core. Returns 0 if either string cannot be parsed.
         /// </summary>
         internal static int CompareVersions(string candidate, string current)
         {
-            if (!TryParseNumericParts(candidate, out int[] a) || !TryParseNumericParts(current, out int[] b))
+            if (!TryParseVersionParts(candidate, out int[] a, out string suffixA)
+                || !TryParseVersionParts(current, out int[] b, out string suffixB))
+            {
                 return 0;
+            }
 
             for (int i = 0; i < 4; i++)
             {
                 if (a[i] != b[i]) return a[i].CompareTo(b[i]);
             }
-            return 0;
+
+            bool hasA = suffixA.Length > 0;
+            bool hasB = suffixB.Length > 0;
+            if (hasA == hasB)
+            {
+                return hasA ? string.Compare(suffixA, suffixB, StringComparison.OrdinalIgnoreCase) : 0;
+            }
+
+            return hasA ? 1 : -1;
         }
 
-        private static bool TryParseNumericParts(string raw, out int[] parts)
+        private static bool TryParseVersionParts(string raw, out int[] parts, out string suffix)
         {
             parts = new int[4];
+            suffix = string.Empty;
             string s = NormalizeVersionText(raw);
             if (s.Length == 0) return false;
 
-            int dash = s.IndexOf('-');
-            if (dash >= 0) s = s.Substring(0, dash);
             int plus = s.IndexOf('+');
             if (plus >= 0) s = s.Substring(0, plus);
+
+            int dash = s.IndexOf('-');
+            if (dash >= 0)
+            {
+                string rawSuffix = s.Substring(dash + 1).Trim();
+                // Keep legacy "-BM" branding suffix equivalent to no suffix.
+                if (rawSuffix.Length > 0 && !string.Equals(rawSuffix, "BM", StringComparison.OrdinalIgnoreCase))
+                {
+                    suffix = rawSuffix;
+                }
+                s = s.Substring(0, dash);
+            }
 
             string[] tokens = s.Split('.');
             if (tokens.Length < 2 || tokens.Length > 4) return false;
