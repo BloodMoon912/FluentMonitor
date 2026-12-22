@@ -158,14 +158,14 @@ statement is a comment at the code site named there. Companions:
 54. **详情浮窗＝真 WinUI `Window`（`DetailWindowHost`）** — 每 tick 只改 `Text`；`Activate()`+`ForceForeground()` 后设边框且保留边框（§54、§65）。
 55. **`read` 只回 ~978 行** — 别整读再整写；只做字串替换或分段拼回（§55）。
 56. **岛内 flyout 三坑** — 锚点 `IsLoaded` 恒 false、未就绪 `ShowAt` 静默 no-op、`constrain=false` 在岛内等于不显示（gotchas §56）。
-57. **材质＝`MicaSurface` + 树内一层** — 根恒 `Transparent`，最底层铺材质层画刷（无材质换不透明系统画刷），树内才跟主题、只盖内容区；别树外解析/写死色码/`RemoveWindowBorder`（§57、§64）。
+57. **材质＝设置 `MicaSurface`、浮窗 `AcrylicSurface`（Base）** — 根恒 `Transparent`；浮窗有材质时底层透明（勿盖 `LayerOnMicaBaseAlt`）、无材质换 `SolidBackgroundFillColorBaseBrush`，外叠 1 px 中性内框；勿用 `RemoveWindowBorder`（§57、§64、§76）。
 58. **别去掉 WinUI 窗边框** — `SetBorderAndTitleBar(true,false)` 才留 DWM 圆角/高光/阴影；`ResizeClient` 差 31 px caption band、落点用 `ClientToScreen` 反推（§65）。
 59. **同一个控件不能换父再 Add** — `UIElementCollection.Add` 抛 `0x800F1000`，浮窗换页会自杀；每页新建实例（§66）。
 60. **详情窗主题与材质同源** — 材质读根元素 `ActualTheme`，`RequestedTheme` 用 `FluentStyle.IsLight`（§67）。
 61. **选单 light-dismiss 看 `PopupWindowSiteBridge` HWND**，`ShowAt` 按 `IsOpen` 重试 40ms×8（§59）；悬浮坐标用 `MonitorFromPoint(DEFAULTTONULL)` 校验（§60）。
 62. **`dotnet build` 会假成功** — 一律 `-t:Rebuild` 且先停 app，再核 dll mtime/内含字符串；runas 不继承环境变量；WinUI 全黑先杀 `dwm`（§62–63、§61）。
 71. **详情窗停泊復用、隐藏释材质；图示有上限**（§20、§71）。
-72. **低常駐設計** — 覆蓋層用 WARP D3D11（`DCompositionCreateDevice` `Marshal.Release`、`deviceContext` `Dispose`）；WPF `SoftwareOnly` 並由 `WpfThemeLoader` 按需載入 iNKORE；WinUI 3 按需啟動；`MicaSurface.ThemeSource` 釋放必置 `null`（§72）。
+72. **低常駐設計** — 覆蓋層用 WARP D3D11（`DCompositionCreateDevice` `Marshal.Release`、`deviceContext` `Dispose`）；WPF `SoftwareOnly` 並由 `WpfThemeLoader` 按需載入 iNKORE；WinUI 3 按需啟動；`MicaSurface`/`AcrylicSurface.ThemeSource` 釋放必置 `null`（§72）。
 73. **应用内更新** — 临时 `HttpClient`（零常驻）查 GitHub Releases + 强制 `.zip.sha256`；`--apply-update` 在 `Logger.Init`/提权前接管，等旧 PID 退出后可回滚覆盖并保留 `settings.yaml`/`logs/`/`history/`（§73）。
 
 **UI / theme / settings**

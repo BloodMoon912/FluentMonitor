@@ -42,59 +42,102 @@ namespace FluentMonitor.UI.SystemUi
     /// </summary>
     internal static class DetailKit
     {
-        // --- the release's own metrics ----------------------------------------------------
+        // --- Start Menu–style detail page metrics -----------------------------------------
 
-        /// <summary>The header's title/live-figure tier: 22 pt on all five pages.</summary>
-        internal const double HeaderTitleSize = 22;
+        /// <summary>Sentinel tag marking Start Menu section cards for in-place backdrop/theme updates.</summary>
+        internal const string SectionCardTag = "FluentMonitor.StartMenuSectionCard";
 
-        /// <summary>The header's leading icon: 24 px with an 8 px right gap.</summary>
-        internal const double HeaderIconSize = 24;
+        /// <summary>The header's title/live-figure tier: 20 pt SemiBold on all five pages.</summary>
+        internal const double HeaderTitleSize = 20;
 
-        /// <summary>The header row's own margin, <c>0,2,0,4</c> on every page.</summary>
-        internal static readonly Thickness HeaderMargin = new Thickness(0, 2, 0, 4);
+        /// <summary>The header's leading icon: 22 px with an 8 px right gap.</summary>
+        internal const double HeaderIconSize = 22;
 
-        /// <summary>The history block: <c>Border Height="124" Padding="0,4"</c>.</summary>
-        internal const double ChartHeight = 124;
+        /// <summary>The header row's own margin (the shell header host supplies outer padding).</summary>
+        internal static readonly Thickness HeaderMargin = new Thickness(0, 0, 0, 0);
 
-        /// <summary>Whatever the chart gets inside that frame (124 − 2 × 4).</summary>
-        internal const double ChartInnerHeight = ChartHeight - 8;
+        /// <summary>The history chart block height inside its section card.</summary>
+        internal const double ChartHeight = 104;
 
-        /// <summary>The per-core block: <c>Border Height="80" Padding="0,4"</c> (CpuDetailView.xaml 37-39).</summary>
-        internal const double PerCoreHeight = 80;
+        /// <summary>Inner drawing height inside the history frame.</summary>
+        internal const double ChartInnerHeight = ChartHeight - 6;
 
-        /// <summary>Bar height inside the per-core frame (80 − 2 × 4).</summary>
-        internal const double PerCoreInnerHeight = PerCoreHeight - 8;
+        /// <summary>The per-core bar chart block height inside the CPU chart card.</summary>
+        internal const double PerCoreHeight = 64;
 
-        /// <summary>Every stat cell and every process row is 12 pt in the release.</summary>
+        /// <summary>Inner drawing height inside the per-core frame.</summary>
+        internal const double PerCoreInnerHeight = PerCoreHeight - 6;
+
+        /// <summary>Every stat cell and every process row is 12 pt.</summary>
         internal const double StatsFontSize = 12;
 
-        /// <summary>Stat rows are 8 px apart and the left column keeps 8 px from the right one.</summary>
-        internal const double StatsGap = 8;
+        /// <summary>Compact stat row spacing inside a section card (scaled by DetailDensity).</summary>
+        internal const double StatsGap = 5.5;
 
-        /// <summary>The process block: a fixed 216 px scroller, rows at <c>Margin="0,5"</c>, 6 px apart.</summary>
-        internal const double ProcessListHeight = 216;
+        /// <summary>Spacing between rounded process row items inside the process section card.</summary>
+        internal const double ProcessRowGap = 1.5;
 
-        internal const double ProcessRowGap = 5;
+        /// <summary>網路 keeps its two header rate lines at 13.5 pt with tabular numerals.</summary>
+        internal const double NetFlowSize = 13.5;
 
-        /// <summary>網路 keeps its two header rate lines at 14 pt (NetDetailView.xaml 45-48).</summary>
-        internal const double NetFlowSize = 14;
-
-        /// <summary>Pivot headers: 13 pt, 24 px apart on a 30 px strip (DiskDetailView.xaml 57-66).</summary>
+        /// <summary>Pivot headers: 13 pt, 20 px apart on a 28 px strip inside device cards.</summary>
         internal const double PivotHeaderSize = 13;
 
-        internal const double PivotHeaderGap = 24;
+        internal const double PivotHeaderGap = 20;
 
-        internal const double PivotHeaderHeight = 30;
+        internal const double PivotHeaderHeight = 28;
 
-        /// <summary>The 10 pt tag chip next to a process name (CpuDetailView.xaml 143-150).</summary>
+        /// <summary>The 10 pt tag chip next to a process name.</summary>
         internal const double TagFontSize = 10;
 
-        // --- brushes: only FluentStyle's, never a hand-rolled colour ----------------------
+        // --- brushes & shared helpers -----------------------------------------------------
 
         internal static WUXM.Brush SecondaryText() => FluentStyle.SecondaryText();
 
-        /// <summary>The release's 1 px rule (<see cref="FluentStyle.Separator"/>).</summary>
+        /// <summary>The 1 px rule (<see cref="FluentStyle.Separator"/>).</summary>
         internal static Border Divider() => FluentStyle.Separator();
+
+        /// <summary>Applies tabular numeral alignment so live telemetry digits stay column-aligned.</summary>
+        internal static void SetTabular(WUXC.TextBlock block)
+        {
+            if (block == null) return;
+            try { Microsoft.UI.Xaml.Documents.Typography.SetNumeralAlignment(block, FontNumeralAlignment.Tabular); }
+            catch { }
+        }
+
+        /// <summary>Wraps a page section (charts, telemetry stats, or process list) in a Start Menu–style
+        /// translucent rounded card and appends it to <paramref name="host"/>.</summary>
+        internal static WUXC.Border SectionCard(WUXC.StackPanel host, UIElement child, Thickness? padding = null, bool painted = true)
+        {
+            WUXC.Border card = FluentStyle.CreateFlyoutSectionCard(
+                child,
+                padding ?? DetailDensity.CardPadding(),
+                painted);
+            card.Tag = SectionCardTag;
+            host?.Children.Add(card);
+            return card;
+        }
+
+        /// <summary>Updates all Start Menu section cards inside <paramref name="root"/> in-place when
+        /// Desktop Acrylic attaches/detaches or the theme updates (zero tree rebuild).</summary>
+        internal static void RefreshSectionCards(UIElement root, bool painted)
+        {
+            if (root == null) return;
+            if (root is WUXC.Border border && Equals(border.Tag, SectionCardTag))
+            {
+                border.Background = FluentStyle.StartMenuCardFill(painted);
+                border.BorderBrush = FluentStyle.StartMenuCardStroke();
+                return;
+            }
+
+            if (root is WUXC.Panel panel)
+            {
+                for (int i = 0; i < panel.Children.Count; i++)
+                {
+                    RefreshSectionCards(panel.Children[i], painted);
+                }
+            }
+        }
 
         /// <summary>Small Fluent tooltip host that keeps the currently hovered datapoint live on refresh.</summary>
         internal sealed class ChartHoverTip
@@ -158,7 +201,7 @@ namespace FluentMonitor.UI.SystemUi
             {
                 Background = FluentStyle.Solid(Microsoft.UI.Colors.Transparent),
                 BorderThickness = new Thickness(0),
-                Padding = new Thickness(0, DetailDensity.Spacing(4), 0, DetailDensity.Spacing(4)),
+                Padding = new Thickness(0, DetailDensity.Spacing(3), 0, DetailDensity.Spacing(3)),
                 Height = DetailDensity.Chart(height),
                 Child = chart,
             };
@@ -208,14 +251,13 @@ namespace FluentMonitor.UI.SystemUi
                 {
                     Text = title ?? string.Empty,
                     FontSize = HeaderTitleSize,
+                    FontWeight = FontWeights.SemiBold,
                     VerticalAlignment = VerticalAlignment.Center,
                     TextWrapping = TextWrapping.NoWrap,
                     TextTrimming = TextTrimming.CharacterEllipsis,
                 });
 
-                // Deliberate addition (documented in the port report): the release printed only
-                // "CPU" here, but this fork's CPU page has to keep showing the processor name and
-                // the release had nowhere else for it. Collapsed unless a page sets it.
+                // Deliberate addition: collapsed unless a page sets a subtitle.
                 _subtitle = new WUXC.TextBlock
                 {
                     FontSize = StatsFontSize,
@@ -227,23 +269,12 @@ namespace FluentMonitor.UI.SystemUi
                 titles.Children.Add(_subtitle);
                 left.Children.Add(titles);
 
-                Slot = new WUXC.StackPanel
-                {
-                    Orientation = Orientation.Horizontal,
-                    Spacing = 4,
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Margin = new Thickness(4, 0, 0, 0),
-                };
-                left.Children.Add(Slot);
-
-                // A page-owned slot immediately right of the pin (網路's 公網 IP eye toggle in the
-                // release, NetDetailView.xaml 33-40). The window never touches this one, so a page
-                // can own a header control without racing the pin/close hand-off.
+                // Page-owned header extra slot (網路's 公網 IP eye toggle).
                 ExtraSlot = new WUXC.StackPanel
                 {
                     Orientation = Orientation.Horizontal,
                     VerticalAlignment = VerticalAlignment.Center,
-                    Margin = new Thickness(2, 0, 0, 0),
+                    Margin = new Thickness(6, 0, 0, 0),
                 };
                 left.Children.Add(ExtraSlot);
 
@@ -251,11 +282,13 @@ namespace FluentMonitor.UI.SystemUi
                 {
                     Text = big ?? string.Empty,
                     FontSize = HeaderTitleSize,
+                    FontWeight = FontWeights.SemiBold,
                     HorizontalAlignment = HorizontalAlignment.Right,
                     VerticalAlignment = VerticalAlignment.Center,
                     Margin = new Thickness(8, 0, 0, 0),
                     Visibility = string.IsNullOrEmpty(big) ? Visibility.Collapsed : Visibility.Visible,
                 };
+                SetTabular(_big);
 
                 Trailing = new WUXC.StackPanel
                 {
@@ -263,13 +296,6 @@ namespace FluentMonitor.UI.SystemUi
                     Spacing = 6,
                     HorizontalAlignment = HorizontalAlignment.Right,
                     VerticalAlignment = VerticalAlignment.Center,
-                };
-
-                CloseSlot = new WUXC.StackPanel
-                {
-                    Orientation = Orientation.Horizontal,
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Margin = new Thickness(4, 0, 0, 0),
                 };
 
                 var right = new WUXC.StackPanel
@@ -280,9 +306,12 @@ namespace FluentMonitor.UI.SystemUi
                 };
                 right.Children.Add(Trailing);
                 right.Children.Add(_big);
-                right.Children.Add(CloseSlot);
 
-                Root = new WUXC.Grid { Margin = HeaderMargin };
+                Root = new WUXC.Grid
+                {
+                    Margin = HeaderMargin,
+                    Background = FluentStyle.Solid(Microsoft.UI.Colors.Transparent),
+                };
                 Root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 Root.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
@@ -294,17 +323,11 @@ namespace FluentMonitor.UI.SystemUi
 
             internal WUXC.Grid Root { get; }
 
-            /// <summary>Right of the title — the release's <c>PinSlotHost</c> position.</summary>
-            internal WUXC.StackPanel Slot { get; }
-
-            /// <summary>Right of the pin slot, owned by the page (網路's eye toggle).</summary>
+            /// <summary>Right of the title, owned by the page (網路's eye toggle).</summary>
             internal WUXC.StackPanel ExtraSlot { get; }
 
             /// <summary>Left of the big figure (網路 puts its two rate lines here).</summary>
             internal WUXC.StackPanel Trailing { get; }
-
-            /// <summary>Far right — the pinned window's ✕.</summary>
-            internal WUXC.StackPanel CloseSlot { get; }
 
             /// <summary>The live headline figure; null/empty hides it (網路 shows rates instead).</summary>
             internal string Big
@@ -509,14 +532,13 @@ namespace FluentMonitor.UI.SystemUi
             private Thickness CellMargin(int row)
             {
                 bool lastRow = row >= _rows - 1;
-                return new Thickness(0, 0, 0, lastRow ? 0.0 : StatsGap);
+                return new Thickness(0, 0, 0, lastRow ? 0.0 : DetailDensity.Spacing(StatsGap));
             }
         }
 
         /// <summary>
         /// A «標籤：值» text block whose label run is secondary and whose value run is primary.
-        /// The release declared exactly this pair of runs in one <see cref="TextBlock"/> wherever a
-        /// cell is a single line of text (CpuDetailView.xaml 52-60, NetDetailView.xaml 89-121).
+        /// Uses tabular numerals so live figures stay rock-steady every tick.
         /// </summary>
         internal static WUXC.TextBlock LabelValueBlock(string label, out Run value, bool ellipsis = false)
         {
@@ -526,6 +548,7 @@ namespace FluentMonitor.UI.SystemUi
                 TextWrapping = TextWrapping.Wrap,
                 TextTrimming = ellipsis ? TextTrimming.CharacterEllipsis : TextTrimming.None,
             };
+            SetTabular(block);
 
             block.Inlines.Add(new Run { Text = label ?? string.Empty, Foreground = SecondaryText() });
             value = new Run { Text = "--" };
@@ -549,8 +572,9 @@ namespace FluentMonitor.UI.SystemUi
             private const double MaxBarWidth = 16.0;
             private const double BarPadding = 2.0;
             private const double MaxCornerRadius = 4.0;
-            private const byte FillAlpha = 48;
-            private const byte TrackAlpha = 0x21;
+            private const byte FillAlpha = 0x54;
+            private const byte TrackAlphaLight = 0x12;
+            private const byte TrackAlphaDark = 0x16;
 
             private readonly WUXC.Grid _grid;
             private readonly double _height;
@@ -602,13 +626,16 @@ namespace FluentMonitor.UI.SystemUi
                         Margin = new Thickness(BarPadding, 0, BarPadding, 0),
                         HorizontalAlignment = HorizontalAlignment.Stretch,
                     };
+                    var trackColor = FluentStyle.IsLight
+                        ? Windows.UI.Color.FromArgb(TrackAlphaLight, 0, 0, 0)
+                        : Windows.UI.Color.FromArgb(TrackAlphaDark, 0xFF, 0xFF, 0xFF);
                     var track = new Border
                     {
                         Height = _height,
                         MaxWidth = MaxBarWidth,
                         HorizontalAlignment = HorizontalAlignment.Stretch,
                         CornerRadius = new CornerRadius(_radius),
-                        Background = FluentStyle.Solid(Windows.UI.Color.FromArgb(TrackAlpha, 0, 0, 0)),
+                        Background = FluentStyle.Solid(trackColor),
                         IsHitTestVisible = false,
                     };
                     var scale = new WUXM.ScaleTransform { ScaleX = 1.0, ScaleY = 0.0, CenterY = _height };
@@ -691,7 +718,7 @@ namespace FluentMonitor.UI.SystemUi
             private readonly WUXC.TextBlock[] _names = new WUXC.TextBlock[MaxRows];
             private readonly WUXC.Border[] _chips = new WUXC.Border[MaxRows];
             private readonly WUXC.TextBlock[] _chipTexts = new WUXC.TextBlock[MaxRows];
-            private readonly WUXC.Grid[] _rowGrids = new WUXC.Grid[MaxRows];
+            private readonly WUXC.Border[] _rowBorders = new WUXC.Border[MaxRows];
             private readonly WUXC.Image[] _icons = new WUXC.Image[MaxRows];
             private readonly WUXC.TextBlock[] _toolTipTitles = new WUXC.TextBlock[MaxRows];
             private readonly WUXC.TextBlock[] _toolTipDetails = new WUXC.TextBlock[MaxRows];
@@ -723,7 +750,7 @@ namespace FluentMonitor.UI.SystemUi
                                  bool firstSecondary = false)
             {
                 _visibleRows = DetailDensity.ProcessRows(MaxRows);
-                var body = new WUXC.StackPanel { Spacing = DetailDensity.Spacing(6) };
+                var body = new WUXC.StackPanel { Spacing = DetailDensity.Spacing(4) };
 
                 var header = new WUXC.Grid();
                 header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -733,6 +760,7 @@ namespace FluentMonitor.UI.SystemUi
                 {
                     Text = title ?? string.Empty,
                     FontSize = StatsFontSize,
+                    FontWeight = FontWeights.SemiBold,
                     Foreground = SecondaryText(),
                 };
                 WUXC.Grid.SetColumn(titleBlock, 0);
@@ -742,19 +770,18 @@ namespace FluentMonitor.UI.SystemUi
                     AddHeaderCell(header, secondHeader, 3);
 
                 body.Children.Add(header);
+                body.Children.Add(Divider());
                 _hasSecond = firstHeader != null && secondHeader != null;
 
                 var rows = new WUXC.StackPanel();
                 for (int i = 0; i < MaxRows; i++)
                 {
-                    WUXC.Grid row = BuildRow(i, firstWidth, secondWidth, firstSecondary);
-                    _rowGrids[i] = row;
+                    WUXC.Border row = BuildRow(i, firstWidth, secondWidth, firstSecondary);
+                    _rowBorders[i] = row;
                     rows.Children.Add(row);
                 }
 
-                // Deliberately no ScrollViewer: the reference's list has no scrollbar, and the eight
-                // rows are taller than the old fixed 216 DIP box, so a scroller both painted a bar
-                // and clipped the last row. The rows size the list, the list sizes the page.
+                // Deliberately no ScrollViewer: the rows size the list, the list sizes the card.
                 body.Children.Add(rows);
 
                 // The pager is the only affordance that exists because this list may not scroll: it
@@ -800,14 +827,7 @@ namespace FluentMonitor.UI.SystemUi
                 };
                 body.Children.Add(_pager);
 
-                Root = new Border
-                {
-                    Background = FluentStyle.Solid(Microsoft.UI.Colors.Transparent),
-                    BorderThickness = new Thickness(0),
-                    Padding = new Thickness(0, DetailDensity.Spacing(4), 0, DetailDensity.Spacing(4)),
-                    Child = body,
-                };
-                host.Children.Add(Root);
+                Root = SectionCard(host, body);
             }
 
             internal WUXC.Border Root { get; }
@@ -849,7 +869,7 @@ namespace FluentMonitor.UI.SystemUi
                 {
                     int index = offset + i;
                     bool visible = index < _count && i < _visibleRows && _source != null;
-                    _rowGrids[i].Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+                    _rowBorders[i].Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
                     if (!visible)
                     {
                         _items[i] = null;
@@ -926,14 +946,13 @@ namespace FluentMonitor.UI.SystemUi
 
             private static string Or(string value) => string.IsNullOrEmpty(value) ? "--" : value;
 
-            private WUXC.Grid BuildRow(int index, double firstWidth, double secondWidth, bool firstSecondary)
+            private WUXC.Border BuildRow(int index, double firstWidth, double secondWidth, bool firstSecondary)
             {
                 var row = new WUXC.Grid
                 {
-                    Margin = new Thickness(0, DetailDensity.Spacing(ProcessRowGap), 0, DetailDensity.Spacing(ProcessRowGap)),
                     Background = FluentStyle.Solid(Microsoft.UI.Colors.Transparent),
                 };
-                // The release's exact three-part lead-in: 16 px icon + 8 px gap + star name/tag cell.
+                // 16 px icon + 8 px gap + star name/tag cell + value columns.
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 AddValueColumns(row, firstWidth, secondWidth, secondWidth > 0);
@@ -997,11 +1016,29 @@ namespace FluentMonitor.UI.SystemUi
                     row.Children.Add(_second[index]);
                 }
 
+                // Rounded Start Menu–style hover container so each process row feels responsive.
+                double padV = DetailDensity.Spacing(3.5);
+                double gapV = DetailDensity.Spacing(ProcessRowGap);
+                var transparent = FluentStyle.Solid(Microsoft.UI.Colors.Transparent);
+                var container = new WUXC.Border
+                {
+                    CornerRadius = new CornerRadius(FluentStyle.FlyoutRowRadius),
+                    Padding = new Thickness(6, padV, 6, padV),
+                    Margin = new Thickness(-6, gapV, -6, gapV),
+                    Background = transparent,
+                    Child = row,
+                };
+                container.PointerEntered += (s, e) => container.Background = FluentStyle.SubtleHoverBrush();
+                container.PointerExited += (s, e) => container.Background = transparent;
+                container.PointerCaptureLost += (s, e) => container.Background = transparent;
+                container.PointerPressed += (s, e) => container.Background = FluentStyle.SubtlePressedBrush();
+                container.PointerReleased += (s, e) => container.Background = FluentStyle.SubtleHoverBrush();
+
                 WUXC.ToolTip tip = DetailProcessInteractions.CreateTooltip(
                     out _toolTipTitles[index], out _toolTipDetails[index]);
-                WUXC.ToolTipService.SetToolTip(row, tip);
-                DetailProcessInteractions.AttachKillMenu(row, () => _items[index]);
-                return row;
+                WUXC.ToolTipService.SetToolTip(container, tip);
+                DetailProcessInteractions.AttachKillMenu(container, () => _items[index]);
+                return container;
             }
 
             private static WUXC.TextBlock ValueBlock(bool secondary)
@@ -1014,11 +1051,10 @@ namespace FluentMonitor.UI.SystemUi
                     TextWrapping = TextWrapping.NoWrap,
                     TextTrimming = TextTrimming.CharacterEllipsis,
                 };
+                SetTabular(block);
 
                 // Do NOT write "Foreground = secondary ? SecondaryText() : null": assigning null to
-                // the brush leaves the run without any paint and the whole value column renders
-                // blank — that was the "佔用程序沒有具體的佔用" report (names showed, numbers did not;
-                // both value columns went through this helper with secondary == false).
+                // the brush leaves the run without any paint and the whole value column renders blank.
                 if (secondary)
                 {
                     block.Foreground = SecondaryText();
@@ -1468,11 +1504,11 @@ namespace FluentMonitor.UI.SystemUi
             internal Tabs()
             {
                 _headers = new WUXC.StackPanel { Orientation = Orientation.Horizontal };
-                // The release's content templates carry their own Margin="0,10,0,2" below the strip.
-                _bodies = new WUXC.StackPanel { Margin = new Thickness(0, 10, 0, 2) };
+                _bodies = new WUXC.StackPanel { Margin = new Thickness(0, DetailDensity.Spacing(8), 0, 0) };
 
                 Root = new WUXC.StackPanel();
                 Root.Children.Add(_headers);
+                Root.Children.Add(Divider());
                 Root.Children.Add(_bodies);
             }
 

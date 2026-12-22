@@ -33,18 +33,21 @@ namespace FluentMonitor.UI.SystemUi
         /// </summary>
         internal static DetailKit.Page Disk()
         {
-            var root = new WUXC.StackPanel { Spacing = DetailDensity.Spacing(12) };
+            var root = new WUXC.StackPanel { Spacing = DetailDensity.Spacing(8) };
             DetailKit.PageHeader header = DetailKit.Header(
-                root, "\uEDA2", Loc.T("detail.tab.disk"), "—");
+                root, "\uEDA2", Loc.T("detail.tab.disk"), "—", iconTopMargin: 0);
 
+            // Card 1: 60s disk activity chart.
             var chartHost = new WUXC.Grid();
             var chart = new DetailKit.Sparkline(chartHost);
-            root.Children.Add(DetailKit.ChartFrame(chartHost));
+            DetailKit.SectionCard(root, DetailKit.ChartFrame(chartHost), DetailDensity.CardPadding(12, 6));
 
+            // Card 2: Per-disk tabs + metrics.
             var tabsHost = new WUXC.StackPanel();
             DetailKit.Tabs tabs = DetailKit.TabStrip(tabsHost);
-            root.Children.Add(tabsHost);
+            DetailKit.SectionCard(root, tabsHost);
 
+            // Card 3: Top disk processes.
             var list = new DetailKit.ProcessList(
                 root,
                 Loc.T("common.top-processes"),
@@ -204,39 +207,36 @@ namespace FluentMonitor.UI.SystemUi
         /// </summary>
         internal static DetailKit.Page Gpu()
         {
-            var root = new WUXC.StackPanel { Spacing = DetailDensity.Spacing(12) };
+            var root = new WUXC.StackPanel { Spacing = DetailDensity.Spacing(8) };
             DetailKit.PageHeader header = DetailKit.Header(
                 root, "\uE714", Loc.T("detail.gpu.title"), "—", iconTopMargin: 0);
 
+            // Card 1: 60s GPU utilization chart.
             var chartHost = new WUXC.Grid();
             var chart = new DetailKit.Sparkline(chartHost);
-            root.Children.Add(DetailKit.ChartFrame(chartHost));
+            WUXC.Border chartCard = DetailKit.SectionCard(
+                root, DetailKit.ChartFrame(chartHost), DetailDensity.CardPadding(12, 6));
 
-            // NoGpuPlaceholder: Border Padding="0,40,0,8" around a centered 13 pt note — the
-            // release painted no surface here either.
+            // Empty placeholder card when no GPU adapter is present.
             var empty = new WUXC.TextBlock
             {
                 Text = Loc.T("detail.gpu.not-detected"),
-                FontSize = 13, // the release's placeholder tier (GpuDetailView.xaml 40-42)
+                FontSize = 13,
                 Foreground = DetailKit.SecondaryText(),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 TextAlignment = TextAlignment.Center,
                 TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 24, 0, 24),
             };
-            var emptyHost = new WUXC.Border
-            {
-                Background = FluentStyle.Solid(Microsoft.UI.Colors.Transparent),
-                BorderThickness = new Thickness(0),
-                Padding = new Thickness(0, 40, 0, 8),
-                Child = empty,
-                Visibility = Visibility.Collapsed,
-            };
-            root.Children.Add(emptyHost);
+            WUXC.Border emptyHost = DetailKit.SectionCard(root, empty);
+            emptyHost.Visibility = Visibility.Collapsed;
 
+            // Card 2: Per-GPU adapter tabs + metrics.
             var tabsHost = new WUXC.StackPanel();
             DetailKit.Tabs tabs = DetailKit.TabStrip(tabsHost);
-            root.Children.Add(tabsHost);
+            WUXC.Border tabsCard = DetailKit.SectionCard(root, tabsHost);
 
+            // Card 3: Top GPU processes.
             var list = new DetailKit.ProcessList(
                 root,
                 Loc.T("common.top-processes"),
@@ -266,8 +266,9 @@ namespace FluentMonitor.UI.SystemUi
                 }
 
                 bool present = snapshot.GpuAvailable;
+                chartCard.Visibility = present ? Visibility.Visible : Visibility.Collapsed;
                 emptyHost.Visibility = present ? Visibility.Collapsed : Visibility.Visible;
-                tabsHost.Visibility = present ? Visibility.Visible : Visibility.Collapsed;
+                tabsCard.Visibility = present ? Visibility.Visible : Visibility.Collapsed;
                 listRoot.Visibility = present ? Visibility.Visible : Visibility.Collapsed;
                 if (!present)
                 {
@@ -352,9 +353,7 @@ namespace FluentMonitor.UI.SystemUi
                 {
                     GpuInfo gpu = gpus[i];
 
-                    // The pivot body is a Spacing="8" stack: the adapter name on its own row, then
-                    // the five-row cell grid (GpuDetailView.xaml 80-208).
-                    var body = new WUXC.StackPanel { Spacing = 8 };
+                    var body = new WUXC.StackPanel { Spacing = DetailDensity.Spacing(6) };
                     DetailKit.StatsGrid nameGrid = DetailKit.Stats(body, 1, new Thickness(0));
 
                     var set = new GpuRowSet
@@ -451,11 +450,11 @@ namespace FluentMonitor.UI.SystemUi
         /// </summary>
         internal static DetailKit.Page Net()
         {
-            var root = new WUXC.StackPanel { Spacing = DetailDensity.Spacing(12) };
+            var root = new WUXC.StackPanel { Spacing = DetailDensity.Spacing(8) };
             DetailKit.PageHeader header = DetailKit.Header(
-                root, "\uE774", Loc.T("detail.net.title"));
+                root, "\uE774", Loc.T("detail.net.title"), iconTopMargin: 0);
 
-            // Header right: ↑ / ↓ at 14 pt, the release's own size for these two lines.
+            // Header right: ↑ / ↓ at 13.5 pt with tabular numerals.
             var flow = new WUXC.StackPanel
             {
                 HorizontalAlignment = HorizontalAlignment.Right,
@@ -468,6 +467,7 @@ namespace FluentMonitor.UI.SystemUi
                 TextAlignment = TextAlignment.Right,
                 TextWrapping = TextWrapping.NoWrap,
             };
+            DetailKit.SetTabular(upLine);
             var downLine = new WUXC.TextBlock
             {
                 FontSize = DetailKit.NetFlowSize,
@@ -476,18 +476,19 @@ namespace FluentMonitor.UI.SystemUi
                 TextAlignment = TextAlignment.Right,
                 TextWrapping = TextWrapping.NoWrap,
             };
+            DetailKit.SetTabular(downLine);
             flow.Children.Add(upLine);
             flow.Children.Add(downLine);
             header.Trailing.Children.Add(flow);
 
+            // Card 1: 60s bidirectional throughput chart.
             var chartHost = new WUXC.Grid();
             var chart = new DetailKit.DualChart(chartHost);
-            root.Children.Add(DetailKit.ChartFrame(chartHost));
+            DetailKit.SectionCard(root, DetailKit.ChartFrame(chartHost), DetailDensity.CardPadding(12, 6));
 
-            // One quantity per row, top to bottom: 連線/速率, 標準/頻段, then the three addresses,
-            // then the two latencies. An address or a two-size value never gets half a column —
-            // side by side the label ate the room and the value ellipsized ("…161.81.82.1E").
-            DetailKit.StatsGrid band = DetailKit.Stats(root, 9, new Thickness(0, 2, 0, 0));
+            // Card 2: Connection details, click-to-copy IPs, latencies.
+            var bandHost = new WUXC.StackPanel();
+            DetailKit.StatsGrid band = DetailKit.Stats(bandHost, 9, new Thickness(0));
 
             WUXC.TextBlock connBlock = band.Block(
                 0, 0, Loc.T("detail.net.label.connection"), out Run conn, ellipsis: true);
@@ -525,10 +526,9 @@ namespace FluentMonitor.UI.SystemUi
             WUXC.Grid publicV6Cell = band.LabeledControlCell(
                 8, 0, Loc.T("detail.net.label.public-ipv6"), publicIpV6.Button);
             publicV6Cell.Visibility = Visibility.Collapsed;
+            DetailKit.SectionCard(root, bandHost);
 
-            // 公網 IP 遮蔽 — static state intentionally survives a newly-created detail page,
-            // matching the release. The eye glyph indicates the current state; its tooltip
-            // describes the action that clicking it will perform.
+            // 公網 IP 遮蔽 — static state intentionally survives a newly-created detail page.
             var eyeIcon = FluentStyle.Icon(s_publicIpMasked ? "\uE8A7" : "\uE890");
             var eye = new WUXC.Button
             {
@@ -539,6 +539,7 @@ namespace FluentMonitor.UI.SystemUi
                 VerticalAlignment = VerticalAlignment.Center,
             };
             FluentStyle.StyleButton(eye, ButtonLook.Subtle);
+            eye.CornerRadius = new CornerRadius(FluentStyle.MiniRadius);
             UpdateEyeTooltip(eye);
             eye.Click += (s, e) =>
             {

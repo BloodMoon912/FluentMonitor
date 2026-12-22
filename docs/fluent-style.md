@@ -62,14 +62,8 @@ Button 模板不管 `Background` 寫什麼，hover／press 一律刷成灰色。
 
 - **設定視窗**（`WinUiWindow` + `SettingsUi`）：240 px 自建側欄 + `PageMargin(28,16,28,28)` 內容區；
   頁與頁之間淡出換頁、頁內卡片 `StaggerIn`；卡片／列／分隔線／Expander 全走本層令牌。
-- **詳情浮窗**（`DetailWindowUi` + `DetailFlyoutHost` + `DetailKit` + `DetailPages`／`DetailPages2`）：
-  迷你播放器語言（圓角 6 內嵌卡、16/13/11 三級字、48 行高），頁面樹只建一次，每 tick 只改 `Text` 與進度條。
-  表面是**島內框架 flyout**，跟右鍵選單同源（同一支 `MenuHost` 開的島、同一組 flyout brush，深色就是 `#2C2C2C`），
-  內容 `Background = null`，平板由 presenter 畫。**島放大成彈窗本身**（`constrain = true`）：浮窗沒有子選單，
-  所以島可以等於版面，彈窗、TOPMOST、keep-out（`_detail.Hwnd` 就是島 HWND）都回到手上；light-dismiss 吃島的
-  `WM_ACTIVATE`／`WA_INACTIVE`，釘選時由 `Closing` 取消掉。視窗不再掛 backdrop：本機任何視窗 backdrop 都不渲染
-  （設定窗 Mica 取樣均勻 `#202020`，DWM 材質與 accent 都試過），那才是浮窗跟選單差一階的原因。
-  代價：已釘選的浮窗不能再被滑鼠拖動（popup 的視窗不是我們的），位置一律由覆蓋層推算。
+- **詳情浮窗與音樂浮窗**（`DetailWindowHost` + `AcrylicSurface` + `DetailWindowUi` / `DetailKit` / `DetailPages*` / `MediaFlyoutHost`）：
+  統一採 Windows 11 開始選單風格——真 WinUI 3 `Window` 掛載原生 `DesktopAcrylicKind.Base`（`IsInputActive = true`，不蓋 `LayerOnMicaBaseAlt`；不支援或關閉透明效果時自動以樹內 `SolidBackgroundFillColorBaseBrush` 兜底）、`12 DIP` 工作列間距、四方位滑入／滑出動效、頂層 `1 px` 中性圓角內邊框（`CreateFlyoutFrameOverlay`）、內部以 `CreateFlyoutSectionCard` 區隔圖表／指標／高佔用行程（含圓角 hover 回饋）與歌詞／清單，底部配 `44 DIP` 開始選單微暗頁尾列（`CreateFlyoutFooterBar`）並支援釘選時由頁首／頁尾空白區原生拖曳。
 - **右鍵選單**（`SystemMenu` 內容模型 + `MenuHost` 島 + 框架 `MenuFlyout`）：列規格照參考（12 px 圖示、
   勾選在圖示槽、32 DIP 列高、子選單 chevron、分隔線）。表面是**島內原生 `MenuFlyout`**：`MenuHost` 開一個
   1×1 的 `HwndSource`（`WS_POPUP|WS_CLIPCHILDREN|WS_CLIPSIBLINGS`、`WS_EX_TOOLWINDOW`、`RootVisual = Brushes.Black`）

@@ -916,7 +916,7 @@ namespace FluentMonitor
             {
                 try { spare?.Close(); } catch (Exception ex) { Logger.Warn("释放备用详情窗口失败", ex); }
 
-                _detail = new UI.SystemUi.DetailWindowUi(source, _sampling);
+                _detail = new UI.SystemUi.DetailWindowUi(source, _sampling, () => ShowSettings(0));
                 _detail.PinStateChanged += OnDetailPinStateChanged;
                 _detail.BoundsChanged += ScheduleDetailKeepOut;
                 _detail.Hidden += OnDetailHidden;
@@ -1840,7 +1840,7 @@ namespace FluentMonitor
             _winUiTouched = true;
             if (_mediaFlyout == null)
             {
-                _mediaFlyout = new UI.SystemUi.MediaFlyoutHost(_media);
+                _mediaFlyout = new UI.SystemUi.MediaFlyoutHost(_media, () => ShowSettings(3));
             }
             _mediaFlyout.ToggleNear(anchor, mode);
         }

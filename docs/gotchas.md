@@ -1756,5 +1756,17 @@ Win11 置中工作列在「開始按鈕右側」並無獨立 Win32 預留槽，�
    - 掛載前掃描 `explorer.exe` 模組清單，若偵測到互斥佔用唯一 XAML Diagnostics 通道的模組（`windows-11-taskbar-styler`、`ExplorerTAP`、`ExplorerBlurMica`）則主動避讓不覆蓋，避免破壞使用者既有主題或觸發衝突視窗。
    - 掛載前先複製 DLL 至 `cache/tap/` 帶版本戳記的影子複本，防止 `explorer.exe` 鎖住建置輸出目錄的 `FluentMonitor.TaskbarTap.dll`；並設 30 秒 Explorer PID 熔斷器，杜絕任何意外重啟迴圈。
 
+## 76. 詳情與媒體浮窗＝Windows 11 開始選單風格（`AcrylicSurface` Base＋分區卡片＋44 DIP 頁尾列）
+
+**適用**：`src/UI/SystemUi/AcrylicSurface.cs`、`DetailWindowHost.cs`、`FluentStyle.cs`、`DetailWindowUi.cs`、`DetailKit.cs`、`DetailPages*.cs`、`MediaFlyoutHost.cs`。
+
+2026-12-22 起，詳情浮窗（5 頁）與媒體／歌詞浮窗統一改採 Windows 11 開始選單視覺語言（設定視窗 `WinUiWindow` 維持原 `MicaSurface`）：
+
+1. **壓克力材質（`AcrylicSurface`）**：改用 `DesktopAcrylicController` + `DesktopAcrylicKind.Base`，**不覆寫** `TintColor`/`TintOpacity`/`LuminosityOpacity` 以直接沿用系統原生開始選單深／淺色毛玻璃配方，並將 `IsInputActive` 恆設 `true`（失焦與釘選不退回平灰）；釋放／隱藏時同樣必將 `ThemeSource = null`（§72）。
+2. **有材質時不再疊加 `LayerOnMicaBaseAlt`**：§64 的內容覆蓋層僅適用 Mica；疊在 Desktop Acrylic 上會把毛玻璃霧化成死灰。改由 `FluentStyle.CreateFlyoutFallbackLayer` 在 `Painted=true` 時保持透明、`Painted=false`（Win10／關閉透明效果／`SuppressMica`）才切換為樹內 `SolidBackgroundFillColorBaseBrush` 防全黑。
+3. **1 px 中性圓角內邊框＋12 DIP 間距＋四方位動效**：維持 `SetBorderAndTitleBar(true, false)` 與 `DWMWA_BORDER_COLOR = NONE`（留住 DWM 8px 圓角與陰影、避免 Windows 強調色污染外框），由頂層 `FluentStyle.CreateFlyoutFrameOverlay()`（`IsHitTestVisible=false`、`CornerRadius=8`、`1px` 半透明中性線）補上開始選單高光外框；間距統一為 `12 DIP`，進出滑動依工作列四方位（下／上／左／右）自適應。
+4. **分區卡片＋44 DIP 微暗頁尾列＋釘選拖曳**：詳情頁（圖表／指標／高佔用程序）與媒體頁（歌詞／播放清單）以 `FluentStyle.CreateFlyoutSectionCard` 分區，行程列具圓角 hover 回饋；兩類浮窗底部共用 `44 DIP` 開始選單微暗頁尾列（`CreateFlyoutFooterBar`），釘選鈕與釘選關閉鈕移入頁尾列（詳情窗不再於頂部長出 32 DIP 標題帶、媒體封面右上角無遮擋），並由頁首／頁尾非互動空白區經 `DetailWindowHost.BeginDragMove()`（`WM_NCLBUTTONDOWN` + `HTCAPTION`）原生拖曳。
+
+
 
 

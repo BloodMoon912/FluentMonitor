@@ -109,27 +109,18 @@ Each window gets a `SamplingController` for data/Wi-Fi and an optional `TaskbarW
 placement and selection. Prewarm has no anchor. Removing a display closes its transient flyout;
 a pinned window remains live on controller data but detaches the dead anchor and disables pinning.
 
-A borderless WinUI `Window` with `MicaBackdrop` (gotchas §53.3/§54 — a WPF window cannot show a DWM
-backdrop) hosting one metric page (Cpu/Ram/Disk/Gpu/Net) built by `DetailKit`/`DetailPages*.cs`.
-Fresh window+page per open, destroyed on dismiss (never hidden-and-reused — born active, no material
-flash). Closes on focus loss. Placed **next to the
+A borderless WinUI `Window` with `AcrylicSurface` (`DesktopAcrylicController`, `DesktopAcrylicKind.Base`; gotchas §53.3/§54/§76) hosting one Start Menu–style metric page (Cpu/Ram/Disk/Gpu/Net) built by `DetailKit`/`DetailPages*.cs` with rounded translucent section cards, a 44 DIP Start Menu footer bar (Pin / Task Manager / Settings / pinned Close), and a 1 px neutral rounded frame overlay. Parked and reused across opens (material detached while hidden, gotchas §20/§71/§72). Closes on focus loss. Placed **12 DIP next to the
 taskbar's screen edge** (`PositionNearTaskbar`: above a bottom taskbar, below a top one, beside a
-side-docked one, centred on the column via `ColumnCenter`/`ColumnCenterY`) — anchored off the
+side-docked one, centred on the column via `ColumnCenter`/`ColumnCenterY`) with direction-aware slide motion — anchored off the
 OVERLAY's rect, not the taskbar's, so the overlay's reserved-band bottom-alignment (`TaskbarBand`;
 gotchas §2) automatically keeps the popup hugging the VISIBLE taskbar when a taskbar-height mod
-inflates `Shell_TrayWnd`. Unpinned on a bottom taskbar, the flyout's **bottom edge stays anchored**
-(`SizeChanged` shifts `Top`; other edges grow downward from a fixed Top; mechanism + the pin-band
-exemption in DetailWindow comments).
+inflates `Shell_TrayWnd`.
 
 ## Pinned-mode invariants
 
-Implementation in `DetailWindow`, comments at the sites:
+Implementation in `DetailWindowUi` / `DetailWindowHost` / `MediaFlyoutHost`, comments at the sites:
 
-- The shell owns the single pin `ToggleButton`, parked in each fresh view's `PinSlot`; it never
-  moves on screen across the transition.
-- Pinning grows a `TitleBarBand` out of the top (composed from `TitleBarButton`, NOT iNKORE's
-  `TitleBarControl` — standalone it NREs; the ✕ works only because DetailWindow's ctor registers
-  the `SystemCommands.CloseWindowCommand` binding). Unpin restores the saved pre-pin position.
+- The pin toggle lives permanently in the 44 DIP Start Menu footer bar (no cross-page re-parenting, §66; no extra 32 DIP top band growth). Pinning illuminates the pin button in accent, reveals the footer's ✕ button, and enables native caption-drag (`BeginDragMove`) from non-interactive header/footer areas; unpinning returns the window to its taskbar-anchored position.
 - While pinned, that column is **press-disabled on every overlay** (re-enabled on unpin AND close)
   and deselected on the anchor; unpin re-selects it. `Window_Closing` requests a column-aware
   deselect so a newer selection is never wiped. There is still at most one pinned window per column
@@ -237,10 +228,14 @@ src/
                              menu's MenuFlyout is shown in — the island is only an anchor, the flyout is
                              deliberately unconstrained so the 語言／字體大小 submenus can leave it; the same
                              host also serves DetailFlyoutHost under another class name),
-                            WinUiWindow.cs (a real WinUI Window with MicaBackdrop), SettingsUi.cs (the whole
-                            settings page built in C#), DetailWindowUi.cs + DetailKit.cs + DetailPages.cs +
-                            DetailPages2.cs + DetailInteractions.cs (the flyout shell, five metric pages, process icon / tooltip / kill bridge), DetailFlyoutHost.cs (the detail popup's own island + Flyout: here the island IS the popup, constrain = true, because the page has no submenus), SettingsModel.cs
-                            (the one DTO App fills), DwmMaterial.cs (DWM backdrop for non-WinUI windows)
+                            WinUiWindow.cs (a real WinUI Window with MicaSurface for Settings), AcrylicSurface.cs
+                            (DesktopAcrylicKind.Base backdrop for Start Menu–style flyouts), DetailWindowHost.cs
+                            (shared WinUI flyout host with AcrylicSurface, 4-edge slide motion & pinned drag),
+                            SettingsUi.cs (the whole settings page built in C#), DetailWindowUi.cs + DetailKit.cs +
+                            DetailPages.cs + DetailPages2.cs + DetailInteractions.cs (the Start Menu–style detail
+                            flyout shell, section cards, 44 DIP footer, five metric pages, process icon/tooltip/kill),
+                            MediaFlyoutHost.cs (Start Menu–style media/lyrics/playlist flyout), SettingsModel.cs
+                            (the one DTO App fills), DwmMaterial.cs (DWM backdrop/frame helpers)
 ```
 
 **App.xaml under `src/`** needs the explicit `<Page Remove>` + `<ApplicationDefinition Include>`

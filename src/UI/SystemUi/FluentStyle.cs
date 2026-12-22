@@ -130,6 +130,13 @@ namespace FluentMonitor.UI.SystemUi
         internal const double MiniRowHeight = 48;
         internal const double MiniButtonSize = 35;
 
+        // Start Menu–style flyout shell shared by DetailWindowUi and MediaFlyoutHost.
+        internal const int FlyoutGapDip = 12;
+        internal const double FlyoutCornerRadius = 8;
+        internal const double FlyoutCardRadius = 8;
+        internal const double FlyoutRowRadius = 5;
+        internal const double FlyoutFooterHeight = 44;
+
         // Motion (23951-24057).
         internal const int PageFadeOutMs = 90;
         internal const int ExpanderBodyMs = 180;
@@ -543,6 +550,223 @@ namespace FluentMonitor.UI.SystemUi
         internal static WUXM.Brush SubtleHoverBrush() => new WUXM.SolidColorBrush(Palette.SubtleHover);
 
         internal static WUXM.Brush SubtlePressedBrush() => new WUXM.SolidColorBrush(Palette.SubtlePressed);
+
+        // =====================================================================================
+        // Start Menu–style flyout brushes & shared chrome factories
+        // =====================================================================================
+
+        /// <summary>1 px luminous neutral hairline border around Start Menu–style flyouts (avoids
+        /// Windows accent-colour frame tinting while matching Start Menu &amp; Phone Link edges).</summary>
+        internal static WUXM.Brush StartMenuFrameBorder()
+        {
+            EnsureTheme();
+            return _light
+                ? new WUXM.SolidColorBrush(Color.FromArgb(0x1C, 0x00, 0x00, 0x00))
+                : new WUXM.SolidColorBrush(Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF));
+        }
+
+        /// <summary>Translucent section-card surface over Desktop Acrylic, or slightly elevated
+        /// solid surface when transparency/backdrop is unavailable.</summary>
+        internal static WUXM.Brush StartMenuCardFill(bool painted)
+        {
+            EnsureTheme();
+            if (_light)
+            {
+                return painted
+                    ? new WUXM.SolidColorBrush(Color.FromArgb(0xA6, 0xFF, 0xFF, 0xFF))
+                    : new WUXM.SolidColorBrush(Color.FromArgb(0xFF, 0xFB, 0xFB, 0xFB));
+            }
+
+            return painted
+                ? new WUXM.SolidColorBrush(Color.FromArgb(0x0E, 0xFF, 0xFF, 0xFF))
+                : new WUXM.SolidColorBrush(Color.FromArgb(0xFF, 0x2B, 0x2B, 0x2B));
+        }
+
+        /// <summary>1 px subtle stroke framing an inner Start Menu section card.</summary>
+        internal static WUXM.Brush StartMenuCardStroke()
+        {
+            EnsureTheme();
+            return _light
+                ? new WUXM.SolidColorBrush(Color.FromArgb(0x12, 0x00, 0x00, 0x00))
+                : new WUXM.SolidColorBrush(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF));
+        }
+
+        /// <summary>Darker translucent Start Menu bottom footer strip (~21% black over dark
+        /// Desktop Acrylic, ~4% black over light Desktop Acrylic).</summary>
+        internal static WUXM.Brush StartMenuFooterFill(bool painted)
+        {
+            EnsureTheme();
+            if (_light)
+            {
+                return painted
+                    ? new WUXM.SolidColorBrush(Color.FromArgb(0x0B, 0x00, 0x00, 0x00))
+                    : new WUXM.SolidColorBrush(Color.FromArgb(0xFF, 0xEA, 0xEA, 0xEA));
+            }
+
+            return painted
+                ? new WUXM.SolidColorBrush(Color.FromArgb(0x36, 0x00, 0x00, 0x00))
+                : new WUXM.SolidColorBrush(Color.FromArgb(0xFF, 0x1A, 0x1A, 0x1A));
+        }
+
+        /// <summary>1 px hairline divider separating the Start Menu footer bar from body content.</summary>
+        internal static WUXM.Brush StartMenuFooterDivider()
+        {
+            EnsureTheme();
+            return _light
+                ? new WUXM.SolidColorBrush(Color.FromArgb(0x12, 0x00, 0x00, 0x00))
+                : new WUXM.SolidColorBrush(Color.FromArgb(0x16, 0xFF, 0xFF, 0xFF));
+        }
+
+        /// <summary>Soft accent pill tint indicating an active pinned state in the footer bar.</summary>
+        internal static WUXM.Brush StartMenuPinActiveFill()
+        {
+            EnsureTheme();
+            return AccentWithOpacity(_light ? 0.16 : 0.22);
+        }
+
+        /// <summary>
+        /// Backing surface layer for a Desktop Acrylic flyout: completely transparent when the
+        /// compositor backdrop is attached (letting OS Start Menu Acrylic shine through cleanly), or
+        /// the in-tree <c>SolidBackgroundFillColorBaseBrush</c> when unavailable so the window is
+        /// never pure black (gotchas §57).
+        /// </summary>
+        internal static Border CreateFlyoutFallbackLayer(bool light, bool painted)
+        {
+            if (painted)
+            {
+                return new Border
+                {
+                    Background = new WUXM.SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                    IsHitTestVisible = false,
+                };
+            }
+
+            try
+            {
+                string xaml =
+                    "<Border xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'"
+                    + " RequestedTheme='" + (light ? "Light" : "Dark") + "'"
+                    + " Background='{ThemeResource SolidBackgroundFillColorBaseBrush}'"
+                    + " IsHitTestVisible='False' />";
+                if (XamlReader.Load(xaml) is Border border)
+                {
+                    return border;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.WarnOnce("flyout-fallback-layer", "读取浮窗不透明回退层画刷失败", ex);
+            }
+
+            return new Border
+            {
+                Background = WindowBackground(),
+                IsHitTestVisible = false,
+            };
+        }
+
+        /// <summary>Top Z-order 1 px rounded hairline frame matching Windows 11 Start Menu.</summary>
+        internal static Border CreateFlyoutFrameOverlay() => new Border
+        {
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(FlyoutCornerRadius),
+            BorderBrush = StartMenuFrameBorder(),
+            IsHitTestVisible = false,
+        };
+
+        /// <summary>Standard Start Menu–style translucent rounded section card.</summary>
+        internal static Border CreateFlyoutSectionCard(UIElement child, Thickness padding, bool painted = true) => new Border
+        {
+            Background = StartMenuCardFill(painted),
+            BorderBrush = StartMenuCardStroke(),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(FlyoutCardRadius),
+            Padding = padding,
+            Child = child,
+        };
+
+        /// <summary>Standard 44 DIP Start Menu bottom footer bar (left status/source, right actions).</summary>
+        internal static Border CreateFlyoutFooterBar(FrameworkElement leftContent, FrameworkElement rightContent, bool painted = true)
+        {
+            var grid = new Grid
+            {
+                Background = new WUXM.SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            if (leftContent != null)
+            {
+                leftContent.VerticalAlignment = VerticalAlignment.Center;
+                Grid.SetColumn(leftContent, 0);
+                grid.Children.Add(leftContent);
+            }
+
+            if (rightContent != null)
+            {
+                rightContent.VerticalAlignment = VerticalAlignment.Center;
+                rightContent.HorizontalAlignment = HorizontalAlignment.Right;
+                Grid.SetColumn(rightContent, 1);
+                grid.Children.Add(rightContent);
+            }
+
+            return new Border
+            {
+                Height = FlyoutFooterHeight,
+                Background = StartMenuFooterFill(painted),
+                BorderBrush = StartMenuFooterDivider(),
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                CornerRadius = new CornerRadius(0, 0, FlyoutCornerRadius, FlyoutCornerRadius),
+                Padding = new Thickness(14, 0, 12, 0),
+                Child = grid,
+            };
+        }
+
+        /// <summary>32×32 rounded subtle icon button for the Start Menu flyout footer action row.</summary>
+        internal static Button MakeFlyoutFooterIconButton(string glyph, string tooltip, Action onClick, out FontIcon icon)
+        {
+            icon = Icon(glyph, IconSize);
+            var button = new Button
+            {
+                Content = icon,
+                Width = IconButtonSize,
+                Height = IconButtonSize,
+                Padding = new Thickness(0),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            StyleButton(button, ButtonLook.Subtle);
+            button.CornerRadius = new CornerRadius(MiniRadius);
+            if (!string.IsNullOrEmpty(tooltip))
+            {
+                ToolTipService.SetToolTip(button, tooltip);
+                WUX.Automation.AutomationProperties.SetName(button, tooltip);
+            }
+
+            if (onClick != null)
+            {
+                button.Click += (s, e) => onClick();
+            }
+
+            return button;
+        }
+
+        /// <summary>Whether a pointer event originated inside an interactive control (button/slider),
+        /// used to let empty header/footer space initiate pinned window dragging without stealing clicks.</summary>
+        internal static bool IsInteractiveControl(DependencyObject source, DependencyObject stopAt)
+        {
+            DependencyObject current = source;
+            while (current != null && !ReferenceEquals(current, stopAt))
+            {
+                if (current is WUXC.Primitives.ButtonBase || current is Slider)
+                {
+                    return true;
+                }
+
+                current = VisualTreeHelper.GetParent(current);
+            }
+
+            return false;
+        }
 
         /// <summary>
         /// <c>BottomEdgeBrush(edge, rest, edgePx)</c>: a one-pixel "shadow" line under a control.

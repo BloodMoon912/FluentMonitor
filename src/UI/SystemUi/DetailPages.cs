@@ -27,27 +27,28 @@ namespace FluentMonitor.UI.SystemUi
 
         internal static DetailKit.Page Cpu()
         {
-            var root = new WUXC.StackPanel { Spacing = DetailDensity.Spacing(12) };
+            var root = new WUXC.StackPanel { Spacing = DetailDensity.Spacing(8) };
             DetailKit.PageHeader header = DetailKit.Header(
                 root, "\uE950", Loc.T("detail.cpu.title"), "—", iconTopMargin: 0);
 
+            // Card 1: 60s history chart + per-core utilization bars.
+            var chartCardBody = new WUXC.StackPanel { Spacing = DetailDensity.Spacing(6) };
             var historyHost = new WUXC.Grid();
             var history = new DetailKit.Sparkline(historyHost);
-            root.Children.Add(DetailKit.ChartFrame(historyHost));
+            chartCardBody.Children.Add(DetailKit.ChartFrame(historyHost));
 
-            // Per-core bars, in the release's own 80 px frame (CpuDetailView.xaml 37-39); the card
-            // collapses when the sampler reports no cores at all.
+            WUXC.Border perCoreDivider = DetailKit.Divider();
+            chartCardBody.Children.Add(perCoreDivider);
+
             var coreHost = new WUXC.StackPanel();
             var cores = new DetailKit.PerCoreChart(coreHost);
             WUXC.Border perCoreFrame = DetailKit.ChartFrame(coreHost, DetailKit.PerCoreHeight);
-            root.Children.Add(perCoreFrame);
+            chartCardBody.Children.Add(perCoreFrame);
+            DetailKit.SectionCard(root, chartCardBody, DetailDensity.CardPadding(12, 6));
 
-            // 名稱 opens the metrics block, the way the GPU page's tab body does (its name grid sits
-            // directly above the indicator grid, GpuDetailView.xaml 80-208) — not a subtitle under
-            // the header, which no other page has. One quantity per row, in the release's own order
-            // (速度, 程序, 執行緒, 控制代碼, 執行時間, 功耗, 電壓, 風扇): 執行時間's value alone
-            // ("12天 23:59:59") is wider than half a column once the label is next to it.
-            DetailKit.StatsGrid stats = DetailKit.Stats(root, 9, new Thickness(0, 2, 0, 0));
+            // Card 2: CPU model + live telemetry stats.
+            var statsHost = new WUXC.StackPanel();
+            DetailKit.StatsGrid stats = DetailKit.Stats(statsHost, 9, new Thickness(0));
             WUXC.TextBlock cpuName = stats.LabeledCell(
                 0, 0, Loc.T("detail.cpu.label.name"), oneLine: true);
             Run speed = stats.Cell(1, 0, Loc.T("detail.cpu.label.speed"));
@@ -58,7 +59,9 @@ namespace FluentMonitor.UI.SystemUi
             Run power = stats.Cell(6, 0, Loc.T("detail.cpu.label.power"));
             Run voltage = stats.Cell(7, 0, Loc.T("detail.cpu.label.voltage"));
             Run fan = stats.Cell(8, 0, Loc.T("detail.cpu.label.fan"));
+            DetailKit.SectionCard(root, statsHost);
 
+            // Card 3: Top processes (ProcessList wraps itself in SectionCard).
             var list = new DetailKit.ProcessList(
                 root, Loc.T("common.top-processes"), Loc.T("common.usage"), 56);
 
@@ -114,6 +117,7 @@ namespace FluentMonitor.UI.SystemUi
                     : snapshot.MotherboardFanText;
 
                 bool hasCores = snapshot.PerCoreUsage != null && snapshot.PerCoreUsage.Length > 0;
+                perCoreDivider.Visibility = hasCores ? Visibility.Visible : Visibility.Collapsed;
                 perCoreFrame.Visibility = hasCores ? Visibility.Visible : Visibility.Collapsed;
                 if (hasCores)
                 {
@@ -136,30 +140,30 @@ namespace FluentMonitor.UI.SystemUi
 
         internal static DetailKit.Page Ram()
         {
-            var root = new WUXC.StackPanel { Spacing = DetailDensity.Spacing(12) };
+            var root = new WUXC.StackPanel { Spacing = DetailDensity.Spacing(8) };
             DetailKit.PageHeader header = DetailKit.Header(
-                root, "\uE964", Loc.T("detail.ram.title"), "—");
+                root, "\uE964", Loc.T("detail.ram.title"), "—", iconTopMargin: 0);
 
+            // Card 1: 60s history chart + memory composition bar.
+            var chartCardBody = new WUXC.StackPanel { Spacing = DetailDensity.Spacing(8) };
             var historyHost = new WUXC.Grid();
             var history = new DetailKit.Sparkline(historyHost);
-            root.Children.Add(DetailKit.ChartFrame(historyHost));
+            chartCardBody.Children.Add(DetailKit.ChartFrame(historyHost));
+            DetailKit.CompositionBar composition = DetailKit.Composition(chartCardBody, 10);
+            DetailKit.SectionCard(root, chartCardBody, DetailDensity.CardPadding(12, 8));
 
-            // The composition bar sits straight under the chart — the release wrapped it in a
-            // Border with Padding="0,0" (RamDetailView.xaml 36-38), i.e. no extra frame at all.
-            DetailKit.CompositionBar composition = DetailKit.Composition(root, 10);
-
-            // One quantity per row: 已提交 carries two sizes ("38.4 GB / 107.5 GB") and
-            // 使用中(已壓縮) a parenthesised figure, both wider than the half column the release
-            // used; a wrapped cell left its first line half empty and pushed the next quantity
-            // down, which is what made the block look ragged.
-            DetailKit.StatsGrid stats = DetailKit.Stats(root, 6, new Thickness(0, 2, 0, 0));
+            // Card 2: Memory telemetry breakdown.
+            var statsHost = new WUXC.StackPanel();
+            DetailKit.StatsGrid stats = DetailKit.Stats(statsHost, 6, new Thickness(0));
             Run inUse = stats.Cell(0, 0, Loc.T("detail.ram.label.inuse"));
             Run available = stats.Cell(1, 0, Loc.T("detail.ram.label.available"));
             Run committed = stats.Cell(2, 0, Loc.T("detail.ram.label.committed"));
             Run cached = stats.Cell(3, 0, Loc.T("detail.ram.label.cached"));
             Run paged = stats.Cell(4, 0, Loc.T("detail.ram.label.paged-pool"));
             Run nonPaged = stats.Cell(5, 0, Loc.T("detail.ram.label.nonpaged-pool"));
+            DetailKit.SectionCard(root, statsHost);
 
+            // Card 3: Top memory processes.
             var list = new DetailKit.ProcessList(
                 root, Loc.T("common.top-processes"), Loc.T("detail.ram.top-processes.usage"), 72);
 

@@ -8,22 +8,26 @@ using WinUIWindow = Microsoft.UI.Xaml.Window;
 
 namespace FluentMonitor.UI.SystemUi
 {
+    /// <summary>Screen edge from which a Start Menu–style flyout slides in and retreats.</summary>
+    internal enum FlyoutSlideEdge
+    {
+        Bottom = 0,
+        Top = 1,
+        Left = 2,
+        Right = 3,
+    }
+
     /// <summary>
-    /// The detail popup's host: a REAL WinUI 3 <see cref="WinUIWindow"/> with a Mica backdrop, not a
-    /// flyout in a XAML island. Mica is the material the platform paints for a top-level window and a
-    /// flyout presenter is a different surface with its own fallback fill, so the popup has to own an
-    /// HWND. Non-client rendering is deliberately left ENABLED — DwmMaterial.RemoveWindowBorder turns
-    /// it off, which is a sure way to get a flat window instead of a material.
+    /// The flyout host shared by <see cref="DetailWindowUi"/> and <see cref="MediaFlyoutHost"/>:
+    /// a real WinUI 3 <see cref="WinUIWindow"/> with a Windows 11 Start Menu–style
+    /// <see cref="AcrylicSurface"/> (Desktop Acrylic Base), 8 px DWM rounded corners &amp; shadow,
+    /// direction-aware slide open/close motion, native pinned dragging, and elevated click-outside
+    /// light-dismiss.
     ///
-    /// <para>The window follows the sequence the settings window uses (that one composites reliably):
-    /// extend the content into the title bar, set the content, resize the client area, activate, and
-    /// only THEN drop the frame. Making the window borderless before it has composited once leaves an
-    /// empty client area on this platform build.</para>
-    ///
-    /// <para>Click-outside dismissal is our own: the app is elevated and never owns the foreground, so
-    /// WinUI's Activated/Deactivated pair misfires (the menu had exactly that bug and closed itself
-    /// 87 ms after opening). The poll looks at real input instead — Esc, or a mouse press whose hit
-    /// test does not resolve to this window.</para>
+    /// <para>Non-client rendering stays ENABLED — <c>DwmMaterial.RemoveWindowBorder</c> turns it off,
+    /// which kills compositor backdrops. The window extends content into the title bar, activates
+    /// once, then applies <c>SetBorderAndTitleBar(true, false)</c> so DWM retains the rounded corner
+    /// mask and drop shadow while the XAML tree draws the crisp 1 px Start Menu hairline border.</para>
     /// </summary>
     internal sealed class DetailWindowHost : IDisposable
     {
@@ -40,8 +44,10 @@ namespace FluentMonitor.UI.SystemUi
         private DispatcherTimer _dismissTimer;
         private DispatcherTimer _animTimer;
         private AnimMode _animMode;
+        private FlyoutSlideEdge _lastSlideEdge = FlyoutSlideEdge.Bottom;
         private long _animStartTicks;
-        private int _animFrameLeft;
+        private int _animStartFrameLeft;
+        private int _animTargetFrameLeft;
         private int _animStartFrameTop;
         private int _animTargetFrameTop;
         private double _animStartOpacity = 1.0;
@@ -52,21 +58,20 @@ namespace FluentMonitor.UI.SystemUi
         private bool _visible;
         private bool _borderless;
         private bool _disposed;
-        private MicaSurface _surface;
+        private AcrylicSurface _surface;
         private FrameworkElement _content;
 
         internal IntPtr Hwnd => _hwnd;
 
-        /// <summary>Whether the surface is really a compositor material (Mica) — the caller paints an
-        /// opaque Fluent surface instead when it is not.</summary>
+        /// <summary>Whether the surface is really a compositor material (Desktop Acrylic) — the caller
+        /// paints an opaque Fluent fallback surface when this is false.</summary>
         internal bool HasMaterial { get; private set; }
 
-        /// <summary>
-        /// Raised when the material's real state changes (attached, refused, or torn down). The value
-        /// of <see cref="HasMaterial"/> read right after SystemBackdrop is set is only a guess: the
-        /// controller attaches later on the compositor thread (2026-11-26 review 3.1).
-        /// </summary>
+        /// <summary>Raised when the material's real state changes (attached, refused, or torn down).</summary>
         internal event Action<bool> MaterialChanged;
+
+        /// <summary>Raised after the user finishes dragging a pinned flyout window.</summary>
+        internal event Action Moved;
 
         internal bool IsOpen { get; private set; }
         internal bool IsClosing => _animMode == AnimMode.Closing;
@@ -126,7 +131,7 @@ namespace FluentMonitor.UI.SystemUi
                 System.Globalization.CultureInfo.InvariantCulture,
                 "详情浮窗已创建：WinUI 窗口 hwnd=0x{0:X8}、材质={1}（状态：{2}）",
                 _hwnd.ToInt64(),
-                HasMaterial ? "Mica" : "不透明 Fluent 表面（无材质）",
+                HasMaterial ? "DesktopAcrylic Base" : "不透明 Fluent 表面（无材质）",
                 _surface != null ? _surface.State : "无"));
         }
 
@@ -180,8 +185,8 @@ namespace FluentMonitor.UI.SystemUi
                 return;
             }
 
-            _surface = new MicaSurface { ThemeSource = _content };
-            Bench.InstanceTracker.Created("MicaSurface");
+            _surface = new AcrylicSurface { ThemeSource = _content };
+            Bench.InstanceTracker.Created("AcrylicSurface");
             _surface.PaintedChanged += OnSurfacePaintedChanged;
             HasMaterial = false;
 
@@ -189,23 +194,21 @@ namespace FluentMonitor.UI.SystemUi
             {
                 _window.SystemBackdrop = _surface;
                 HasMaterial = _surface.Painted;
-                Logger.Info("详情浮窗：已设置 SystemBackdrop = MicaSurface（材质是否可用由 OnTargetConnected 回报）");
+                Logger.Info("详情浮窗：已设置 SystemBackdrop = AcrylicSurface（DesktopAcrylic Base，材质是否可用由 OnTargetConnected 回报）");
             }
             catch (Exception ex)
             {
                 HasMaterial = false;
-                Logger.WarnOnce("detail-mica", "此系统不支持 Mica 背景，详情浮窗改用不透明 Fluent 表面", ex);
+                Logger.WarnOnce("detail-acrylic", "此系统不支持 DesktopAcrylic 背景，详情浮窗改用不透明 Fluent 表面", ex);
             }
         }
 
         /// <summary>Detach the controller while the window is hidden (SystemBackdrop = null runs
-        /// MicaSurface.OnTargetDisconnected, which disposes the controller). The PaintedChanged
+        /// AcrylicSurface.OnTargetDisconnected, which disposes the controller). The PaintedChanged
         /// handler is removed FIRST, so the teardown does not report Painted=false and repaint the
-        /// content of a window nobody can see: the layer in the tree stays as it is, and the next
-        /// attach corrects it if attaching fails where it previously succeeded.</summary>
+        /// content of a window nobody can see.</summary>
         private void DetachMaterial()
         {
-
             if (_surface == null)
             {
                 return;
@@ -223,19 +226,19 @@ namespace FluentMonitor.UI.SystemUi
             }
             catch (Exception ex)
             {
-                Logger.WarnOnce("detail-mica-detach", "释放详情浮窗的 Mica 控制器失败", ex);
+                Logger.WarnOnce("detail-acrylic-detach", "释放详情浮窗的 DesktopAcrylic 控制器失败", ex);
             }
 
             _surface.ThemeSource = null;
-            Bench.InstanceTracker.Released("MicaSurface");
-            Bench.InstanceTracker.Track("MicaSurface", _surface);
+            Bench.InstanceTracker.Released("AcrylicSurface");
+            Bench.InstanceTracker.Track("AcrylicSurface", _surface);
             _surface = null;
             HasMaterial = false;
         }
 
         /// <summary>Places the window and shows it (physical pixels). Called on every open and on
         /// every column switch: one window, re-anchored.</summary>
-        internal void Show(int left, int top, int widthPx, int heightPx)
+        internal void Show(int left, int top, int widthPx, int heightPx, FlyoutSlideEdge edge = FlyoutSlideEdge.Bottom)
         {
             if (_disposed || _window == null || _hwnd == IntPtr.Zero)
             {
@@ -245,6 +248,7 @@ namespace FluentMonitor.UI.SystemUi
             bool wasClosing = _animMode == AnimMode.Closing;
             StopAnim(invokePendingHidden: false);
             _showBecameVisible = false;
+            _lastSlideEdge = edge;
 
             // Re-attach before the window is shown: Hide() released it, and doing it here means the
             // first composited frame already has the material instead of a frame of fallback colour.
@@ -259,14 +263,14 @@ namespace FluentMonitor.UI.SystemUi
             {
                 bool animateOpen = (!_visible || wasClosing) && FluentStyle.MotionOn;
                 int slidePx = animateOpen ? GetSlidePx() : 0;
+                ComputeSlideOffset(edge, slidePx, out int slideDx, out int slideDy);
 
                 // ResizeClient is DPI-aware (the settings window renders with it), and the position
                 // has to be applied to the CLIENT rect: with the border kept, AppWindow.Move places
                 // the OUTER frame, which would push the surface right by the border width and hang it
-                // over the taskbar by the bottom border (measured 2026-11-26: client landed at
-                // x=16 for a requested x=8, bottom 1423 for a taskbar top of 1392).
+                // over the taskbar by the bottom border.
                 ResizeClient(new SizeInt32(Math.Max(1, widthPx), Math.Max(1, heightPx)));
-                PlaceClient(left, top + slidePx);
+                PlaceClient(left + slideDx, top + slideDy);
 
                 if (!_visible)
                 {
@@ -284,6 +288,12 @@ namespace FluentMonitor.UI.SystemUi
                     ForceForeground(_hwnd);
                     ApplyBorderless();
 
+                    if (!animateOpen)
+                    {
+                        // Re-seat after ApplyBorderless strips the caption band so client stays exact.
+                        PlaceClient(left, top);
+                    }
+
                     WindowInterop.SetWindowPos(_hwnd, WindowInterop.HWND_TOPMOST, 0, 0, 0, 0,
                         WindowInterop.SWP_NOMOVE | WindowInterop.SWP_NOSIZE | WindowInterop.SWP_NOACTIVATE);
                     Logger.Info(string.Format(
@@ -299,10 +309,11 @@ namespace FluentMonitor.UI.SystemUi
 
                 if (animateOpen)
                 {
-                    ComputeFrameOrigin(left, top, out int frameLeft, out int targetFrameTop);
-                    int startFrameTop = targetFrameTop + slidePx;
-                    MoveFrameFast(frameLeft, startFrameTop);
-                    StartWindowAnim(AnimMode.Opening, frameLeft, startFrameTop, targetFrameTop, null);
+                    ComputeFrameOrigin(left, top, out int targetFrameLeft, out int targetFrameTop);
+                    int startFrameLeft = targetFrameLeft + slideDx;
+                    int startFrameTop = targetFrameTop + slideDy;
+                    MoveFrameFast(startFrameLeft, startFrameTop);
+                    StartWindowAnim(AnimMode.Opening, startFrameLeft, targetFrameLeft, startFrameTop, targetFrameTop, null);
                 }
 
                 IsOpen = true;
@@ -428,6 +439,34 @@ namespace FluentMonitor.UI.SystemUi
             if (IsOpen) StartDismissPoll();
         }
 
+        /// <summary>Starts a native OS caption-drag move for a pinned flyout window so Windows owns
+        /// the drag loop, DPI transitions and monitor bounds.</summary>
+        internal bool BeginDragMove()
+        {
+            if (_disposed || !_pinned || !_visible || _hwnd == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            try
+            {
+                StopAnim(invokePendingHidden: false);
+                WindowInterop.ReleaseCapture();
+                WindowInterop.SendMessageW(
+                    _hwnd,
+                    WindowInterop.WM_NCLBUTTONDOWN,
+                    new IntPtr(WindowInterop.HTCAPTION),
+                    IntPtr.Zero);
+                try { Moved?.Invoke(); } catch { }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Logger.WarnOnce("detail-drag", "拖动已钉选浮窗失败", ex);
+                return false;
+            }
+        }
+
         internal void BringToFront()
         {
             if (_disposed || _hwnd == IntPtr.Zero || !_visible)
@@ -477,12 +516,19 @@ namespace FluentMonitor.UI.SystemUi
                 return;
             }
 
-            // 像開始選單一樣由當前位置平滑向下收起並淡出，完成後再真正隱藏並釋放材質
+            // 像開始選單一樣沿著工作列方向平滑收起並淡出，完成後再真正隱藏並釋放材質
             StopAnim(invokePendingHidden: false);
             int slidePx = GetSlidePx();
+            ComputeSlideOffset(_lastSlideEdge, slidePx, out int slideDx, out int slideDy);
             if (WindowInterop.GetWindowRect(_hwnd, out WindowInterop.RECT frame))
             {
-                StartWindowAnim(AnimMode.Closing, frame.left, frame.top, frame.top + slidePx, onHidden);
+                StartWindowAnim(
+                    AnimMode.Closing,
+                    frame.left,
+                    frame.left + slideDx,
+                    frame.top,
+                    frame.top + slideDy,
+                    onHidden);
             }
             else
             {
@@ -544,11 +590,36 @@ namespace FluentMonitor.UI.SystemUi
             catch { }
         }
 
-        private void StartWindowAnim(AnimMode mode, int frameLeft, int startFrameTop, int targetFrameTop, Action onHidden)
+        private static void ComputeSlideOffset(FlyoutSlideEdge edge, int slidePx, out int dx, out int dy)
+        {
+            switch (edge)
+            {
+                case FlyoutSlideEdge.Top:
+                    dx = 0;
+                    dy = -slidePx;
+                    break;
+                case FlyoutSlideEdge.Left:
+                    dx = -slidePx;
+                    dy = 0;
+                    break;
+                case FlyoutSlideEdge.Right:
+                    dx = slidePx;
+                    dy = 0;
+                    break;
+                default:
+                    dx = 0;
+                    dy = slidePx;
+                    break;
+            }
+        }
+
+        private void StartWindowAnim(AnimMode mode, int startFrameLeft, int targetFrameLeft,
+            int startFrameTop, int targetFrameTop, Action onHidden)
         {
             _animMode = mode;
             _animStartTicks = System.Diagnostics.Stopwatch.GetTimestamp();
-            _animFrameLeft = frameLeft;
+            _animStartFrameLeft = startFrameLeft;
+            _animTargetFrameLeft = targetFrameLeft;
             _animStartFrameTop = startFrameTop;
             _animTargetFrameTop = targetFrameTop;
             _animStartOpacity = _content != null ? _content.Opacity : 1.0;
@@ -587,16 +658,17 @@ namespace FluentMonitor.UI.SystemUi
             if (_animMode == AnimMode.Opening)
             {
                 double t = Math.Clamp(elapsedMs / OpenAnimMs, 0.0, 1.0);
-                double ease = 1.0 - Math.Pow(1.0 - t, 4.0); // Strong ease-out（開始選單向上彈出感）
+                double ease = 1.0 - Math.Pow(1.0 - t, 4.0); // Strong ease-out（開始選單平滑滑入感）
+                int curLeft = (int)Math.Round(_animStartFrameLeft + (_animTargetFrameLeft - _animStartFrameLeft) * ease);
                 int curTop = (int)Math.Round(_animStartFrameTop + (_animTargetFrameTop - _animStartFrameTop) * ease);
-                MoveFrameFast(_animFrameLeft, curTop);
+                MoveFrameFast(curLeft, curTop);
 
                 if (_content != null)
                     _content.Opacity = Math.Clamp(elapsedMs / OpenFadeMs, 0.0, 1.0);
 
                 if (t >= 1.0)
                 {
-                    MoveFrameFast(_animFrameLeft, _animTargetFrameTop);
+                    MoveFrameFast(_animTargetFrameLeft, _animTargetFrameTop);
                     if (_content != null) _content.Opacity = 1.0;
                     StopAnim(invokePendingHidden: false);
                 }
@@ -604,9 +676,10 @@ namespace FluentMonitor.UI.SystemUi
             else if (_animMode == AnimMode.Closing)
             {
                 double t = Math.Clamp(elapsedMs / CloseAnimMs, 0.0, 1.0);
-                double ease = t * t * t; // Cubic ease-in（開始選單向下收起感）
+                double ease = t * t * t; // Cubic ease-in（開始選單平滑收起感）
+                int curLeft = (int)Math.Round(_animStartFrameLeft + (_animTargetFrameLeft - _animStartFrameLeft) * ease);
                 int curTop = (int)Math.Round(_animStartFrameTop + (_animTargetFrameTop - _animStartFrameTop) * ease);
-                MoveFrameFast(_animFrameLeft, curTop);
+                MoveFrameFast(curLeft, curTop);
 
                 if (_content != null)
                     _content.Opacity = Math.Max(0.0, _animStartOpacity * (1.0 - Math.Pow(t, 1.4)));
@@ -668,7 +741,7 @@ namespace FluentMonitor.UI.SystemUi
         /// The material's real verdict, from the surface itself. Updates <see cref="HasMaterial"/> and
         /// forwards it, so the caller can repaint its root (material visible vs opaque fallback).
         /// </summary>
-        private void OnSurfacePaintedChanged(MicaSurface surface, bool painted)
+        private void OnSurfacePaintedChanged(AcrylicSurface surface, bool painted)
         {
             if (_disposed)
             {
@@ -689,7 +762,7 @@ namespace FluentMonitor.UI.SystemUi
             }
 
             Logger.Info(painted
-                ? "详情浮窗材质：Painted=true（Mica 控制器已附着），根背景可切为透明"
+                ? "详情浮窗材质：Painted=true（DesktopAcrylic Base 控制器已附着），根背景保持透明"
                 : "详情浮窗材质：Painted=false（" + (surface != null ? surface.State : "surface 已释放")
                   + "）→ 启用不透明 Fluent 表面回退");
 
@@ -802,7 +875,14 @@ namespace FluentMonitor.UI.SystemUi
 
             IntPtr root = WindowInterop.GetAncestor(hit, WindowInterop.GA_ROOT);
             if (root == IntPtr.Zero) root = hit;
-            return root == _hwnd;
+            if (root == _hwnd) return true;
+
+            // Child WinUI MenuFlyouts (e.g. MediaFlyoutHost's footer source picker or a process
+            // row's right-click menu) render in a process-owned PopupWindowSiteBridge that may
+            // extend past _hwnd's bottom edge; clicking them must not light-dismiss the host.
+            WindowInterop.GetWindowThreadProcessId(root, out uint pid);
+            return pid == WindowInterop.GetCurrentProcessId()
+                && string.Equals(WindowInterop.ClassOf(root), "Microsoft.UI.Content.PopupWindowSiteBridge", StringComparison.Ordinal);
         }
 
         private void Dismiss()

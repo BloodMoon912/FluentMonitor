@@ -20,46 +20,50 @@ using WUXM = Microsoft.UI.Xaml.Media;
 namespace FluentMonitor.UI.SystemUi
 {
     /// <summary>
-    /// 獨立 WinUI 3 媒體飛出面板（與系統監控詳情窗共用 <see cref="DetailWindowHost"/> + <see cref="MicaSurface"/>
-    /// 全窗單層 <c>LayerOnMicaBaseAltFillColorDefaultBrush</c> 材質）：
+    /// 獨立 WinUI 3 媒體飛出面板（與系統監控詳情窗共用 <see cref="DetailWindowHost"/> + <see cref="AcrylicSurface"/>
+    /// Windows 11 開始選單風格外殼：Desktop Acrylic Base 壓克力毛玻璃、8px 圓角、1px 中性柔亮邊框、
+    /// 12 DIP 工作列間距、歌詞／播放清單圓角分區卡片與 44 DIP 開始選單微暗頁尾操作列）：
     /// <para>
-    /// - 頂部為大尺寸貼邊高清專輯封面（<c>336×336</c> DIP，直接解碼原始 FLAC/MP3/M4A 內嵌或資料夾高清原圖）。
-    /// - 中段為曲名／歌手／來源切換膠囊、單列進度條與置中播放控制。
-    /// - 下段常駐整合「同步歌詞」（原歌詞浮窗內容完整移入，預設顯示）與「正在播放清單」（即時同步 MusicBee Now Playing），
-    ///   切換頁籤零視窗跳動。
+    /// - 頂部為無遮擋大尺寸高清專輯封面（<c>336×336</c> DIP，直接解碼原始 FLAC/MP3/M4A 內嵌或資料夾高清原圖）。
+    /// - 中段為曲名／歌手、單列進度條與置中播放控制。
+    /// - 下段圓角分區卡片整合「同步歌詞」與「正在播放清單」，底部為開始選單同款微暗頁尾列（左側來源切換膠囊，右側釘選／設定／釘選時關閉）。
     /// </para>
     /// </summary>
     internal sealed class MediaFlyoutHost : IDisposable
     {
         private const int FlyoutWidthDip = 360;
-        private const int DefaultFlyoutHeightDip = 704;
+        private const int DefaultFlyoutHeightDip = 736;
         private const int CoverInsetDip = 12;
         private const int DefaultCoverSizeDip = FlyoutWidthDip - CoverInsetDip * 2; // 336 DIP
-        private const int MinCoverSizeDip = 220;
-        private const int EdgeMarginDip = 12;
-
-        private const int EnterSlideMs = 250;
-        private const int EnterFadeMs = 83;
-        private const int ExitMs = 167;
+        private const int MinCoverSizeDip = 200;
+        private const int EdgeMarginDip = FluentStyle.FlyoutGapDip;
 
         private readonly MediaController _media;
+        private readonly Action _openSettings;
         private DetailWindowHost _host;
         private WUXC.Grid _root;
         private WUXC.Border _surfaceLayer;
+        private WUXC.Border _frameOverlay;
+        private WUXC.Border _drawerCard;
+        private WUXC.Border _footerBar;
         private bool _surfaceLayerPainted;
         private bool _surfaceLayerLight;
         private WUXC.Grid _contentShell;
         private WUXC.Grid _layoutGrid;
 
-        private WUXC.Border _pinPill;
         private WUXC.Button _pinBtn;
         private WUXC.FontIcon _pinIcon;
+        private WUXC.Button _settingsBtn;
+        private WUXC.FontIcon _settingsIcon;
+        private WUXC.Button _closeBtn;
+        private WUXC.FontIcon _closeIcon;
         private WUXC.Image _coverImg;
         private WUXC.FontIcon _coverGlyph;
         private WUXC.Border _coverBox;
         private WUXC.TextBlock _titleText;
         private WUXC.TextBlock _artistText;
         private WUXC.Button _sourceBtn;
+        private WUXC.FontIcon _sourceIcon;
         private WUXC.TextBlock _sourceCaption;
         private WUXC.FontIcon _sourceChevron;
         private WUXC.Slider _seekSlider;
@@ -129,9 +133,10 @@ namespace FluentMonitor.UI.SystemUi
         private readonly List<(int QueueIndex, WUXC.Button Btn, WUXC.Border Indicator, WUXC.TextBlock Num, WUXC.TextBlock Title)> _queueRows =
             new List<(int, WUXC.Button, WUXC.Border, WUXC.TextBlock, WUXC.TextBlock)>();
 
-        public MediaFlyoutHost(MediaController media)
+        public MediaFlyoutHost(MediaController media, Action openSettings = null)
         {
             _media = media ?? throw new ArgumentNullException(nameof(media));
+            _openSettings = openSettings;
         }
 
         public bool IsOpen => _host != null && _host.IsOpen && !_hiding;
@@ -210,12 +215,13 @@ namespace FluentMonitor.UI.SystemUi
             if (_coverBox != null)
             {
                 _coverBox.Background = FluentStyle.SubtleHoverBrush();
-                _coverBox.BorderBrush = FluentStyle.DividerBrush();
+                _coverBox.BorderBrush = FluentStyle.StartMenuCardStroke();
             }
             if (_coverGlyph != null) _coverGlyph.Foreground = FluentStyle.TertiaryText();
             if (_titleText != null) _titleText.Foreground = FluentStyle.PrimaryText();
             if (_artistText != null) _artistText.Foreground = FluentStyle.SecondaryText();
-            if (_sourceCaption != null) _sourceCaption.Foreground = FluentStyle.TertiaryText();
+            if (_sourceIcon != null) _sourceIcon.Foreground = FluentStyle.TertiaryText();
+            if (_sourceCaption != null) _sourceCaption.Foreground = FluentStyle.SecondaryText();
             if (_sourceChevron != null) _sourceChevron.Foreground = FluentStyle.TertiaryText();
             if (_posText != null) _posText.Foreground = FluentStyle.SecondaryText();
             if (_durText != null) _durText.Foreground = FluentStyle.SecondaryText();
@@ -235,7 +241,21 @@ namespace FluentMonitor.UI.SystemUi
             if (_lyricOriginText != null) _lyricOriginText.Foreground = FluentStyle.TertiaryText();
             if (_offsetResetText != null) _offsetResetText.Foreground = FluentStyle.SecondaryText();
 
-            if (_sourceBtn != null) FluentStyle.StyleButton(_sourceBtn, ButtonLook.Subtle);
+            if (_sourceBtn != null)
+            {
+                FluentStyle.StyleButton(_sourceBtn, ButtonLook.Subtle);
+                _sourceBtn.CornerRadius = new CornerRadius(FluentStyle.MiniRadius);
+            }
+            if (_settingsBtn != null)
+            {
+                FluentStyle.StyleButton(_settingsBtn, ButtonLook.Subtle);
+                _settingsBtn.CornerRadius = new CornerRadius(FluentStyle.MiniRadius);
+            }
+            if (_closeBtn != null)
+            {
+                FluentStyle.StyleButton(_closeBtn, ButtonLook.Subtle);
+                _closeBtn.CornerRadius = new CornerRadius(FluentStyle.MiniRadius);
+            }
             if (_prevBtn != null) FluentStyle.StyleButton(_prevBtn, ButtonLook.Subtle);
             if (_nextBtn != null) FluentStyle.StyleButton(_nextBtn, ButtonLook.Subtle);
             if (_tabLyricsBtn != null) FluentStyle.StyleButton(_tabLyricsBtn, ButtonLook.Subtle);
@@ -276,7 +296,7 @@ namespace FluentMonitor.UI.SystemUi
             FluentStyle.ApplyAccentResources(_root.Resources);
             _root.ActualThemeChanged += (s, e) => ApplySurfaceLayer(_host != null && _host.HasMaterial);
 
-            // ==================== Row 0: 大尺寸貼邊高清專輯封面（336×336 DIP，佔 93% 卡片寬度） ====================
+            // ==================== Row 0: 純淨無遮擋大尺寸高清專輯封面（336×336 DIP） ====================
             _coverImg = new WUXC.Image
             {
                 Stretch = WUXM.Stretch.UniformToFill,
@@ -293,50 +313,21 @@ namespace FluentMonitor.UI.SystemUi
                 VerticalAlignment = VerticalAlignment.Center,
             };
 
-            // 右上角釘選鈕（浮於封面右上角半透明磨砂膠囊上，明暗封面皆清晰可讀）
-            _pinIcon = FluentStyle.Icon("\uE718", 13);
-            _pinBtn = new WUXC.Button
-            {
-                Content = _pinIcon,
-                Width = 30,
-                Height = 30,
-                Padding = new Thickness(0),
-                CornerRadius = new CornerRadius(6),
-            };
-            FluentStyle.StyleButton(_pinBtn, ButtonLook.Subtle);
-            _pinBtn.Click += (s, e) =>
-            {
-                _pinned = !_pinned;
-                _host?.SetPinned(_pinned);
-                UpdatePinVisual();
-            };
-            _pinPill = new WUXC.Border
-            {
-                Width = 30,
-                Height = 30,
-                CornerRadius = new CornerRadius(6),
-                Background = new WUXM.SolidColorBrush(Color.FromArgb(0x88, 0x16, 0x16, 0x16)),
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Top,
-                Margin = new Thickness(0, 8, 8, 0),
-                Child = _pinBtn,
-            };
-            UpdatePinVisual();
-
             _coverBox = new WUXC.Border
             {
                 Width = DefaultCoverSizeDip,
                 Height = DefaultCoverSizeDip,
-                CornerRadius = new CornerRadius(8),
+                CornerRadius = new CornerRadius(FluentStyle.FlyoutCardRadius),
                 Background = FluentStyle.SubtleHoverBrush(),
-                BorderBrush = FluentStyle.DividerBrush(),
+                BorderBrush = FluentStyle.StartMenuCardStroke(),
                 BorderThickness = new Thickness(1),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Margin = new Thickness(CoverInsetDip, CoverInsetDip, CoverInsetDip, 0),
-                Child = new WUXC.Grid { Children = { _coverGlyph, _coverImg, _pinPill } },
+                Child = new WUXC.Grid { Children = { _coverGlyph, _coverImg } },
             };
+            _coverBox.PointerPressed += OnDragAreaPointerPressed;
 
-            // ==================== Row 1: 曲名 + 歌手／來源膠囊 ====================
+            // ==================== Row 1: 曲名 + 歌手（完整寬度，來源切換移至底部頁尾列） ====================
             _titleText = new WUXC.TextBlock
             {
                 Text = Loc.T("media.idle"),
@@ -360,60 +351,14 @@ namespace FluentMonitor.UI.SystemUi
                 VerticalAlignment = VerticalAlignment.Center,
             };
 
-            _sourceCaption = new WUXC.TextBlock
-            {
-                Text = "",
-                FontSize = 11,
-                FontWeight = FontWeights.Normal,
-                Foreground = FluentStyle.TertiaryText(),
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                MaxLines = 1,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            _sourceChevron = new WUXC.FontIcon
-            {
-                Glyph = "\uE70D",
-                FontFamily = FluentStyle.IconFont,
-                FontSize = 8,
-                Foreground = FluentStyle.TertiaryText(),
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(4, 1, 0, 0),
-                Visibility = Visibility.Collapsed,
-            };
-            var sourceRow = new WUXC.StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                VerticalAlignment = VerticalAlignment.Center,
-                Children = { _sourceCaption, _sourceChevron },
-            };
-            _sourceBtn = new WUXC.Button
-            {
-                Content = sourceRow,
-                Height = 22,
-                MinHeight = 22,
-                MinWidth = 0,
-                Padding = new Thickness(7, 0, 7, 0),
-                CornerRadius = new CornerRadius(11),
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            FluentStyle.StyleButton(_sourceBtn, ButtonLook.Subtle);
-            ToolTipService.SetToolTip(_sourceBtn, Loc.T("media.flyout.source.tooltip"));
-            _sourceBtn.Click += OnSourceButtonClick;
-
-            var subtitleGrid = new WUXC.Grid { ColumnSpacing = 8 };
-            subtitleGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            subtitleGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            WUXC.Grid.SetColumn(_artistText, 0);
-            WUXC.Grid.SetColumn(_sourceBtn, 1);
-            subtitleGrid.Children.Add(_artistText);
-            subtitleGrid.Children.Add(_sourceBtn);
-
             var metaStack = new WUXC.StackPanel
             {
                 Spacing = 2,
                 Margin = new Thickness(14, 10, 14, 0),
-                Children = { _titleText, subtitleGrid },
+                Background = new WUXM.SolidColorBrush(Colors.Transparent),
+                Children = { _titleText, _artistText },
             };
+            metaStack.PointerPressed += OnDragAreaPointerPressed;
 
             // ==================== Row 2: 進度列（0:00 | Slider | 3:45） ====================
             _posText = new WUXC.TextBlock
@@ -578,7 +523,7 @@ namespace FluentMonitor.UI.SystemUi
                 Height = 32,
                 CornerRadius = new CornerRadius(7),
                 Padding = new Thickness(3),
-                Margin = new Thickness(12, 0, 12, 4),
+                Margin = new Thickness(8, 0, 8, 4),
                 Background = FluentStyle.SubtleHoverBrush(),
                 BorderBrush = FluentStyle.DividerBrush(),
                 BorderThickness = new Thickness(1),
@@ -666,7 +611,7 @@ namespace FluentMonitor.UI.SystemUi
             var lyricsToolbar = new WUXC.Grid
             {
                 Height = 28,
-                Margin = new Thickness(14, 0, 14, 2),
+                Margin = new Thickness(10, 0, 10, 2),
             };
             lyricsToolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             lyricsToolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -675,7 +620,7 @@ namespace FluentMonitor.UI.SystemUi
             lyricsToolbar.Children.Add(_lyricOriginBadge);
             lyricsToolbar.Children.Add(lyricsToolRight);
 
-            _lyricsPanel = new WUXC.StackPanel { Spacing = 2, Padding = new Thickness(8, 2, 8, 10) };
+            _lyricsPanel = new WUXC.StackPanel { Spacing = 2, Padding = new Thickness(6, 2, 6, 8) };
             _lyricsScroller = new WUXC.ScrollViewer
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -719,7 +664,7 @@ namespace FluentMonitor.UI.SystemUi
             var queueToolbar = new WUXC.Grid
             {
                 Height = 28,
-                Margin = new Thickness(14, 0, 14, 2),
+                Margin = new Thickness(10, 0, 10, 2),
             };
             queueToolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             queueToolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -728,7 +673,7 @@ namespace FluentMonitor.UI.SystemUi
             queueToolbar.Children.Add(_queueHeaderText);
             queueToolbar.Children.Add(_refreshQueueBtn);
 
-            _queuePanel = new WUXC.StackPanel { Spacing = 1, Padding = new Thickness(8, 2, 8, 10) };
+            _queuePanel = new WUXC.StackPanel { Spacing = 1, Padding = new Thickness(6, 2, 6, 8) };
             _queueScroller = new WUXC.ScrollViewer
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -746,28 +691,134 @@ namespace FluentMonitor.UI.SystemUi
 
             var panelHost = new WUXC.Grid { Children = { _lyricsView, _queueView } };
 
+            // 將分頁條與歌詞／清單整合放進開始選單式圓角分區卡片
+            var drawerInner = new WUXC.Grid();
+            drawerInner.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            drawerInner.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            WUXC.Grid.SetRow(_tabBarBg, 0);
+            WUXC.Grid.SetRow(panelHost, 1);
+            drawerInner.Children.Add(_tabBarBg);
+            drawerInner.Children.Add(panelHost);
+
+            _drawerCard = FluentStyle.CreateFlyoutSectionCard(drawerInner, new Thickness(0, 8, 0, 4), painted: false);
+            _drawerCard.Margin = new Thickness(12, 0, 12, 10);
+
+            // ==================== Row 5: 開始選單微暗頁尾操作列（44 DIP） ====================
+            _sourceIcon = FluentStyle.Icon("\uE8D6", 13);
+            _sourceIcon.Foreground = FluentStyle.TertiaryText();
+            _sourceIcon.VerticalAlignment = VerticalAlignment.Center;
+
+            _sourceCaption = new WUXC.TextBlock
+            {
+                Text = "Media",
+                FontSize = FluentStyle.SecondarySize,
+                FontWeight = FontWeights.Normal,
+                Foreground = FluentStyle.SecondaryText(),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxLines = 1,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            _sourceChevron = new WUXC.FontIcon
+            {
+                Glyph = "\uE70D",
+                FontFamily = FluentStyle.IconFont,
+                FontSize = 8,
+                Foreground = FluentStyle.TertiaryText(),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(4, 1, 0, 0),
+                Visibility = Visibility.Collapsed,
+            };
+            var sourceRow = new WUXC.StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 6,
+                VerticalAlignment = VerticalAlignment.Center,
+                Children = { _sourceIcon, _sourceCaption, _sourceChevron },
+            };
+            _sourceBtn = new WUXC.Button
+            {
+                Content = sourceRow,
+                Height = 32,
+                MinHeight = 32,
+                MinWidth = 0,
+                Padding = new Thickness(8, 0, 8, 0),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            FluentStyle.StyleButton(_sourceBtn, ButtonLook.Subtle);
+            _sourceBtn.CornerRadius = new CornerRadius(FluentStyle.MiniRadius);
+            ToolTipService.SetToolTip(_sourceBtn, Loc.T("media.flyout.source.tooltip"));
+            _sourceBtn.Click += OnSourceButtonClick;
+
+            _pinBtn = FluentStyle.MakeFlyoutFooterIconButton(
+                "\uE718",
+                Loc.T("detail.window.pin.tooltip"),
+                () =>
+                {
+                    _pinned = !_pinned;
+                    _host?.SetPinned(_pinned);
+                    UpdatePinVisual();
+                },
+                out _pinIcon);
+
+            _settingsBtn = FluentStyle.MakeFlyoutFooterIconButton(
+                "\uE713",
+                Loc.T("detail.window.settings.tooltip"),
+                OnOpenSettingsClicked,
+                out _settingsIcon);
+
+            _closeBtn = FluentStyle.MakeFlyoutFooterIconButton(
+                "\uE711",
+                Loc.T("detail.window.close.tooltip"),
+                () =>
+                {
+                    _pinned = false;
+                    _host?.SetPinned(false);
+                    UpdatePinVisual();
+                    Hide();
+                },
+                out _closeIcon);
+            _closeBtn.Visibility = Visibility.Collapsed;
+
+            var footerRight = new WUXC.StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 4,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            footerRight.Children.Add(_pinBtn);
+            if (_openSettings != null)
+            {
+                footerRight.Children.Add(_settingsBtn);
+            }
+            footerRight.Children.Add(_closeBtn);
+
+            _footerBar = FluentStyle.CreateFlyoutFooterBar(_sourceBtn, footerRight, painted: false);
+            _footerBar.PointerPressed += OnDragAreaPointerPressed;
+            UpdatePinVisual();
+
             // ==================== 總佈局 Grid ====================
             _layoutGrid = new WUXC.Grid();
             _layoutGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 0: Cover
-            _layoutGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 1: Title/Artist/Source
+            _layoutGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 1: Title/Artist
             _layoutGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 2: Progress
             _layoutGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 3: Controls
-            _layoutGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 4: Segmented Tabs
-            _layoutGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 5: Lyrics / Queue
+            _layoutGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 4: Lyrics/Queue Card
+            _layoutGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(FluentStyle.FlyoutFooterHeight) }); // 5: Start Menu Footer
 
             WUXC.Grid.SetRow(_coverBox, 0);
             WUXC.Grid.SetRow(metaStack, 1);
             WUXC.Grid.SetRow(progressRow, 2);
             WUXC.Grid.SetRow(controlsRow, 3);
-            WUXC.Grid.SetRow(_tabBarBg, 4);
-            WUXC.Grid.SetRow(panelHost, 5);
+            WUXC.Grid.SetRow(_drawerCard, 4);
+            WUXC.Grid.SetRow(_footerBar, 5);
 
             _layoutGrid.Children.Add(_coverBox);
             _layoutGrid.Children.Add(metaStack);
             _layoutGrid.Children.Add(progressRow);
             _layoutGrid.Children.Add(controlsRow);
-            _layoutGrid.Children.Add(_tabBarBg);
-            _layoutGrid.Children.Add(panelHost);
+            _layoutGrid.Children.Add(_drawerCard);
+            _layoutGrid.Children.Add(_footerBar);
 
             _contentShell = new WUXC.Grid
             {
@@ -775,6 +826,10 @@ namespace FluentMonitor.UI.SystemUi
                 Children = { _layoutGrid },
             };
             _root.Children.Add(_contentShell);
+
+            // Top Z-order 1 px neutral rounded hairline border matching Start Menu & DetailWindowUi.
+            _frameOverlay = FluentStyle.CreateFlyoutFrameOverlay();
+            _root.Children.Add(_frameOverlay);
 
             _host = new DetailWindowHost();
             _host.EnsureCreated(_root);
@@ -902,8 +957,8 @@ namespace FluentMonitor.UI.SystemUi
                 if (targetHeightDip > maxFlyoutHDip)
                 {
                     targetHeightDip = (int)Math.Floor(maxFlyoutHDip);
-                    // 保留至少 170 DIP 給底部歌詞／清單區 + 172 DIP 給曲目與控制列
-                    int availCover = targetHeightDip - 342;
+                    // 保留底部歌詞／清單卡片 + 曲目控制列 + 44 DIP 頁尾列空間，平順縮放封面高度
+                    int availCover = targetHeightDip - 386;
                     coverDip = Math.Clamp(availCover, MinCoverSizeDip, DefaultCoverSizeDip);
                 }
             }
@@ -920,6 +975,7 @@ namespace FluentMonitor.UI.SystemUi
             int left = midX - wPx / 2;
             int top;
 
+            FlyoutSlideEdge slideEdge = FlyoutSlideEdge.Bottom;
             if (hasWork)
             {
                 int minLeft = mi.rcWork.left + marginPx;
@@ -930,6 +986,10 @@ namespace FluentMonitor.UI.SystemUi
                 int minTop = mi.rcWork.top + marginPx;
                 int maxTop = Math.Max(minTop, mi.rcWork.bottom - hPx - marginPx);
                 top = Math.Clamp(top, minTop, maxTop);
+
+                if (midY <= mi.rcWork.top) slideEdge = FlyoutSlideEdge.Top;
+                else if (midX <= mi.rcWork.left) slideEdge = FlyoutSlideEdge.Left;
+                else if (midX >= mi.rcWork.right) slideEdge = FlyoutSlideEdge.Right;
             }
             else
             {
@@ -937,7 +997,7 @@ namespace FluentMonitor.UI.SystemUi
                 top = Math.Max(marginPx, _lastAnchor.Top - hPx - marginPx);
             }
 
-            _host.Show(left, top, wPx, hPx);
+            _host.Show(left, top, wPx, hPx, slideEdge);
             if (playEntrance) PlayEntrance();
         }
 
@@ -954,32 +1014,26 @@ namespace FluentMonitor.UI.SystemUi
             if (_root == null) return;
             bool light = _root.RequestedTheme == ElementTheme.Light
                 || (_root.RequestedTheme == ElementTheme.Default && FluentStyle.IsLight);
+
+            if (_frameOverlay != null)
+            {
+                _frameOverlay.BorderBrush = FluentStyle.StartMenuFrameBorder();
+            }
+            if (_drawerCard != null)
+            {
+                _drawerCard.Background = FluentStyle.StartMenuCardFill(painted);
+                _drawerCard.BorderBrush = FluentStyle.StartMenuCardStroke();
+            }
+            if (_footerBar != null)
+            {
+                _footerBar.Background = FluentStyle.StartMenuFooterFill(painted);
+                _footerBar.BorderBrush = FluentStyle.StartMenuFooterDivider();
+            }
+
             if (_surfaceLayer != null && _surfaceLayerPainted == painted && _surfaceLayerLight == light)
                 return;
 
-            string brush = painted
-                ? "LayerOnMicaBaseAltFillColorDefaultBrush"
-                : "SolidBackgroundFillColorBaseBrush";
-            WUXC.Border layer = null;
-            try
-            {
-                string xaml =
-                    "<Border xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'"
-                    + " RequestedTheme='" + (light ? "Light" : "Dark") + "'"
-                    + " Background='{ThemeResource " + brush + "}' />";
-                layer = XamlReader.Load(xaml) as WUXC.Border;
-            }
-            catch (Exception ex)
-            {
-                Logger.WarnOnce("media-surface-layer", "讀取媒體浮窗材質層畫刷失敗", ex);
-            }
-
-            if (layer == null)
-            {
-                if (_surfaceLayer == null)
-                    _root.Background = FluentStyle.WindowBackground();
-                return;
-            }
+            WUXC.Border layer = FluentStyle.CreateFlyoutFallbackLayer(light, painted);
 
             int idx = 0;
             if (_surfaceLayer != null)
@@ -995,6 +1049,36 @@ namespace FluentMonitor.UI.SystemUi
             _surfaceLayer = layer;
             _surfaceLayerPainted = painted;
             _surfaceLayerLight = light;
+        }
+
+        private void OnDragAreaPointerPressed(object sender, PointerRoutedEventArgs e)
+        {
+            if (!_pinned || _host == null) return;
+            try
+            {
+                var pt = e.GetCurrentPoint(null);
+                if (!pt.Properties.IsLeftButtonPressed) return;
+                if (FluentStyle.IsInteractiveControl(e.OriginalSource as DependencyObject, sender as DependencyObject)) return;
+                e.Handled = true;
+                _host.BeginDragMove();
+            }
+            catch (Exception ex)
+            {
+                Logger.WarnOnce("media-drag-press", "發起釘選媒體浮窗拖動失敗", ex);
+            }
+        }
+
+        private void OnOpenSettingsClicked()
+        {
+            try
+            {
+                if (!_pinned) Hide();
+                _openSettings?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("從媒體浮窗開啟設定失敗", ex);
+            }
         }
 
         private void OnFluentThemeChanged()
@@ -1018,9 +1102,18 @@ namespace FluentMonitor.UI.SystemUi
             _pinIcon.Glyph = _pinned ? "\uE77A" : "\uE718";
             _pinIcon.Foreground = _pinned
                 ? FluentStyle.Accent()
-                : new WUXM.SolidColorBrush(Color.FromArgb(0xEE, 0xFF, 0xFF, 0xFF));
+                : FluentStyle.PrimaryText();
             FluentStyle.StyleButton(_pinBtn, ButtonLook.Subtle);
+            _pinBtn.CornerRadius = new CornerRadius(FluentStyle.MiniRadius);
+            _pinBtn.Background = _pinned
+                ? FluentStyle.StartMenuPinActiveFill()
+                : new WUXM.SolidColorBrush(Colors.Transparent);
             ToolTipService.SetToolTip(_pinBtn, Loc.T(_pinned ? "detail.window.unpin.tooltip" : "detail.window.pin.tooltip"));
+
+            if (_closeBtn != null)
+            {
+                _closeBtn.Visibility = _pinned ? Visibility.Visible : Visibility.Collapsed;
+            }
         }
 
         private void StylePlayButton()
@@ -1205,7 +1298,7 @@ namespace FluentMonitor.UI.SystemUi
             }
             else
             {
-                _sourceCaption.Text = snap.MusicBeeConnected ? "MusicBee" : "";
+                _sourceCaption.Text = snap.MusicBeeConnected ? "MusicBee" : Loc.T("media.idle");
             }
 
             if (_tabQueueLabel != null)
@@ -1222,9 +1315,8 @@ namespace FluentMonitor.UI.SystemUi
             }
 
             bool hasMultiSource = snap.AvailableSessions != null && snap.AvailableSessions.Count > 1;
-            _sourceBtn.Visibility = string.IsNullOrEmpty(_sourceCaption.Text) && !hasMultiSource
-                ? Visibility.Collapsed
-                : Visibility.Visible;
+            _sourceBtn.Visibility = Visibility.Visible;
+            _sourceBtn.IsEnabled = hasMultiSource || snap.IsSessionPinned || (snap.AvailableSessions != null && snap.AvailableSessions.Count > 0);
             _sourceChevron.Visibility = (hasMultiSource || snap.IsSessionPinned) ? Visibility.Visible : Visibility.Collapsed;
 
             _playIcon.Glyph = snap.IsPlaying ? "\uE769" : "\uE768";

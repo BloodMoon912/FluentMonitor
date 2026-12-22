@@ -47,41 +47,48 @@ namespace FluentMonitor.UI.SystemUi
         private const int ClientWidthDip = 420;
         private const int ClientHeightDip = 560;
 
-        // Gap between the overlay and this window, and the margin kept against the work area.
-        private const int GapDip = 8;
+        // Gap between the overlay and this window (12 DIP to align flush with Start Menu & Phone Link).
+        private const int GapDip = FluentStyle.FlyoutGapDip;
 
         // Page entrance: a 180 ms fade plus an 8 DIP settle, both gated by FluentStyle.MotionOn
-        // (gotcha §52) and both on the reference's own strong ease-out curve — the same entrance
-        // the mini player plays when its card appears (13382-13436). Played once per ShowColumn,
-        // never from the refresh path.
+        // (gotcha §52) and both on the reference's own strong ease-out curve. Played once per
+        // ShowColumn switch, never from the refresh path.
         private const int EntranceMs = 180;
         private const double EntranceOffsetDip = 8;
 
         private readonly SamplingController _sampling;
+        private readonly Action _openSettings;
         private TaskbarWindow _owner;
 
         private DetailWindowHost _host;
         private IntPtr _hwnd;
         private WUXC.Grid _root;
+        private WUXC.Border _frameOverlay;
+        private WUXC.Border _footerBar;
+        private WUXC.StackPanel _footerBrandRow;
+        private WUXC.FontIcon _footerBrandIcon;
+        private WUXC.TextBlock _footerStatusText;
         private WUXC.Button _pinButton;
         private WUXC.FontIcon _pinIcon;
+        private WUXC.Button _taskMgrButton;
+        private WUXC.FontIcon _taskMgrIcon;
+        private WUXC.Button _settingsButton;
+        private WUXC.FontIcon _settingsIcon;
         private WUXC.Button _closeButton;
+        private WUXC.FontIcon _closeIcon;
         private WUXC.StackPanel _pageHost;
-        private WUXC.Border _pinBand;
 
-        // The single layer that sits ON the material (gotchas §64, §67). A top-level WinUI window
-        // paints its Mica behind the XAML root, and the system's own content area then puts one
-        // translucent layer on top of it (LayerOnMicaBaseAltFillColorDefault, α 0.702 light /
-        // 0.451 dark). Without that layer the popup reads ~11 levels darker than Windows Settings,
-        // because the material's own base is darker than the composited result. The layer is a real
-        // child of the tree (row 2 only, so the pin band and the header keep the bare material) and
-        // its brush comes from a {ThemeResource}, so it follows the tree's actual theme instead of
-        // being a snapshot resolved outside the tree.
+        // Backing surface layer behind the tree (index 0, RowSpan=3): completely transparent while
+        // DesktopAcrylic Base is attached, or opaque SolidBackgroundFillColorBaseBrush when
+        // unavailable (Windows 10, transparency off, or BenchSwitches.SuppressMica) so the window
+        // never renders pure black (gotchas §57).
         private WUXC.Border _surfaceLayer;
         private bool _surfaceLayerPainted;
         private bool _surfaceLayerLight;
+        private int _lastFooterIntervalMs = -1;
 
-        // The page header stays fixed below the optional 32 DIP pinned caption band.
+        // The page header sits at Row 0 above the section-card body (Row 1) and the 44 DIP Start
+        // Menu footer bar (Row 2).
         private WUXC.StackPanel _headerHost;
         private DispatcherTimer _timer;
         private DetailKit.Page _page;
@@ -93,38 +100,33 @@ namespace FluentMonitor.UI.SystemUi
         private bool _closed;
         private bool _disposed;
 
-        // Option A (2026-11-30): a closed popup is hidden and kept, not destroyed. App parks the
-        // instance in its spare slot and hands it back to the next click, so the WinUI window, its
-        // XAML shell and its composition plumbing are built once per process instead of once per
-        // click — measured 2026-11-29/30, every destroyed window left ~8.4 MB committed, ~128
-        // handles and ~11 threads behind (18 opens = +151 MB in a real 13 h session). While parked
-        // the instance owns no page: the tree is emptied so only the shell stays warm.
+        // Option A (2026-11-30): a closed popup is hidden and kept warm for reuse.
         private bool _parked;
 
-        // Popup-lifetime listener for the system colour/theme broadcast (task 2).
+        // Popup-lifetime listener for the system colour/theme broadcast.
         private Windows.UI.ViewManagement.UISettings _uiSettings;
 
-        // Section paging (§6 no-scroll + 2026-11-26 review 2.3): when even the compressed density is
-        // taller than the work area, the page's blocks are grouped into pages that each fit and the
-        // pager below them flips between the groups. Nothing is clipped and nothing is dropped.
-        private const double SectionPagerHeightDip = 26;
-
+        // Section paging (no-scroll fallback for very short screens): lives inline in the footer
+        // bar's left slot so it costs zero extra body height.
         private readonly System.Collections.Generic.List<UIElement> _sections =
             new System.Collections.Generic.List<UIElement>();
         private readonly System.Collections.Generic.List<int> _sectionPageOf =
             new System.Collections.Generic.List<int>();
         private readonly System.Collections.Generic.List<Visibility> _sectionBaseVisible =
             new System.Collections.Generic.List<Visibility>();
-        private WUXC.Border _sectionPager;
+        private WUXC.StackPanel _sectionPager;
         private WUXC.TextBlock _sectionPagerText;
+        private WUXC.Button _sectionPrevBtn;
+        private WUXC.Button _sectionNextBtn;
         private bool _sectionsPaged;
         private int _sectionPage;
         private int _sectionPageCount = 1;
 
-        internal DetailWindowUi(TaskbarWindow owner, SamplingController sampling)
+        internal DetailWindowUi(TaskbarWindow owner, SamplingController sampling, Action openSettings = null)
         {
             _owner = owner;
             _sampling = sampling;
+            _openSettings = openSettings;
             Bench.InstanceTracker.Created("DetailWindowUi");
         }
 
@@ -201,7 +203,9 @@ namespace FluentMonitor.UI.SystemUi
                     if (_root != null)
                     {
                         _root.RequestedTheme = FluentStyle.IsLight ? ElementTheme.Light : ElementTheme.Dark;
+                        FluentStyle.ApplyAccentResources(_root.Resources);
                         ApplySurfaceLayer(_host != null && _host.HasMaterial);
+                        RefreshShellTheme();
                     }
                 }
 
@@ -284,9 +288,10 @@ namespace FluentMonitor.UI.SystemUi
                 if (snapshot != null)
                 {
                     _page.Update(snapshot);
+                    UpdateFooterStatus(snapshot.SampleIntervalMs);
 
                     // First update after a page is built: what is on screen now is the truth, so the
-                    // window gets one chance to grow to it (see GrowToFit).
+                    // window gets one chance to grow/shrink to it.
                     if (!_fitChecked)
                     {
                         _fitChecked = true;
@@ -325,17 +330,10 @@ namespace FluentMonitor.UI.SystemUi
             {
                 if (_root != null)
                 {
-                    // The window's XAML theme must follow the SAME source as the Mica controller and
-                    // the FluentStyle brushes. It used to read the WPF iNKORE ThemeManager, which only
-                    // tracks the app-level switch: with a forced/overridden light theme the material
-                    // went light while the tree stayed dark, i.e. white text on a near-white surface
-                    // (2026-11-26 light-theme run: values were unreadable).
                     _root.RequestedTheme = FluentStyle.IsLight ? ElementTheme.Light : ElementTheme.Dark;
-
-                    // The layer bakes its theme into its own XAML, and ActualThemeChanged can arrive
-                    // before the new ActualTheme is readable — so re-pick the layer here as well; the
-                    // idempotence guard makes the second call free.
+                    FluentStyle.ApplyAccentResources(_root.Resources);
                     ApplySurfaceLayer(_host != null && _host.HasMaterial);
+                    RefreshShellTheme();
                 }
 
                 BuildPage();
@@ -347,9 +345,9 @@ namespace FluentMonitor.UI.SystemUi
             }
         }
 
-        // Pinning adds the release's 32 DIP title band above the detail content. The window
-        // moves up by the same physical amount so the content remains anchored where the user
-        // opened it; unpinning returns to the pre-pin position even after the user dragged it.
+        // Pinning keeps the exact Start Menu geometry (no extra top band added): the footer's
+        // close button appears, the pin button illuminates in accent, and empty header/footer space
+        // becomes a native window drag handle. Unpinning restores the taskbar-anchored position.
         internal void SetPinned(bool pinned)
         {
             if (_disposed || _closed || _pinned == pinned)
@@ -358,17 +356,14 @@ namespace FluentMonitor.UI.SystemUi
             }
 
             _pinned = pinned;
-            if (_pinBand != null)
-                _pinBand.Visibility = pinned ? Visibility.Visible : Visibility.Collapsed;
             UpdatePinVisual();
-
-            // The band is part of the shell's measured height, so the window grows by 32 DIP when it
-            // is pinned, and the host stops dismissing on click-outside while pinned. The anchor edge
-            // is the page's top, so re-placing keeps that edge exactly where it was.
-            _contentHeightDip = MeasureContentHeight();
-            ResizeClient();
             _host?.SetPinned(pinned);
-            PlaceNearOverlay();
+
+            if (!pinned)
+            {
+                // Return from wherever the user dragged the pinned card back to its taskbar slot.
+                PlaceNearOverlay();
+            }
 
             if (_owner != null)
             {
@@ -380,8 +375,6 @@ namespace FluentMonitor.UI.SystemUi
 
             PinStateChanged?.Invoke(this, pinned);
         }
-
-        private const double PinnedBandHeightDip = 32.0;
 
         /// <summary>The floating widget was dragged by (dx,dy) physical pixels; follow it and
         /// keep the window inside the monitor's work area.</summary>
@@ -503,10 +496,8 @@ namespace FluentMonitor.UI.SystemUi
             _sections.Clear();
             _sectionPageOf.Clear();
             _sectionBaseVisible.Clear();
-            _sectionPager = null;
-            _sectionPagerText = null;
-            _pinIcon = null;
-            _pinButton = null;
+            if (_sectionPager != null) _sectionPager.Visibility = Visibility.Collapsed;
+            if (_footerBrandRow != null) _footerBrandRow.Visibility = Visibility.Visible;
 
             try { _pageHost?.Children.Clear(); }
             catch (Exception ex) { Logger.WarnOnce("detail-park-page", "隐藏详情浮窗前清空页面失败", ex); }
@@ -638,6 +629,7 @@ namespace FluentMonitor.UI.SystemUi
             }
 
             _host.MaterialChanged += OnMaterialChanged;
+            _host.Moved += OnHostMoved;
 
             // Click-outside: the host's own input poll — a window's Activated/Deactivated pair
             // cannot be trusted here (an elevated process never owns the foreground, so the popup
@@ -654,123 +646,164 @@ namespace FluentMonitor.UI.SystemUi
         }
 
         /// <summary>
-        /// The window's whole surface: the page in a fixed row and nothing else — there is no scroll
-        /// surface at all (§6), so the page must fit, and a page that cannot fit is presented
-        /// section by section (see <see cref="LayoutSections"/>). The
-        /// header row belongs to the PAGE, not the shell, because the old views each declared it
-        /// themselves (CpuDetailView.xaml 19-30 and its four siblings: 24 px icon + 22 pt title +
-        /// pin slot + the big live figure). The shell owns the pin button and the pinned-only
-        /// caption close button; BuildPage parks the pin beside each page title.
-        ///
-        /// <para>No outline is painted here: the root is a transparent grid, DWM's frame is
-        /// removed in <see cref="EnsureWindow"/>, and nothing wraps the window in a stroked
-        /// <see cref="WUXC.Border"/> (a card stroke on the root edge reads as a white frame on
-        /// the dark theme, which is exactly what the old window avoided with WindowStyle=None +
-        /// a transparent root).</para>
+        /// Builds the Start Menu–style flyout shell: transparent root over Desktop Acrylic Base,
+        /// Row 0 header, Row 1 section-card body, Row 2 darker translucent 44 DIP footer bar
+        /// (status/section-pager on the left, Pin / Task Manager / Settings / pinned Close on the
+        /// right), and a top Z-order 1 px neutral rounded hairline frame overlay.
         /// </summary>
         private WUXC.Grid BuildShell()
         {
-            // Same source as the Mica controller and every FluentStyle brush, so the tree's default
-            // text colour can never disagree with the surface it is painted on (see OnThemeChanged).
             bool dark = !FluentStyle.IsLight;
 
             var root = new WUXC.Grid
             {
-                // Explicitly transparent, not null (§64): the window's own page brush must never show
-                // through, and the translucent layer inserted below is the only thing over the
-                // material — the same two steps the system's own windows use.
                 Background = new WUXM.SolidColorBrush(Colors.Transparent),
                 RequestedTheme = dark ? ElementTheme.Dark : ElementTheme.Light,
             };
             FluentStyle.ApplyAccentResources(root.Resources);
-            // Row 0 = pinned-only title band, row 1 = page header, row 2 = the page body. Nothing
-            // here scrolls: the body is measured, and paged by section when it cannot fit.
-            // The band is a Fluent surface, but the actual title / page header stays in the same
-            // place relative to the taskbar because SetPinned offsets the whole HWND by 32 DIP.
-            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            // Row 0 = page header, Row 1 = section cards body, Row 2 = Start Menu 44 DIP footer bar.
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(FluentStyle.FlyoutFooterHeight) });
 
-            // 與媒體浮窗（MediaFlyoutHost）採用完全一致的全窗單層材質表面：
-            // 鋪滿 Row 0..2（RowSpan=3），消除頂部標題區與內容區的兩段色差。
-            _surfaceLayer = CreateSurfaceLayerElement(!dark, painted: false);
-            if (_surfaceLayer != null)
-            {
-                WUXC.Grid.SetRow(_surfaceLayer, 0);
-                WUXC.Grid.SetRowSpan(_surfaceLayer, 3);
-                root.Children.Add(_surfaceLayer);
-                _surfaceLayerPainted = false;
-                _surfaceLayerLight = !dark;
-            }
+            // Index 0: transparent while Desktop Acrylic is attached; opaque system surface fallback
+            // when unavailable (Win10 / transparency disabled).
+            _surfaceLayer = FluentStyle.CreateFlyoutFallbackLayer(!dark, painted: false);
+            WUXC.Grid.SetRow(_surfaceLayer, 0);
+            WUXC.Grid.SetRowSpan(_surfaceLayer, 3);
+            root.Children.Add(_surfaceLayer);
+            _surfaceLayerPainted = false;
+            _surfaceLayerLight = !dark;
 
-            _pinBand = new WUXC.Border
-            {
-                Height = PinnedBandHeightDip,
-                Visibility = Visibility.Collapsed,
-                Background = FluentStyle.CardFill(),
-                BorderBrush = FluentStyle.CardStroke(),
-                BorderThickness = new Thickness(0, 0, 0, 1),
-                CornerRadius = new CornerRadius(8, 8, 0, 0),
-            };
-            WUXC.Grid.SetRow(_pinBand, 0);
-            root.Children.Add(_pinBand);
-
+            // Row 0: Header (doubles as pinned window drag handle on non-button space).
             _headerHost = new WUXC.StackPanel
             {
-                Padding = new Thickness(PageInsetLeft, PageInsetTop, PageInsetRight, 0),
+                Padding = new Thickness(HeaderInsetLeft, HeaderInsetTop, HeaderInsetRight, HeaderInsetBottom),
+                Background = new WUXM.SolidColorBrush(Colors.Transparent),
             };
-            WUXC.Grid.SetRow(_headerHost, 1);
+            _headerHost.PointerPressed += OnDragAreaPointerPressed;
+            WUXC.Grid.SetRow(_headerHost, 0);
             root.Children.Add(_headerHost);
 
-            // The pin button is parked in the page header; the close button lives in the optional
-            // pinned title band. The pin button is rebuilt with every page (CreatePinButton): a
-            // button that has already been parented once cannot be moved to the next page's header
-            // — UIElementCollection.Add throws COMException 0x800F1000 ("並未偵測出安裝元件") even
-            // after it is detached, so its identity must not outlive the page it was shown in
-            // (2026-11-26, five-page walk).
-            _closeButton = MakeHeaderButton(FluentStyle.Icon("\uE711"));
-            _closeButton.Click += (s, e) => Close();
-            _closeButton.Visibility = Visibility.Collapsed;
-
-            var bandContent = new WUXC.Grid();
-            var bandTitle = new WUXC.TextBlock
-            {
-                Text = "FluentMonitor",
-                FontSize = 12,
-                Foreground = DetailKit.SecondaryText(),
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(12, 0, 0, 0),
-            };
-            bandContent.Children.Add(bandTitle);
-            _closeButton.HorizontalAlignment = HorizontalAlignment.Right;
-            _closeButton.VerticalAlignment = VerticalAlignment.Center;
-            bandContent.Children.Add(_closeButton);
-            _pinBand.Child = bandContent;
-
-            // Page inset: the old content Border used Padding="20,16,20,4". The header now rides
-            // inside the page, so the top inset becomes the header's own 14 px; the small bottom
-            // inset is breathing room, NOT space reserved for a scroll end (there is no scroller).
+            // Row 1: Page body hosting Start Menu–style section cards.
             _pageHost = new WUXC.StackPanel
             {
                 Padding = new Thickness(PageInsetLeft, 0, PageInsetRight, PageInsetBottom),
+                VerticalAlignment = VerticalAlignment.Top,
             };
-            // No scroll surface at all (§6): neither a visible scrollbar nor a hidden-but-scrollable
-            // region. The window is measured to the page and the body simply fills row 2; a page that
-            // would outgrow the work area is made denser by FitDensity before the window is sized.
-            _pageHost.VerticalAlignment = VerticalAlignment.Top;
-            WUXC.Grid.SetRow(_pageHost, 2);
+            WUXC.Grid.SetRow(_pageHost, 1);
             root.Children.Add(_pageHost);
+
+            // Row 2: Start Menu darker translucent footer bar (left brand/pager, right action icons).
+            _footerBrandIcon = FluentStyle.Icon("\uE9D2", 13);
+            _footerBrandIcon.Foreground = FluentStyle.TertiaryText();
+            _footerBrandIcon.VerticalAlignment = VerticalAlignment.Center;
+
+            _footerStatusText = new WUXC.TextBlock
+            {
+                Text = "FluentMonitor",
+                FontSize = FluentStyle.SecondarySize,
+                Foreground = FluentStyle.SecondaryText(),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                TextWrapping = TextWrapping.NoWrap,
+            };
+            DetailKit.SetTabular(_footerStatusText);
+
+            _footerBrandRow = new WUXC.StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 7,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            _footerBrandRow.Children.Add(_footerBrandIcon);
+            _footerBrandRow.Children.Add(_footerStatusText);
+
+            // Inline section pager shown only when ultra-short screens activate LayoutSections.
+            _sectionPagerText = new WUXC.TextBlock
+            {
+                FontSize = DetailKit.StatsFontSize,
+                Foreground = DetailKit.SecondaryText(),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            _sectionPrevBtn = SectionPagerButton("\uE76B", Loc.T("detail.sections.prev"));
+            _sectionNextBtn = SectionPagerButton("\uE76C", Loc.T("detail.sections.next"));
+            _sectionPrevBtn.Click += (s, e) => FlipSection(-1);
+            _sectionNextBtn.Click += (s, e) => FlipSection(1);
+
+            _sectionPager = new WUXC.StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 4,
+                VerticalAlignment = VerticalAlignment.Center,
+                Visibility = Visibility.Collapsed,
+            };
+            _sectionPager.Children.Add(_sectionPagerText);
+            _sectionPager.Children.Add(_sectionPrevBtn);
+            _sectionPager.Children.Add(_sectionNextBtn);
+
+            var footerLeft = new WUXC.Grid { VerticalAlignment = VerticalAlignment.Center };
+            footerLeft.Children.Add(_footerBrandRow);
+            footerLeft.Children.Add(_sectionPager);
+
+            // Right action cluster: Pin · Task Manager · Settings · Close (pinned only).
+            _pinButton = FluentStyle.MakeFlyoutFooterIconButton(
+                "\uE718",
+                Loc.T("detail.window.pin.tooltip"),
+                () => SetPinned(!_pinned),
+                out _pinIcon);
+
+            _taskMgrButton = FluentStyle.MakeFlyoutFooterIconButton(
+                "\uE9D9",
+                Loc.T("detail.window.taskmgr.tooltip"),
+                LaunchTaskManager,
+                out _taskMgrIcon);
+
+            _settingsButton = FluentStyle.MakeFlyoutFooterIconButton(
+                "\uE713",
+                Loc.T("detail.window.settings.tooltip"),
+                OnOpenSettingsClicked,
+                out _settingsIcon);
+
+            _closeButton = FluentStyle.MakeFlyoutFooterIconButton(
+                "\uE711",
+                Loc.T("detail.window.close.tooltip"),
+                Close,
+                out _closeIcon);
+            _closeButton.Visibility = Visibility.Collapsed;
+
+            var footerRight = new WUXC.StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 4,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            footerRight.Children.Add(_pinButton);
+            footerRight.Children.Add(_taskMgrButton);
+            if (_openSettings != null)
+            {
+                footerRight.Children.Add(_settingsButton);
+            }
+            footerRight.Children.Add(_closeButton);
+
+            _footerBar = FluentStyle.CreateFlyoutFooterBar(footerLeft, footerRight, painted: false);
+            _footerBar.PointerPressed += OnDragAreaPointerPressed;
+            WUXC.Grid.SetRow(_footerBar, 2);
+            root.Children.Add(_footerBar);
+
+            // Top Z-order 1 px neutral rounded hairline border framing all rows continuously.
+            _frameOverlay = FluentStyle.CreateFlyoutFrameOverlay();
+            WUXC.Grid.SetRow(_frameOverlay, 0);
+            WUXC.Grid.SetRowSpan(_frameOverlay, 3);
+            root.Children.Add(_frameOverlay);
 
             UpdatePinVisual();
             return root;
         }
 
-        /// <summary>
-        /// Picks the content layer for the current material verdict and theme. The element is rebuilt
-        /// (never re-parented: a UIElement that left one parent cannot join another, §66) only when
-        /// the verdict or the theme actually changed, so a plain <see cref="Refresh"/> never churns the
-        /// material's own repaint.
-        /// </summary>
+        /// <summary>Updates backing fallback layer, footer tint, frame outline and section cards for
+        /// the current Desktop Acrylic attachment verdict and theme.</summary>
         private void ApplySurfaceLayer(bool painted)
         {
             if (_root == null)
@@ -780,25 +813,26 @@ namespace FluentMonitor.UI.SystemUi
 
             bool light = _root.RequestedTheme == ElementTheme.Light
                 || (_root.RequestedTheme == ElementTheme.Default && FluentStyle.IsLight);
+
+            if (_frameOverlay != null)
+            {
+                _frameOverlay.BorderBrush = FluentStyle.StartMenuFrameBorder();
+            }
+
+            if (_footerBar != null)
+            {
+                _footerBar.Background = FluentStyle.StartMenuFooterFill(painted);
+                _footerBar.BorderBrush = FluentStyle.StartMenuFooterDivider();
+            }
+
+            DetailKit.RefreshSectionCards(_page?.Root, painted);
+
             if (_surfaceLayer != null && _surfaceLayerPainted == painted && _surfaceLayerLight == light)
             {
                 return;
             }
 
-            WUXC.Border layer = CreateSurfaceLayerElement(light, painted);
-            if (layer == null)
-            {
-                // The theme resource could not be resolved at all. The last resort is the same opaque
-                // window colour the settings window uses — only when there is no layer yet, so a failed
-                // swap never strips a working surface off the material.
-                if (_surfaceLayer == null)
-                {
-                    _root.Background = FluentStyle.WindowBackground();
-                }
-
-                return;
-            }
-
+            WUXC.Border layer = FluentStyle.CreateFlyoutFallbackLayer(light, painted);
             WUXC.Grid.SetRow(layer, 0);
             WUXC.Grid.SetRowSpan(layer, 3);
             int index = 0;
@@ -812,42 +846,123 @@ namespace FluentMonitor.UI.SystemUi
                 }
             }
 
-            // Index 0 is what keeps the layer under the pin band, the header and the page.
+            // Index 0 keeps the backing layer underneath header, cards, footer and frame overlay.
             _root.Children.Insert(index, layer);
             _surfaceLayer = layer;
             _surfaceLayerPainted = painted;
             _surfaceLayerLight = light;
         }
 
-        /// <summary>
-        /// One layer for the material's content area, resolved by the theme resources rather than by
-        /// copied numbers: <c>LayerOnMicaBaseAltFillColorDefault</c> over a live material,
-        /// <c>SolidBackgroundFillColorBase</c> when there is none (transparency off, Windows 10, no
-        /// controller). Both live in the tree-internal dictionary, so a theme switch is handled by
-        /// XAML and not by this class. Null when neither resolves — the caller keeps what it has.
-        /// </summary>
-        private static WUXC.Border CreateSurfaceLayerElement(bool light, bool painted)
+        private void RefreshShellTheme()
         {
-            string brush = painted
-                ? "LayerOnMicaBaseAltFillColorDefaultBrush"
-                : "SolidBackgroundFillColorBaseBrush";
+            if (_footerBrandIcon != null) _footerBrandIcon.Foreground = FluentStyle.TertiaryText();
+            if (_footerStatusText != null) _footerStatusText.Foreground = FluentStyle.SecondaryText();
+            if (_sectionPagerText != null) _sectionPagerText.Foreground = DetailKit.SecondaryText();
+
+            RestyleFooterButton(_pinButton);
+            RestyleFooterButton(_taskMgrButton);
+            RestyleFooterButton(_settingsButton);
+            RestyleFooterButton(_closeButton);
+            if (_sectionPrevBtn != null) FluentStyle.StyleButton(_sectionPrevBtn, ButtonLook.Subtle);
+            if (_sectionNextBtn != null) FluentStyle.StyleButton(_sectionNextBtn, ButtonLook.Subtle);
+            UpdatePinVisual();
+        }
+
+        private static void RestyleFooterButton(WUXC.Button button)
+        {
+            if (button == null) return;
+            FluentStyle.StyleButton(button, ButtonLook.Subtle);
+            button.CornerRadius = new CornerRadius(FluentStyle.MiniRadius);
+        }
+
+        private void UpdateFooterStatus(int sampleIntervalMs)
+        {
+            if (_footerStatusText == null || sampleIntervalMs <= 0 || sampleIntervalMs == _lastFooterIntervalMs)
+            {
+                return;
+            }
+
+            _lastFooterIntervalMs = sampleIntervalMs;
+            double seconds = sampleIntervalMs / 1000.0;
+            string rateText = Math.Abs(seconds - Math.Round(seconds)) < 0.05
+                ? string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0:0}s", seconds)
+                : string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0:0.#}s", seconds);
+            _footerStatusText.Text = "FluentMonitor · " + rateText;
+        }
+
+        private void OnDragAreaPointerPressed(object sender, PointerRoutedEventArgs e)
+        {
+            if (!_pinned || _host == null || _disposed)
+            {
+                return;
+            }
+
             try
             {
-                string xaml =
-                    "<Border xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'"
-                    + " RequestedTheme='" + (light ? "Light" : "Dark") + "'"
-                    + " Background='{ThemeResource " + brush + "}' />";
-                if (Microsoft.UI.Xaml.Markup.XamlReader.Load(xaml) is WUXC.Border border)
+                var pt = e.GetCurrentPoint(null);
+                if (!pt.Properties.IsLeftButtonPressed)
                 {
-                    return border;
+                    return;
                 }
+
+                if (FluentStyle.IsInteractiveControl(e.OriginalSource as DependencyObject, sender as DependencyObject))
+                {
+                    return;
+                }
+
+                e.Handled = true;
+                _host.BeginDragMove();
             }
             catch (Exception ex)
             {
-                Logger.WarnOnce("detail-surface-layer", "读取详情浮窗的材质层画刷失败", ex);
+                Logger.WarnOnce("detail-drag-press", "发起钉选浮窗拖动失败", ex);
             }
+        }
 
-            return null;
+        private void OnHostMoved()
+        {
+            if (!_disposed && !_closed)
+            {
+                BoundsChanged?.Invoke();
+            }
+        }
+
+        private void LaunchTaskManager()
+        {
+            try
+            {
+                if (!_pinned)
+                {
+                    OnSurfaceDismissed();
+                }
+
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "taskmgr.exe",
+                    UseShellExecute = true,
+                });
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("启动任务管理器失败", ex);
+            }
+        }
+
+        private void OnOpenSettingsClicked()
+        {
+            try
+            {
+                if (!_pinned)
+                {
+                    OnSurfaceDismissed();
+                }
+
+                _openSettings?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("从详情浮窗打开设置失败", ex);
+            }
         }
 
         /// <summary>The tree's actual theme changed (settings window, system switch): the layer bakes
@@ -858,8 +973,8 @@ namespace FluentMonitor.UI.SystemUi
         }
 
         /// <summary>The process-wide palette changed while this window is on screen: re-theme the
-        /// tree and the DWM frame. The material follows on its own, because MicaSurface reads the
-        /// root's ActualTheme and OnRootActualThemeChanged replaces the layer.</summary>
+        /// tree and the DWM frame. The material follows on its own, because AcrylicSurface reads the
+        /// root's ActualTheme and OnRootActualThemeChanged updates the layers.</summary>
         private void OnFluentThemeChanged()
         {
             if (_disposed || _closed)
@@ -939,53 +1054,26 @@ namespace FluentMonitor.UI.SystemUi
             });
         }
 
-        /// <summary>
-        /// A square icon button for the header row. Metrics: 32 px square with a 14 pt glyph
-        /// (FluentStyle.IconButtonSize / IconSize, the reference's mini-player button metrics at
-        /// 12897-12916), and the shared subtle button style so hover/press run the same transition
-        /// every other surface uses (6203-6254) instead of a hand-rolled background.
-        /// </summary>
-        private static WUXC.Button MakeHeaderButton(WUXC.FontIcon icon)
-        {
-            var button = new WUXC.Button
-            {
-                Content = icon,
-                Width = FluentStyle.IconButtonSize,
-                Height = FluentStyle.IconButtonSize,
-                Padding = new Thickness(0),
-            };
-
-            FluentStyle.StyleButton(button, ButtonLook.Subtle);
-            return button;
-        }
-
-        /// <summary>
-        /// A fresh pin button for the page about to be shown. It is NOT reusable across pages: once
-        /// a header button has been in a page's header slot, adding that same instance to the next
-        /// page's slot fails with COMException 0x800F1000, so each page gets its own.
-        /// </summary>
-        private WUXC.Button CreatePinButton()
-        {
-            _pinIcon = FluentStyle.Icon(_pinned ? "\uE77A" : "\uE718");
-            WUXC.Button button = MakeHeaderButton(_pinIcon);
-            button.Click += (s, e) => SetPinned(!_pinned);
-            return button;
-        }
-
         private void UpdatePinVisual()
         {
-            if (_pinIcon == null)
+            if (_pinIcon != null)
             {
-                return;
+                _pinIcon.Glyph = _pinned ? "\uE77A" : "\uE718";
+                _pinIcon.Foreground = _pinned ? FluentStyle.Accent() : FluentStyle.PrimaryText();
             }
 
-            _pinIcon.Glyph = _pinned ? "\uE77A" : "\uE718";
-            WUXC.ToolTipService.SetToolTip(
-                _pinButton, Loc.T(_pinned ? "detail.window.unpin.tooltip" : "detail.window.pin.tooltip"));
+            if (_pinButton != null)
+            {
+                _pinButton.Background = _pinned
+                    ? FluentStyle.StartMenuPinActiveFill()
+                    : FluentStyle.Solid(Colors.Transparent);
+                WUXC.ToolTipService.SetToolTip(
+                    _pinButton, Loc.T(_pinned ? "detail.window.unpin.tooltip" : "detail.window.pin.tooltip"));
+            }
 
             if (_closeButton != null)
             {
-                // While pinned the ✕ is the only way out (click-outside no longer closes it).
+                // While pinned the ✕ is shown at the far right of the Start Menu footer bar.
                 _closeButton.Visibility = _pinned ? Visibility.Visible : Visibility.Collapsed;
                 WUXC.ToolTipService.SetToolTip(_closeButton, Loc.T("detail.window.close.tooltip"));
             }
@@ -1059,6 +1147,14 @@ namespace FluentMonitor.UI.SystemUi
 
             DetailKit.Page page = BuildPageFor(_column);
             _fitChecked = false;
+            _sectionsPaged = false;
+            _sectionPage = 0;
+            _sectionPageCount = 1;
+            _sections.Clear();
+            _sectionPageOf.Clear();
+            _sectionBaseVisible.Clear();
+            if (_sectionPager != null) _sectionPager.Visibility = Visibility.Collapsed;
+            if (_footerBrandRow != null) _footerBrandRow.Visibility = Visibility.Visible;
 
             _page = page;
             _pageHost.Children.Clear();
@@ -1066,22 +1162,10 @@ namespace FluentMonitor.UI.SystemUi
             if (page != null)
             {
                 _pageHost.Children.Add(page.Root);
+                DetailKit.RefreshSectionCards(page.Root, _host != null && _host.HasMaterial);
 
-                // Park the window buttons in the page's own header row, which sits where the old
-                // shell's TitleBarBand + view header used to be: pin next to the title (the old
-                // PinSlotHost), ✕ on the far right (the old title-bar ✕). UpdatePinVisual runs
-                // after the move so the pins' visibility and tooltips track the current state.
                 if (page.Header != null && _headerHost != null)
                 {
-                    // Lift the header out of the page and into the shell's fixed row. The old window
-                    // was SizeToContent=Height with no scroller, so its view header never moved; leaving
-                    // it inside the scrolling page made the title and the pinned window's only ✕ scroll
-                    // out of reach.
-                    // Detach it from whatever the page used as its host. Adding an element that is
-                    // still parented throws 0x800F1000 out of UIElementCollection.Add, so the parent
-                    // is cleared for every container shape and the add only happens once it is free.
-                    // A failed hoist must never cost the user the window: it degrades to the header
-                    // staying inside the scrolling page, which is where it was before.
                     try
                     {
                         DetachFromParent(page.Header.Root);
@@ -1093,23 +1177,12 @@ namespace FluentMonitor.UI.SystemUi
                     }
                     catch (Exception ex)
                     {
-                        Logger.WarnOnce("detail-header-host", "详情页首上移失败，保留在滚动页内", ex);
+                        Logger.WarnOnce("detail-header-host", "详情页首上移失败，保留在正文内", ex);
                     }
-
-                    page.Header.Slot.Children.Clear();
-                    page.Header.CloseSlot.Children.Clear();
-                    _pinButton = CreatePinButton();
-                    page.Header.Slot.Children.Add(_pinButton);
-
-                    // The close button belongs to the pinned title band, not the page header.
-                    // Keep its slot empty while unpinned so the header geometry does not change.
                 }
             }
 
             UpdatePinVisual();
-
-            // The page title used to become the window title; a flyout has none, so the pin button's
-            // tooltip is what names the surface now (UpdatePinVisual above).
             Logger.Debug("详情浮窗页：" + (page?.Title ?? Loc.T("detail.window.title")));
         }
 
@@ -1148,77 +1221,46 @@ namespace FluentMonitor.UI.SystemUi
             FluentStyle.AnimateTo(translate, "Y", 0, EntranceMs, EntranceOffsetDip, FluentStyle.StrongEaseOut());
         }
 
-        // ---------- frame / material ----------
+        // ---------- content height ----------
 
-        /// <summary>
-        /// 讓 DWM 收掉 1 px 的窗外白線並把視窗四角切成圓角
-        /// (<c>DWMWA_BORDER_COLOR=34</c> / <c>DWMWA_WINDOW_CORNER_PREFERENCE=33</c>)，接著把兩個
-        /// 屬性讀回來寫進 log。視窗顯示前呼叫一次、第一次 activation 再呼叫一次 —— 屬性只有在
-        /// HWND 存在之後才會被 DWM 接受，讀回值就是「哪一次生效」的證據。
-        /// </summary>
-        // This is a real WinUI window now, so the 1 px outline is DWM's own frame highlight. The
-        // method reports what is left (DwmGetWindowAttribute(34) is refused on this build, so the log
-        // is the only evidence) and never touches DWMWA_NCRENDERING_POLICY — the material is painted
-        // on that non-client band.
-        private void ApplyWindowFrame(string when)
-        {
-            if (_hwnd == IntPtr.Zero)
-            {
-                Logger.WarnOnce("detail-frame-hwnd", "详情浮窗岛取不到 HWND，边框属性未套用");
-                return;
-            }
+        private const double ClientMinHeightDip = 260;
 
-            try
-            {
-                bool removed = DwmMaterial.RemoveWindowBorder(_hwnd);
-                Logger.Info("详情浮窗去边框(" + when + ") result="
-                            + (removed ? "removed" : "rejected") + "; " + DwmMaterial.ReadFrame(_hwnd));
-            }
-            catch (Exception ex)
-            {
-                Logger.WarnOnce("detail-frame-apply", "详情浮窗套用去边框失败(" + when + ")", ex);
-            }
-        }
+        private const double HeaderInsetLeft = 16;
 
-        // ---------- content height (the old window's SizeToContent="Height") ----------
+        private const double HeaderInsetRight = 16;
 
-        // No SizeToContent and no scroller: the height is measured from the built page (頁首 + the
-        // release's 12 px gap + the body, plus the shell's insets). A page taller than the work area
-        // is NOT clamped — it is paged by section (LayoutSections), so nothing is cut off.
-        private const double ClientMinHeightDip = 240;
+        private const double HeaderInsetTop = 14;
 
-        private const double PageInsetLeft = 20;
+        private const double HeaderInsetBottom = 8;
 
-        private const double PageInsetRight = 20;
+        private const double PageInsetLeft = 14;
 
-        /// <summary>Top inset above the page header. The release used 16, but the header now lives
-        /// in its own fixed row and the window has no caption band, so 16 read as empty space at the
-        /// top (the report was "詳情浮窗的頂部太空").</summary>
-        private const double PageInsetTop = 10;
+        private const double PageInsetRight = 14;
 
-        private const double PageInsetBottom = 4;
+        private const double PageInsetBottom = 10;
 
-        /// <summary>The release's SimpleStackPanel Spacing, i.e. the gap between 頁首 and the body.</summary>
-        private const double PageGapDip = 12;
+        /// <summary>Spacing between top-level section cards inside the page body.</summary>
+        private const double PageGapDip = 8;
 
-        /// <summary>Breathing room so a row that appears with real data never clips.</summary>
-        private const double HeightSlackDip = 8;
+        /// <summary>Small breathing room so live data never clips a card border.</summary>
+        private const double HeightSlackDip = 4;
 
-        /// <summary>The height the current page asks for, with no clamping (see FitDensity).</summary>
+        /// <summary>The height the current page asks for (header + cards + 44 DIP Start Menu footer).</summary>
         private double MeasureWantedHeight()
         {
-            double width = ClientWidthDip - PageInsetLeft - PageInsetRight;
-            double body = _page?.Root != null ? MeasureHeightDip(_page.Root, width) : 0.0;
+            double bodyWidth = ClientWidthDip - PageInsetLeft - PageInsetRight;
+            double body = _page?.Root != null ? MeasureHeightDip(_page.Root, bodyWidth) : 0.0;
             if (body <= 0)
             {
-                // Measurement failed entirely; fall back to the fixed height rather than a sliver.
                 return ClientHeightDip;
             }
 
+            double headerWidth = ClientWidthDip - HeaderInsetLeft - HeaderInsetRight;
             double header = _page.Header != null
-                ? MeasureHeightDip(_page.Header.Root, width) + DetailKit.HeaderMargin.Bottom
+                ? MeasureHeightDip(_page.Header.Root, headerWidth)
                 : 0.0;
-            return PageInsetTop + header + body + PageInsetBottom + HeightSlackDip;
+            return HeaderInsetTop + header + HeaderInsetBottom + body + PageInsetBottom
+                + FluentStyle.FlyoutFooterHeight + HeightSlackDip;
         }
 
         /// <summary>
@@ -1342,20 +1384,17 @@ namespace FluentMonitor.UI.SystemUi
 
             try
             {
-                EnsureSectionPager();
-
-                double width = ClientWidthDip - PageInsetLeft - PageInsetRight;
+                double bodyWidth = ClientWidthDip - PageInsetLeft - PageInsetRight;
+                double headerWidth = ClientWidthDip - HeaderInsetLeft - HeaderInsetRight;
                 double header = _page.Header != null
-                    ? MeasureHeightDip(_page.Header.Root, width) + DetailKit.HeaderMargin.Bottom
+                    ? MeasureHeightDip(_page.Header.Root, headerWidth)
                     : 0.0;
                 double spacing = DetailDensity.Spacing(PageGapDip);
-                double budget = limit - PageInsetTop - header - PageInsetBottom
-                                - HeightSlackDip - SectionPagerHeightDip - spacing;
+                double budget = limit - HeaderInsetTop - header - HeaderInsetBottom - PageInsetBottom
+                                - FluentStyle.FlyoutFooterHeight - HeightSlackDip;
                 if (budget < 120)
                 {
-                    // A work area this small cannot hold much: give the content a usable slice rather
-                    // than one row per page.
-                    budget = Math.Max(120, limit * 0.6);
+                    budget = Math.Max(120, limit * 0.55);
                 }
 
                 int pageIndex = 0;
@@ -1364,12 +1403,7 @@ namespace FluentMonitor.UI.SystemUi
                 for (int i = 0; i < stack.Children.Count; i++)
                 {
                     UIElement child = stack.Children[i];
-                    if (ReferenceEquals(child, _sectionPager))
-                    {
-                        continue;
-                    }
-
-                    double h = child.Visibility == Visibility.Collapsed ? 0.0 : MeasureHeightDip(child, width);
+                    double h = child.Visibility == Visibility.Collapsed ? 0.0 : MeasureHeightDip(child, bodyWidth);
                     double add = any ? spacing + h : h;
                     if (any && used + add > budget)
                     {
@@ -1410,63 +1444,17 @@ namespace FluentMonitor.UI.SystemUi
             }
         }
 
-        private void EnsureSectionPager()
-        {
-            if (_sectionPager == null)
-            {
-                _sectionPagerText = new WUXC.TextBlock
-                {
-                    FontSize = DetailKit.StatsFontSize,
-                    Foreground = DetailKit.SecondaryText(),
-                    VerticalAlignment = VerticalAlignment.Center,
-                };
-
-                WUXC.Button prev = SectionPagerButton("\uE76B", Loc.T("detail.sections.prev"));
-                WUXC.Button next = SectionPagerButton("\uE76C", Loc.T("detail.sections.next"));
-                prev.Click += (s, e) => FlipSection(-1);
-                next.Click += (s, e) => FlipSection(1);
-
-                var buttons = new WUXC.StackPanel
-                {
-                    Orientation = WUXC.Orientation.Horizontal,
-                    Spacing = 2,
-                    VerticalAlignment = VerticalAlignment.Center,
-                };
-                buttons.Children.Add(prev);
-                buttons.Children.Add(next);
-
-                var grid = new WUXC.Grid();
-                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                grid.Children.Add(_sectionPagerText);
-                WUXC.Grid.SetColumn(buttons, 1);
-                grid.Children.Add(buttons);
-
-                _sectionPager = new WUXC.Border
-                {
-                    Height = SectionPagerHeightDip,
-                    Background = FluentStyle.Solid(Microsoft.UI.Colors.Transparent),
-                    BorderThickness = new Thickness(0),
-                    Child = grid,
-                };
-            }
-
-            if (_page?.Root is WUXC.StackPanel host && !host.Children.Contains(_sectionPager))
-            {
-                host.Children.Add(_sectionPager);
-            }
-        }
-
         private static WUXC.Button SectionPagerButton(string glyph, string tooltip)
         {
             var button = new WUXC.Button
             {
-                Content = FluentStyle.Icon(glyph, 12),
-                Width = 24,
-                Height = 24,
+                Content = FluentStyle.Icon(glyph, 11),
+                Width = 26,
+                Height = 26,
                 Padding = new Thickness(0),
             };
             FluentStyle.StyleButton(button, ButtonLook.Subtle);
+            button.CornerRadius = new CornerRadius(FluentStyle.MiniRadius);
             WUXC.ToolTipService.SetToolTip(button, tooltip);
             return button;
         }
@@ -1499,6 +1487,7 @@ namespace FluentMonitor.UI.SystemUi
                 _sections[i].Visibility = show ? Visibility.Visible : Visibility.Collapsed;
             }
 
+            if (_footerBrandRow != null) _footerBrandRow.Visibility = Visibility.Collapsed;
             if (_sectionPager != null)
             {
                 _sectionPager.Visibility = Visibility.Visible;
@@ -1518,20 +1507,16 @@ namespace FluentMonitor.UI.SystemUi
                 _sections[i].Visibility = _sectionBaseVisible[i];
             }
 
-            if (_sectionPager != null)
-            {
-                _sectionPager.Visibility = Visibility.Collapsed;
-            }
+            if (_sectionPager != null) _sectionPager.Visibility = Visibility.Collapsed;
+            if (_footerBrandRow != null) _footerBrandRow.Visibility = Visibility.Visible;
 
             _sectionsPaged = false;
             _sectionPage = 0;
             _sectionPageCount = 1;
         }
 
-        /// <summary>The host's material verdict, not the guess made when SystemBackdrop was set:
-        /// swap the content layer so the translucent one sits over the material when the controller
-        /// really attached, and the opaque system surface shows when it did not (2026-11-26
-        /// review 3.1).</summary>
+        /// <summary>The host's material verdict: transparent over live Desktop Acrylic Base,
+        /// or opaque SolidBackgroundFillColorBase when unavailable.</summary>
         private void OnMaterialChanged(bool painted)
         {
             if (_disposed || _closed || _root == null)
@@ -1543,7 +1528,7 @@ namespace FluentMonitor.UI.SystemUi
             {
                 ApplySurfaceLayer(painted);
                 Logger.Info(painted
-                    ? "详情浮窗根背景：材质已就绪（Mica 控制器附着成功）→ 树内 LayerOnMicaBaseAlt 层覆盖，材质可见"
+                    ? "详情浮窗根背景：材质已就绪（DesktopAcrylic Base 附着成功）→ 透明底＋开始菜单分区卡片"
                     : "详情浮窗根背景：材质不可用（控制器未附着或已断开）→ 树内 SolidBackgroundFillColorBase 不透明表面");
             }
             catch (Exception ex)
@@ -1554,8 +1539,7 @@ namespace FluentMonitor.UI.SystemUi
 
         /// <summary>
         /// Real data unhides rows a measured tree had collapsed (公網 IPv6, 標準 / 頻段), so the first
-        /// update of a freshly built page re-measures what is actually on screen and resizes to it —
-        /// both ways. Height is per page; only the width is pinned.
+        /// update of a freshly built page re-measures what is actually on screen and resizes to it.
         /// </summary>
         private void FitToContent()
         {
@@ -1566,18 +1550,20 @@ namespace FluentMonitor.UI.SystemUi
 
             try
             {
-                double width = ClientWidthDip - PageInsetLeft - PageInsetRight;
-                double body = MeasureHeightDip(_page.Root, width);
+                double bodyWidth = ClientWidthDip - PageInsetLeft - PageInsetRight;
+                double body = MeasureHeightDip(_page.Root, bodyWidth);
                 if (body <= 0)
                 {
                     return;
                 }
 
+                double headerWidth = ClientWidthDip - HeaderInsetLeft - HeaderInsetRight;
                 double header = _page.Header != null
-                    ? MeasureHeightDip(_page.Header.Root, width) + DetailKit.HeaderMargin.Bottom
+                    ? MeasureHeightDip(_page.Header.Root, headerWidth)
                     : 0;
                 double limit = MaxContentHeightDip();
-                double natural = PageInsetTop + header + body + PageInsetBottom + HeightSlackDip;
+                double natural = HeaderInsetTop + header + HeaderInsetBottom + body + PageInsetBottom
+                    + FluentStyle.FlyoutFooterHeight + HeightSlackDip;
                 if (natural > limit && DetailDensity.Escalate())
                 {
                     // Real data pushed the page past the work area: make it denser and rebuild once
@@ -1774,8 +1760,15 @@ namespace FluentMonitor.UI.SystemUi
                 top = maxTop >= minTop ? Math.Max(minTop, Math.Min(maxTop, top)) : work.top;
             }
 
-            // The host moves its WinUI window to this rectangle; the content is already sized to it.
-            _host?.Show(left, top, width, height);
+            // The host moves its WinUI window to this rectangle and slides from the taskbar's edge.
+            FlyoutSlideEdge slideEdge = edge switch
+            {
+                1 => FlyoutSlideEdge.Top,
+                2 => FlyoutSlideEdge.Left,
+                3 => FlyoutSlideEdge.Right,
+                _ => FlyoutSlideEdge.Bottom,
+            };
+            _host?.Show(left, top, width, height, slideEdge);
             Logger.Debug(string.Format(
                 System.Globalization.CultureInfo.InvariantCulture,
                 "详情浮窗落点 left={0} top={1} 尺寸={2}x{3} 工作列上缘={4} 工作列方向={5}",
@@ -1865,6 +1858,7 @@ namespace FluentMonitor.UI.SystemUi
             if (_host != null)
             {
                 _host.MaterialChanged -= OnMaterialChanged;
+                _host.Moved -= OnHostMoved;
             }
 
             FluentStyle.ThemeChanged -= OnFluentThemeChanged;
@@ -1884,15 +1878,27 @@ namespace FluentMonitor.UI.SystemUi
             _sectionBaseVisible.Clear();
             _sectionPager = null;
             _sectionPagerText = null;
+            _sectionPrevBtn = null;
+            _sectionNextBtn = null;
             StopTimer();
             _hwnd = IntPtr.Zero;
             _page = null;
             _pageHost = null;
             _surfaceLayer = null;
             _surfaceLayerPainted = false;
+            _frameOverlay = null;
+            _footerBar = null;
+            _footerBrandRow = null;
+            _footerBrandIcon = null;
+            _footerStatusText = null;
             _root = null;
             _pinIcon = null;
             _pinButton = null;
+            _taskMgrIcon = null;
+            _taskMgrButton = null;
+            _settingsIcon = null;
+            _settingsButton = null;
+            _closeIcon = null;
             _closeButton = null;
 
             try

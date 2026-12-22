@@ -60,6 +60,28 @@ namespace FluentMonitor.UI.SystemUi
             }
         }
 
+        /// <summary>Inner padding for Start Menu–style section cards, tightened cleanly on shorter screens.</summary>
+        internal static Microsoft.UI.Xaml.Thickness CardPadding(double horizontal = 12, double vertical = 8)
+        {
+            switch (Current)
+            {
+                case Level.Tight:
+                    return new Microsoft.UI.Xaml.Thickness(
+                        Math.Round(horizontal * 0.85, 1),
+                        Math.Round(vertical * 0.72, 1),
+                        Math.Round(horizontal * 0.85, 1),
+                        Math.Round(vertical * 0.72, 1));
+                case Level.Compressed:
+                    return new Microsoft.UI.Xaml.Thickness(
+                        Math.Round(horizontal * 0.75, 1),
+                        Math.Round(vertical * 0.5, 1),
+                        Math.Round(horizontal * 0.75, 1),
+                        Math.Round(vertical * 0.5, 1));
+                default:
+                    return new Microsoft.UI.Xaml.Thickness(horizontal, vertical, horizontal, vertical);
+            }
+        }
+
         /// <summary>Chart frames shrink before anything else; a 124 DIP sparkline is the tallest
         /// single block on every page.</summary>
         internal static double Chart(double normal)
