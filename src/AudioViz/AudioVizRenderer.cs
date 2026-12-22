@@ -139,6 +139,26 @@ namespace FluentMonitor
             finally { pin.Free(); }
         }
 
+        /// <summary>
+        /// 在 <c>BeginDraw()</c> 之前預備／釋放離屏光暈資源，避免在繪製區塊內頻繁建立或銷毀 D2D 位圖，
+        /// 並在關閉霓虹發光時立即歸還顯存。
+        /// </summary>
+        public void PrepareFrameResources(ID2D1DeviceContext dc, int surfaceW, int surfaceH, AudioVizConfig cfg, float dpiScale)
+        {
+            if (dc == null || cfg == null) return;
+            if (cfg.GlowEnabled && cfg.GlowIntensity > 0)
+            {
+                EnsureGlowResources(dc, surfaceW, surfaceH, cfg.GlowIntensity * dpiScale);
+            }
+            else if (_glowTargetBitmap != null || _glowBlurEffect != null)
+            {
+                ReleaseCom(ref _glowBlurEffect);
+                ReleaseCom(ref _glowTargetBitmap);
+                _glowTargetW = 0;
+                _glowTargetH = 0;
+            }
+        }
+
         public void RenderFrame(
             ID2D1Factory1 factory,
             ID2D1DeviceContext dc,
@@ -189,10 +209,13 @@ namespace FluentMonitor
                 DrawBackgroundPanel(factory, dc, contentLeft, contentTop, contentWidth, contentHeight, dpiScale, globalAlpha, cfg);
             }
 
-            // 4. 決定是否走霓虹外發光離屏管線
-            bool useGlow = cfg.GlowEnabled && cfg.GlowIntensity > 0 && EnsureGlowResources(dc, surfaceW, surfaceH, cfg.GlowIntensity * dpiScale);
+            // 4. 決定是否走霓虹外發光離屏管線（資源已在 BeginDraw 前由 PrepareFrameResources 就緒）
+            bool useGlow = cfg.GlowEnabled && cfg.GlowIntensity > 0
+                && _glowTargetBitmap != null && _glowBlurEffect != null
+                && _glowTargetW == surfaceW && _glowTargetH == surfaceH;
             if (useGlow)
             {
+                SetEffectFloat(_glowBlurEffect.Object, (uint)D2D1_GAUSSIANBLUR_PROP.D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, MathF.Max(1f, cfg.GlowIntensity * dpiScale));
                 dc.SetTarget(_glowTargetBitmap.Object);
                 dc.Clear(ColorF(0f, 0f, 0f, 0f));
 

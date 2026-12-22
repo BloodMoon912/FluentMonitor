@@ -88,6 +88,54 @@ namespace FluentMonitor
         public int? PauseWhenSilentSeconds { get; set; }
     }
 
+    /// <summary>工作列時鐘單行文字樣式設定（settings.yaml <c>taskbarClock.topStyle</c> / <c>bottomStyle</c>）。</summary>
+    public sealed class ClockTextStyleSettings
+    {
+        public bool? Hidden { get; set; }
+        public string TextColor { get; set; }
+        public string TextAlignment { get; set; }
+        public int? FontSize { get; set; }
+        public string FontFamily { get; set; }
+        public string FontWeight { get; set; }
+        public string FontStyle { get; set; }
+        public string FontStretch { get; set; }
+        public int? CharacterSpacing { get; set; }
+        public int? LineHeight { get; set; }
+    }
+
+    /// <summary>工作列時鐘自訂設定區塊（settings.yaml <c>taskbarClock</c>）。null 代表停用且全預設。</summary>
+    public sealed class TaskbarClockSettings
+    {
+        public bool? Enabled { get; set; }
+        public bool? ShowSeconds { get; set; }
+        public string TimeFormat { get; set; }
+        public string DateFormat { get; set; }
+        public string DateLocale { get; set; }
+        public ClockWeekdayFormat? WeekdayFormat { get; set; }
+        public string WeekdayFormatCustom { get; set; }
+        public string TopLine { get; set; }
+        public string BottomLine { get; set; }
+        public string TooltipLine { get; set; }
+        public ClockTooltipMode? TooltipLineMode { get; set; }
+        public List<string> TimeZones { get; set; }
+        public int? MaxWidth { get; set; }
+        public int? TextSpacing { get; set; }
+        public ClockTextStyleSettings TopStyle { get; set; }
+        public ClockTextStyleSettings BottomStyle { get; set; }
+    }
+
+    /// <summary>工作列圖示分隔線設定區塊（settings.yaml <c>taskbarSeparators</c>）。null 代表停用且全預設。</summary>
+    public sealed class TaskbarSeparatorSettings
+    {
+        public bool? Enabled { get; set; }
+        public int? Width { get; set; }
+        public int? IconRotation { get; set; }
+        public int? IconBrightness { get; set; }
+        public int? IconAlpha { get; set; }
+        public string CustomIconPath { get; set; }
+        public List<string> SeparatorIds { get; set; }
+    }
+
     /// <summary>
     /// Persistent settings store — <c>settings.yaml</c> in the exe's own directory (the
     /// run directory; resolved from <see cref="AppDomain.BaseDirectory"/> because the
@@ -523,6 +571,12 @@ namespace FluentMonitor
 
         /// <summary>桌面音訊視覺化（音樂條）設定（settings.yaml <c>audioVisualizer</c>）：null = 停用且全預設。</summary>
         public AudioVisualizerSettings AudioVisualizer { get; set; }
+
+        /// <summary>工作列時鐘自訂設定（settings.yaml <c>taskbarClock</c>）：null = 停用且全預設。</summary>
+        public TaskbarClockSettings TaskbarClock { get; set; }
+
+        /// <summary>工作列圖示分隔線設定（settings.yaml <c>taskbarSeparators</c>）：null = 停用且全預設。</summary>
+        public TaskbarSeparatorSettings TaskbarSeparators { get; set; }
 
         public static string FilePath { get; } =
             Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.yaml");

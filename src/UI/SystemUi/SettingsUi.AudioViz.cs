@@ -653,6 +653,10 @@ namespace FluentMonitor.UI.SystemUi
             }
             var fpsLabels = AudioVizFpsOptions.Select(f => $"{f} FPS").ToArray();
 
+            var restartBtn = FluentStyle.TextButton(Loc.T("settings.audioviz.restart.btn"));
+            FluentStyle.StyleButton(restartBtn, ButtonLook.Standard);
+            restartBtn.Click += (s, e) => m.AudioVizRestartOverlay?.Invoke();
+
             var resetBtn = FluentStyle.TextButton(Loc.T("settings.audioviz.reset.btn"));
             FluentStyle.StyleButton(resetBtn, ButtonLook.Standard);
             resetBtn.Click += (s, e) =>
@@ -680,6 +684,7 @@ namespace FluentMonitor.UI.SystemUi
                 Row("settings.audioviz.silent-sec.title", "settings.audioviz.silent-sec.desc",
                     SliderWithValue(cfg.PauseWhenSilentSeconds, 0, 60, 1, " s",
                         v => commit(s => s.PauseWhenSilentSeconds = v == 5 ? (int?)null : v, false))),
+                Row("settings.audioviz.restart.title", "settings.audioviz.restart.desc", restartBtn),
                 Row("settings.audioviz.reset.title", "settings.audioviz.reset.desc", resetBtn)));
         }
 

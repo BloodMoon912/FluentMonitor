@@ -430,6 +430,25 @@ count); 24 h stay in memory, older days are read back from `history\yyyy-MM-dd.c
 | 軟體篩選 | `filterMode`（`All`/`Whitelist`/`Blacklist`/`FollowMediaPlayer`）＋ `filterApps`（`.exe` 名稱清單）；Win11 優先透過 `ActivateAudioInterfaceAsync` + `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` 真・行程樹隔離擷取，不支援時自動降級為 `IAudioSessionManager2` 峰值門控 |
 | AGC 與風格 | `agcMode`（`Off`/`Gentle`/`Dynamic`/`Punchy`）＋ `agcTargetLevel`（50–95%）＋ `sensitivity` ＋ `eqPreset`；`shape`（13 種風格）、`colorMode`（9 種色彩）、`glowEnabled`/`glowIntensity`、`monitorId`（`TaskbarDisplayCatalog` 穩定 ID）、`background*`、`targetFps`、`pauseOnFullscreen`、`silentBehavior`（`FadeOut`/`IdleBars`） |
 
+## 23. 工作列時鐘自訂 — `TaskbarClock`（`taskbarClock` 巢狀區塊，預設關閉）
+
+| 項目 | 說明 |
+|---|---|
+| Owner | `TaskbarClockController`（`src/TaskbarTweaks/`），經 `TaskbarSpacerClient` 共用單一 TAP v7 管道（`\\.\pipe\FluentMonitor.TaskbarTap.v7`） |
+| Storage | `settings.yaml` 的 `taskbarClock:` 巢狀鍵（所有子欄位 nullable，預設 `enabled = false`） |
+| 零常駐原則 | 停用時不建立計時器、不訂閱 `SystemEvents.TimeChanged`，且不啟動 TAP 背景執行緒 |
+| 範圍與語法 | 純本機日期／時間／星期／週數／多時區（`%time%`/`%timeN%`、`%date%`/`%dateN%`、`dateLocale`、`%weekday%`/`%weekday_num%`、`%weeknum%`/`%weeknum_iso%`、`%dayofyear%`、`%timezone%`、`%time_tzN%`/`%date_tzN%`/`%weekday_tzN%`、`%newline%`/`%n%`、`showSeconds`、`tooltipLine`+`Append`/`Replace`），**無任何外部網路請求或監控重複項**；搭配 `maxWidth`、`textSpacing` 與獨立 `topStyle`/`bottomStyle`（隱藏、色票、對齊、字型、大小、字重、斜體、寬度、字元間距、行高） |
+| UI 入口 | WinUI 3 設定頁獨立分頁「工作列時鐘」（`SettingsUi.TaskbarClock.cs`，含即時格式預覽與語法速查） |
+
+## 24. 工作列圖示分隔線 — `TaskbarSeparators`（`taskbarSeparators` 巢狀區塊，預設關閉）
+
+| 項目 | 說明 |
+|---|---|
+| Owner | `TaskbarSeparatorController`（`src/TaskbarTweaks/`），經 `TaskbarSpacerClient` 呼叫 `explorer.exe` 內 `IPinManagerInterop3` 與 XAML 視覺樹樣式覆寫 |
+| Storage | `settings.yaml` 的 `taskbarSeparators:` 巢狀鍵（`enabled`、`width`、`iconRotation`、`iconBrightness`、`iconAlpha`、`customIconPath`、`separatorIds`；預設 `enabled = false`） |
+| 檔案與生命週期 | 惰性 `systray.exe`（回退 `cmd.exe /d /c exit`）捷徑與多尺寸 `.ico` 存於 `cache\separators\`，並寫入含 `.FMSEP8F3.` 擁有權標記的 `PKEY_AppUserModel_ID`。正常退出程式保留已釘選順序；**關閉總開關或點擊移除全部**會透過 `IPinManagerInterop3` 自動取消釘選並清除所有屬於本程式的 `.lnk`/`.ico` 及已驗證的 `User Pinned\TaskBar` 複本 |
+| UI 入口 | WinUI 3 設定頁獨立分頁「圖示分隔線」（`SettingsUi.TaskbarSeparators.cs`，外觀旋轉／亮度／不透明度滑桿帶 350 ms 節流合併），開啟時亦於 FluentMonitor 右鍵選單提供快速「新增／移除最後一條」；工作列分隔線本體右鍵改顯示單一「移除分隔線」以防狀態失同步（不攔截工作列空白處中鍵） |
+
 ## Not in settings.yaml at all
 
 **开机自启动** — the scheduled task itself is the state (`src/StartupTask.cs`). Never add a

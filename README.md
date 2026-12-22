@@ -6,19 +6,19 @@
 顯示裝置與各行程的即時資料。
 
 <p align="center">
-  <img src="assets/header.png" alt="FluentMonitor 26.12.22-FixUI">
+  <img src="assets/header.png" alt="FluentMonitor 26.12.24">
 </p>
 
-- **版本**：26.12.22-FixUI
+- **版本**：26.12.24
 - **平台**：Windows 10 1809 以上 / Windows 11（x64）
 - **介面語言**：繁體中文、简体中文、English
 
 ## 下載
 
-免安裝版：下載 `FluentMonitor-26.12.22-FixUI-win-x64.zip`，解壓到任意資料夾（例如 `D:\Apps\FluentMonitor`），
+免安裝版：下載 `FluentMonitor-26.12.24-x64.zip`，解壓到任意資料夾（例如 `D:\Apps\FluentMonitor`），
 執行 `FluentMonitor.exe`。
 
-- 壓縮檔約 21 MiB，解壓後約 22 MiB（17 個檔案）。
+- 壓縮檔約 21 MiB，解壓後約 22 MiB。
 - 需先安裝 [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)（x64）與
   [Windows App Runtime 1.8](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads)。
 - 程式以管理員權限執行，第一次啟動會詢問一次，同意後記在程式資料夾的 `settings.yaml`。
@@ -45,18 +45,17 @@
   </tr>
 </table>
 
-詳情窗共五頁，每頁包含趨勢圖與高佔用行程。視窗使用系統 Mica 材質（Windows 11），不使用捲軸。
+詳情窗共五頁，每頁包含趨勢圖與高佔用行程。詳情與媒體浮窗採 Windows 11 開始選單風格壓克力材質（`DesktopAcrylicKind.Base`）與分區卡片，設定視窗使用系統 Mica 材質，不使用捲軸。
 
 <p align="center">
   <img src="docs/images/menu.png" alt="右鍵選單" width="220">
 </p>
 
-右鍵選單：浮動模式、置頂顯示、貼邊隱藏、全螢幕時隱藏、精簡模式、語言、字體大小、監控歷史、
-設定、結束。
+右鍵選單：浮動模式、置頂顯示、貼邊隱藏、全螢幕時隱藏、精簡模式、媒體與歌詞、桌面音樂條、圖示分隔線、語言、字體大小、監控歷史、設定、檢查更新、結束。
 
 ## 使用
 
-- **左鍵點圖磚** → 開啟該項目的詳情窗（趨勢圖 + 高佔用行程）。
+- **左鍵點圖磚** → 開啟該項目的詳情窗（趨勢圖 + 高佔用行程）；點擊工作列媒體／歌詞區開啟獨立媒體浮窗。
 - **右鍵** → 選單。
 - **拖動覆蓋層** → 換位置；設定 → 外觀 可切換到懸浮模式。
 - **全域快捷鍵**：`Ctrl+Alt+Shift+S` 開啟設定、`Ctrl+Alt+Shift+F` 切換懸浮模式。
@@ -65,6 +64,7 @@
 
 ## 功能
 
+### 系統效能監控
 - **CPU**：使用率、目前頻率、行程數、執行緒數、控制代碼數、執行時間、封裝功耗、核心電壓、
   風扇轉速、溫度，以及各行程 CPU 佔用。
 - **記憶體**：使用中（已壓縮）、可用、已提交 / 上限、已快取、分頁集區、非分頁集區，
@@ -77,20 +77,37 @@
   本機與公網延遲，以及各行程即時網速。
 - **監控歷史**：每分鐘聚合成一筆（平均 / 最高 / 最低），可查 1 小時 / 6 小時 / 24 小時 / 7 天，
   明細寫入 `history\yyyy-MM-dd.csv`，保留 30 天。
-- **其他**：深色 / 淺色主題、三種語言、四段字體大小、取樣間隔、合併相同程式、結束行程、
-  開機自動啟動。
+
+### 工作列媒體與同步歌詞（預設整合，可獨立開關）
+- **雙來源自動切換**：優先透過 Named Pipe 連線 MusicBee 橋接外掛（內建一鍵安裝／更新，提供高解析封面與即時「正在播放」佇列），未開啟時無縫回退 Windows SMTC。
+- **固定寬度零跳動歌詞條**：支援同目錄 `.lrc`、FLAC / MP3 內嵌歌詞優先讀取與 LRCLIB 線上後備（含磁碟快取）、雙語雙行顯示、歌名／歌手／歌詞 `Loop` / `Bounce` 跑馬燈捲動，以及無歌詞或暫停 5 秒後的低耗電顏文字待機動畫。
+- **獨立媒體浮窗（Mini Player）**：Windows 11 開始選單風格壓克力表面，提供專輯封面、可拖曳進度條、播放控制、多來源切換、釘選拖曳與可展開之同步歌詞／MusicBee 播放清單抽屜。
+- **自由擺放與原生讓位**：監控／媒體／歌詞支援 6 種區塊排序，並在 Windows 11 置中工作列透過官方 XAML Diagnostics TAP 支援「開始按鈕右側」原生讓位。
+
+### 桌面音樂條（Desktop Audio Visualizer，預設關閉零常駐）
+- **桌面背景層嵌入**：以獨立 STA 透過 `WS_EX_NOREDIRECTIONBITMAP` + D3D11 + Direct2D + DirectComposition `Present(0, 0)` 嵌入 `WorkerW`（位於桌面圖示後方），完全滑鼠穿透、相容 Wallpaper Engine、全螢幕雙次防抖自動隱藏，並支援 60 ms 單獨重啟覆蓋層。
+- **指定應用程式音訊觸發**：支援「全部音訊」、「白名單」、「黑名單」與「跟隨目前播放軟體」四種過濾模式；Windows 11 原生採 `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` 行程樹真隔離擷取，舊版系統自動回退工作階段峰值門控。
+- **13 種視覺風格與 9 種色彩模式**：內建 13 種頻譜風格（經典長條、山脈、鏡像、波形、呼吸、點陣、峰值帽、分段 LED、平滑面積、倒影、放射環、膠囊、示波器）與 9 種色彩模式（含垂直漸層、彩虹光譜與專輯封面即時取色），支援選用 Direct2D 高斯霓虹發光。
+- **雙層自動增益（AGC）與無聲淡出**：2048 點 Radix-2 FFT（32 對數頻段）、Soft-Knee `tanh` 壓縮與 Spectral Flux 瞬態鼓點增強，提供「關閉／柔和／動態／強勁」四檔 AGC 與無聲平滑淡出／待機模式。
+
+### 工作列美化增強（Windows 11 統一 TAP v7，預設關閉零常駐）
+- **工作列時鐘自訂**：零 Windhawk、零 PDB 下載，直接驅動全螢幕系統工作列時鐘；支援純本機日期／時間／秒數／星期／週數／多時區格式語法、工具提示附加或取代，以及上下兩行獨立字型、字級、字重、色彩、對齊、間距與行高，關閉或斷線即時完整還原。
+- **工作列圖示分隔線**：透過 `explorer.exe` 內 `IPinManagerInterop3` 一鍵釘選窄版圖示分隔線；支援寬度、旋轉角度、亮度、不透明度與自訂 `.ico`、直立工作列自動 90° 旋轉、隱藏 hover 背景與 Tooltip，並以 `.FMSEP8F3.` 擁有權標記確保清理時絕不誤刪其他釘選。
+
+### 其他
+- 深色 / 淺色主題、三種語言（繁體中文／简体中文／English）、四段字體大小、自訂取樣間隔、合併相同程式、結束行程、開機自動啟動，以及直連 GitHub Releases 的應用程式內自動更新（強制 `.zip.sha256` 校驗與保留設定檔）。
 
 ## 系統需求與限制
 
-- Windows 10 1809 以上或 Windows 11，x64。
+- Windows 10 1809 以上或 Windows 11，x64（工作列開始按鈕右側讓位、時鐘自訂、圖示分隔線與 Process Loopback 需 Windows 11）。
 - 需安裝 .NET 8 Desktop Runtime（x64）與 Windows App Runtime 1.8；兩者都不隨 Windows 提供，
   缺少其一時程式無法啟動。
 - 程式一律以管理員權限執行（行程網路資料來自 SRUM，磁碟讀寫來自效能計數器）。
-- Mica 材質需要 Windows 11 22H2 以上；不可用時使用不透明的 Fluent 表面。
+- Mica / Desktop Acrylic 材質需要 Windows 11 22H2 以上；不可用時自動退回不透明的 Fluent 表面。
 - CPU 溫度與風扇轉速來自 LibreHardwareMonitor 感測包（按需載入，經 PawnIO 存取）；
   未載入時溫度顯示 `--`，其餘功能不受影響。
 - 部分資料來自未文件化的 API，Windows 更新後可能需要調整。
-- 公網 IP 與延遲會向第三方服務查詢，可在設定關閉（關閉後沒有對外請求）。
+- 公網 IP 與延遲、線上歌詞（LRCLIB）與自動更新檢查可各自於設定關閉（關閉後不發起對應對外請求）。
 - 釋出檔沒有數位簽章，SmartScreen 會顯示「不明的發行者」。
 
 ## 專案結構
@@ -101,17 +118,21 @@ src/
   AppSettings.cs         settings.yaml 的模型
   Logger.cs              日誌（logs/FluentMonitor-<date>.log，保留 7 天）
   VersionInfo.cs         對外版本字串（讀 AssemblyInformationalVersion）
-  StartupTask.cs         開機自動啟動（登錄 Run 項）
+  StartupTask.cs         開機自動啟動（工作排程器）
   Localization/          Loc（id → 字串）、lang/*.yaml 載入、XAML 擴充與視覺樹翻譯
   Sampling/              SystemSampler 與各 Sampler；Sensors/ 是按需載入的感測包
   History/               每分鐘聚合與 CSV 落地
-  Interop/               P/Invoke（視窗、DWM、SRUM、NVML、磁碟效能計數器）與崩潰追蹤
-  UI/                    TaskbarOverlayManager / TaskbarWindow（覆蓋層）、
-                         SystemUi/（WinUI 3 詳情窗、設定窗、MicaSurface、右鍵選單）
+  Update/                GitHub Releases 應用程式內自動更新與 SHA-256 校驗
+  Media/                 MusicBee Named Pipe 橋接、SMTC、本機／LRCLIB 歌詞引擎
+  AudioViz/              桌面音樂條（WASAPI Process Loopback、FFT/AGC、WorkerW D2D/DComp）
+  TaskbarTweaks/         工作列時鐘格式化／控制器、工作列圖示分隔線產生器／控制器
+  Interop/               P/Invoke（視窗、DWM、SRUM、NVML、磁碟效能計數器、WASAPI）與崩潰追蹤
+  UI/                    TaskbarOverlayManager / TaskbarWindow / MediaTaskbarWindow / TaskbarSpacerClient、
+                         SystemUi/（WinUI 3 詳情窗、媒體浮窗、設定窗、MicaSurface / AcrylicSurface、右鍵選單）
 lang/                    zh-CN.yaml、zh-TW.yaml、en.yaml（三檔 key 集合必須一致）
-docs/                    gotchas / architecture / fluent-style / settings-plumbing / scroll-stack
-tools/                   pack.ps1（打包）、sign.ps1（簽名）、make-icon.py（圖示）、
-                         new-dev-cert.ps1、provision-local.ps1、check-loc-coverage.ps1
+docs/                    gotchas / architecture / fluent-style / settings-plumbing / scroll-stack / release
+tools/                   pack.ps1、sign.ps1、TaskbarTap/（Win11 XAML TAP v7 C++ DLL）、
+                         MusicBeeBridge/（MusicBee 外掛）、make-icon.py 等
 assets/                  logo 與 README 圖片
 ```
 
@@ -135,28 +156,42 @@ New-Item bin\Debug\net8.0-windows10.0.19041.0\win-x64\shutdown.sentinel -ItemTyp
 ### 打包
 
 ```powershell
-dotnet publish FluentMonitor.csproj -c Release -r win-x64 --self-contained false -o dist\publish
+pwsh -File tools\pack.ps1
 ```
 
-輸出 17 個檔案（約 22 MiB）。把 `dist\publish` 壓成 zip（上層資料夾 `FluentMonitor/`）即可發佈。
+`tools/pack.ps1` 會先自動建置原生 `FluentMonitor.TaskbarTap.dll`，再執行 Release 發佈並產出 `dist/FluentMonitor-<version>-x64.zip` 與 `.sha256` 校驗檔。
 圖示由 `tools/make-icon.py` 從 `assets/logo.png` 產生 `assets/logo.ico`（16–256 px）。
 
 ## 發版流程
 
-1. 改 `FluentMonitor.csproj` 的 `<Version>`（四段，例如 `26.11.1.0`）與
-   `<InformationalVersion>`（例如 `26.11.1`）。
+1. 改 `FluentMonitor.csproj` 的 `<Version>`（四段，例如 `26.12.24.0`）與
+   `<InformationalVersion>`（例如 `26.12.24`）。
 2. 在 `CHANGELOG.md` 最上方寫 `## v<InformationalVersion>` 段落。
-3. `tools/pack.ps1` 產出 `dist/FluentMonitor-<version>-x64\` 與 zip；`tools/sign.ps1` 簽名。
+3. 推送 `v<InformationalVersion>` tag，由 GitHub Actions 自動打包並建立 Release。
 
-## 參考
+## 參考與致謝
 
-- [TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor)
-- [LiteMonitor](https://github.com/Diorser/LiteMonitor)
-- Windows 工作管理員（取樣與計算方式）
-- [iNKORE.UI.WPF.Modern](https://github.com/iNKORE-NET/UI.WPF.Modern)
-- [YamlDotNet](https://github.com/aaubry/YamlDotNet)
-- [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor)（MPL-2.0）
-- [PawnIO](https://pawnio.eu/)
+感謝以下開源專案、社群模組與服務在架構設計、介面語言與功能實作上提供的啟發與參考：
+
+### 核心監控與介面基礎
+- [原 TaskMonitor](https://github.com/linesoft2/TaskMonitor)（双霖 / LineSoft）— 本專案原始上游分支
+- [TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor) — 工作列效能監控互動參考
+- [LiteMonitor](https://github.com/Diorser/LiteMonitor) — 精簡監控介面與感測參考
+- Windows 工作管理員 — 系統資源取樣與計算方式
+- [iNKORE.UI.WPF.Modern](https://github.com/iNKORE-NET/UI.WPF.Modern) — WPF Fluent 現代控制項與主題
+- [YamlDotNet](https://github.com/aaubry/YamlDotNet) — `settings.yaml` 與多語系檔案序列化
+- [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor)（MPL-2.0）— 按需載入之硬體溫度與感測包
+- [PawnIO](https://pawnio.eu/) — 硬體感測核心驅動存取介面
+
+### 媒體歌詞、桌面音樂條與工作列增強功能參考
+- [Taskbar-Fluent-Media-Player](https://github.com/Salyts/Taskbar-Fluent-Media-Player)（Salyts，MIT）— 工作列媒體與同步歌詞條、獨立 Mini Player 浮窗與 Fluent 2 視覺樣式設計參考
+- **Desktop Audio Visualizer**（Salyts，[Windhawk Mods](https://github.com/ramensoftware/windhawk-mods)）— 桌面音樂條基礎視覺風格、專輯封面飽和度色彩萃取與 `WorkerW`／Wallpaper Engine 相容呈現參考
+- [TranslucentTB](https://github.com/TranslucentTB/TranslucentTB)（`ExplorerTAP`）— Windows 11 官方 XAML Diagnostics TAP 注入、執行緒模型與生命週期管理參考
+- [Taskbar Clock Customization](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/taskbar-clock-customization.wh.cpp)（m417z，[Windhawk Mods](https://github.com/ramensoftware/windhawk-mods)）— 工作列時鐘格式佔位符、多時區與樣式自訂設計參考
+- **Taskbar Icon Separators**（Meteoni，[Windhawk Mods](https://github.com/ramensoftware/windhawk-mods)）— 工作列圖示分隔線捷徑釘選與窄寬視覺樣式設計參考
+- **Windows 11 Taskbar Styler / Taskbar Margin**（[Windhawk Mods](https://github.com/ramensoftware/windhawk-mods)）— Windows 11 工作列 XAML 視覺樹結構與原生讓位參考
+- [LRCLIB](https://lrclib.net/) — 線上同步歌詞查詢 API
+- [MusicBee](https://getmusicbee.com/) — MusicBee 外掛介面（`MusicBeeInterface`）
 
 ## 授權
 

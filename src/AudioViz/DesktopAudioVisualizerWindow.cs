@@ -20,13 +20,22 @@ namespace FluentMonitor
         private const string OverlayClassName = "FluentMonitorDesktopAudioVizOverlay";
         private const string WatcherClassName = "FluentMonitorDesktopAudioVizWatcher";
 
+        private const uint WM_PAINT = 0x000F;
+        private const uint WM_ERASEBKGND = 0x0014;
         private const uint WM_SETTINGCHANGE = 0x001A;
-        private const uint WM_DISPLAYCHANGE = 0x007E;
-        private const uint WM_DWMCOLORIZATIONCOLORCHANGED = 0x0320;
         private const uint WM_WINDOWPOSCHANGED = 0x0047;
+        private const uint WM_DISPLAYCHANGE = 0x007E;
+        private const uint WM_NCHITTEST = 0x0084;
+        private const uint WM_DWMCOLORIZATIONCOLORCHANGED = 0x0320;
         private const uint WM_APP_RENDER = 0x8010;
         private const uint WM_APP_CONFIG = 0x8011;
         private const uint WM_APP_STOP = 0x8012;
+        private const uint WM_APP_RESTART = 0x8013;
+
+        private const int GWL_STYLE = -16;
+        private const uint WS_CLIPSIBLINGS = 0x04000000;
+        private const uint SWP_NOREDRAW = 0x0008;
+        private static readonly IntPtr HTTRANSPARENT = new IntPtr(-1);
 
         private const int TimerIdHealthAndFullscreen = 1;
         private const int TimerIdWallpaperRefresh = 2;
@@ -50,6 +59,7 @@ namespace FluentMonitor
         private volatile bool _stopping;
         private volatile bool _fullscreenPaused;
         private int _renderPending;
+        private int _configPending;
         private IntPtr _watcherHwnd;
         private IntPtr _overlayHwnd;
         private IntPtr _workerWHwnd;
@@ -72,6 +82,9 @@ namespace FluentMonitor
 
         // 幾何與執行期狀態
         private OverlayGeometry _geo;
+        private int _swapWidth;
+        private int _swapHeight;
+        private bool _suppressWpResize;
         private uint _accentColorArgb = 0xFF0078D4u;
         private long _lastWallpaperTicks;
         private long _lastFrameQpc;
@@ -80,6 +93,8 @@ namespace FluentMonitor
         private bool _clearedToTransparent;
         private int _fsConsecutiveHits;
         private bool _needReconnect;
+        private bool _fastReconnect;
+        private string _restartReason;
 
         private struct OverlayGeometry
         {
@@ -110,8 +125,23 @@ namespace FluentMonitor
             if (config == null) return;
             lock (_cfgLock) _config = config;
             IntPtr w = _watcherHwnd;
-            if (w != IntPtr.Zero && !_stopping)
-                WindowInterop.PostMessageW(w, WM_APP_CONFIG, IntPtr.Zero, IntPtr.Zero);
+            if (w != IntPtr.Zero && !_stopping && Interlocked.CompareExchange(ref _configPending, 1, 0) == 0)
+            {
+                if (!WindowInterop.PostMessageW(w, WM_APP_CONFIG, IntPtr.Zero, IntPtr.Zero))
+                    Interlocked.Exchange(ref _configPending, 0);
+            }
+        }
+
+        /// <summary>
+        /// 僅單獨重啟桌面音樂條覆蓋層視窗與 DirectComposition 管線（保留主程式與音訊擷取執行緒不中斷），
+        /// 以徹底重建透明表面。
+        /// </summary>
+        public void RequestRestart(string reason = null)
+        {
+            IntPtr w = _watcherHwnd;
+            if (w == IntPtr.Zero || _stopping) return;
+            lock (_cfgLock) _restartReason = reason ?? "手動重啟";
+            WindowInterop.PostMessageW(w, WM_APP_RESTART, IntPtr.Zero, IntPtr.Zero);
         }
 
         public void Start(AudioVizConfig config)
@@ -166,6 +196,8 @@ namespace FluentMonitor
                 while (!_stopping)
                 {
                     _needReconnect = false;
+                    _fastReconnect = false;
+                    Interlocked.Exchange(ref _configPending, 0);
                     _accentColorArgb = AudioVizInterop.ReadWindowsAccentColorArgb();
                     _lastWallpaperTicks = AudioVizInterop.GetWallpaperLastWriteUtcTicks();
                     _originQpc = Stopwatch.GetTimestamp();
@@ -203,16 +235,21 @@ namespace FluentMonitor
 
                         AudioVizConfig cfg = SnapshotConfig();
                         _geo = ComputeGeometry(cfg);
-                        var pt = new WindowInterop.POINT { x = _geo.ScreenX, y = _geo.ScreenY };
-                        AudioVizInterop.ScreenToClient(_workerWHwnd, ref pt);
 
+                        // 採用與工作列覆蓋層相同的純 DirectComposition 無重定向表面架構（gotchas §45、§77）：
+                        // 先以 WS_POPUP + WS_EX_NOREDIRECTIONBITMAP（不可見）建立，再切為 WS_CHILD 並 SetParent 嵌入桌面層。
+                        // 嚴禁使用 WS_EX_LAYERED + SetLayeredWindowAttributes(255) 卻缺 WS_EX_NOREDIRECTIONBITMAP，
+                        // 否則調整設定觸發 SetWindowPos 縮放時，DWM 會把零填滿的 GDI 重定向表面以不透明黑底疊在視覺樹後方。
                         _overlayHwnd = WindowInterop.CreateWindowExW(
-                            WindowInterop.WS_EX_LAYERED | AudioVizInterop.WS_EX_TRANSPARENT | WindowInterop.WS_EX_NOACTIVATE,
+                            WindowInterop.WS_EX_NOREDIRECTIONBITMAP
+                            | AudioVizInterop.WS_EX_TRANSPARENT
+                            | WindowInterop.WS_EX_NOACTIVATE
+                            | WindowInterop.WS_EX_TOOLWINDOW,
                             OverlayClassName,
                             "FluentMonitorDesktopAudioViz",
-                            WindowInterop.WS_CHILD | WindowInterop.WS_VISIBLE,
-                            pt.x, pt.y, _geo.Width, _geo.Height,
-                            _workerWHwnd, IntPtr.Zero, hInst, IntPtr.Zero);
+                            WindowInterop.WS_POPUP,
+                            _geo.ScreenX, _geo.ScreenY, _geo.Width, _geo.Height,
+                            IntPtr.Zero, IntPtr.Zero, hInst, IntPtr.Zero);
 
                         if (_overlayHwnd == IntPtr.Zero)
                         {
@@ -223,8 +260,46 @@ namespace FluentMonitor
                         }
 
                         WindowInterop.SetWindowLongPtr(_overlayHwnd, WindowInterop.GWLP_USERDATA, selfPtr);
-                        AudioVizInterop.SetLayeredWindowAttributes(_overlayHwnd, 0, 255, AudioVizInterop.LWA_ALPHA);
-                        EnsureZOrderBehindDesktopIcons();
+
+                        // 跨執行緒 SetParent 嵌入桌面層（5×250ms 重試＋GA_PARENT 核驗，避免孤立頂層窗殘留）
+                        bool embedded = false;
+                        for (int attempt = 0; attempt < 5 && !_stopping; attempt++)
+                        {
+                            uint style = (uint)WindowInterop.GetWindowLongPtr(_overlayHwnd, GWL_STYLE);
+                            style = (style & ~WindowInterop.WS_POPUP) | WindowInterop.WS_CHILD | WS_CLIPSIBLINGS;
+                            WindowInterop.SetWindowLongPtr(_overlayHwnd, GWL_STYLE, (IntPtr)style);
+                            WindowInterop.SetParent(_overlayHwnd, _workerWHwnd);
+                            if (WindowInterop.GetAncestor(_overlayHwnd, WindowInterop.GA_PARENT) == _workerWHwnd)
+                            {
+                                embedded = true;
+                                break;
+                            }
+                            Thread.Sleep(250);
+                        }
+
+                        if (!embedded)
+                        {
+                            Logger.Warn($"桌面音樂條嵌入 WorkerW 失敗 (err={Marshal.GetLastWin32Error()})，銷毀本輪視窗並重試");
+                            TeardownSession();
+                            Thread.Sleep(1000);
+                            continue;
+                        }
+
+                        var pt = new WindowInterop.POINT { x = _geo.ScreenX, y = _geo.ScreenY };
+                        AudioVizInterop.ScreenToClient(_workerWHwnd, ref pt);
+                        _suppressWpResize = true;
+                        try
+                        {
+                            IntPtr insertAfter = (_defViewSibling != IntPtr.Zero && WindowInterop.IsWindow(_defViewSibling))
+                                ? _defViewSibling
+                                : IntPtr.Zero;
+                            uint zFlag = insertAfter != IntPtr.Zero ? 0u : WindowInterop.SWP_NOZORDER;
+                            WindowInterop.SetWindowPos(
+                                _overlayHwnd, insertAfter,
+                                pt.x, pt.y, _geo.Width, _geo.Height,
+                                zFlag | WindowInterop.SWP_NOACTIVATE | SWP_NOREDRAW);
+                        }
+                        finally { _suppressWpResize = false; }
 
                         if (!CreateDeviceAndSwapChain(_geo.Width, _geo.Height))
                         {
@@ -239,7 +314,7 @@ namespace FluentMonitor
                         _clearedToTransparent = false;
                         _renderer.ResetAnimationState();
 
-                        // 啟動時先檢查一次全螢幕狀態
+                        // 啟動時先檢查一次全螢幕狀態並先繪製首幀透明表面，再顯示視窗
                         if (cfg.PauseOnFullscreen && AudioVizInterop.IsFullscreenActiveOnMonitor(_geo.MonitorHandle))
                         {
                             SetFullscreenPaused(true);
@@ -250,9 +325,13 @@ namespace FluentMonitor
                             RenderOnce();
                         }
 
+                        WindowInterop.ShowWindow(_overlayHwnd, WindowInterop.SW_SHOWNOACTIVATE);
+                        EnsureZOrderBehindDesktopIcons();
+                        try { _dcompDevice?.Object?.Commit(); } catch { }
+
                         WindowInterop.SetTimer(_watcherHwnd, (IntPtr)TimerIdHealthAndFullscreen, 1000, IntPtr.Zero);
                         StartPacerThread();
-                        Logger.Info($"桌面音樂條已就緒：{_geo.Width}x{_geo.Height} @({_geo.ScreenX},{_geo.ScreenY}) dpi={_geo.DpiScale:F2}");
+                        Logger.Info($"桌面音樂條已就緒：{_geo.Width}x{_geo.Height} @({_geo.ScreenX},{_geo.ScreenY}) dpi={_geo.DpiScale:F2} (NoRedirectionBitmap)");
 
                         while (WindowInterop.GetMessageW(out WindowInterop.MSG msg, IntPtr.Zero, 0, 0) > 0)
                         {
@@ -270,7 +349,7 @@ namespace FluentMonitor
                     }
 
                     if (!_stopping)
-                        Thread.Sleep(_needReconnect ? 500 : 1500);
+                        Thread.Sleep(_fastReconnect ? 60 : (_needReconnect ? 500 : 1500));
                 }
             }
             catch (Exception ex)
@@ -378,8 +457,17 @@ namespace FluentMonitor
                             return IntPtr.Zero;
 
                         case WM_APP_CONFIG:
+                            Interlocked.Exchange(ref self._configPending, 0);
                             self.ApplyConfigOnSta();
                             return IntPtr.Zero;
+
+                        case WM_APP_RESTART:
+                        {
+                            string reason;
+                            lock (self._cfgLock) reason = self._restartReason ?? "手動重啟";
+                            self.RequestStandaloneOverlayRestart(reason);
+                            return IntPtr.Zero;
+                        }
 
                         case WM_DISPLAYCHANGE:
                             self.HandleDisplayOrGeometryChange(refreshWallpaper: true);
@@ -427,6 +515,16 @@ namespace FluentMonitor
                         case WindowInterop.WM_MOUSEACTIVATE:
                             return (IntPtr)WindowInterop.MA_NOACTIVATE;
 
+                        case WM_NCHITTEST:
+                            return HTTRANSPARENT;
+
+                        case WM_ERASEBKGND:
+                            return (IntPtr)1;
+
+                        case WM_PAINT:
+                            ValidateRect(hwnd, IntPtr.Zero);
+                            return IntPtr.Zero;
+
                         case WM_APP_RENDER:
                             Interlocked.Exchange(ref self._renderPending, 0);
                             if (!self._stopping && !self._fullscreenPaused)
@@ -436,10 +534,21 @@ namespace FluentMonitor
                         case WM_WINDOWPOSCHANGED:
                         {
                             var wp = Marshal.PtrToStructure<WINDOWPOS>(lParam);
-                            if ((wp.flags & WindowInterop.SWP_NOSIZE) == 0 && !self._stopping && wp.cx > 0 && wp.cy > 0)
+                            if (!self._suppressWpResize
+                                && (wp.flags & WindowInterop.SWP_NOSIZE) == 0
+                                && !self._stopping
+                                && wp.cx > 0 && wp.cy > 0
+                                && (wp.cx != self._swapWidth || wp.cy != self._swapHeight))
                             {
-                                if (self.ResizeSwapChainOrRecreate(wp.cx, wp.cy) && !self._fullscreenPaused)
-                                    self.RenderOnce();
+                                if (self.ResizeSwapChainInPlace(wp.cx, wp.cy))
+                                {
+                                    if (!self._fullscreenPaused) self.RenderOnce();
+                                    else self.ClearOverlayTransparent();
+                                }
+                                else
+                                {
+                                    self.RequestStandaloneOverlayRestart("WM_WINDOWPOSCHANGED 縮放失敗");
+                                }
                             }
                             break;
                         }
@@ -480,14 +589,16 @@ namespace FluentMonitor
         {
             if (_stopping) return;
 
-            // 檢查桌面父視窗與覆蓋視窗是否仍存活（Explorer 重啟或 WorkerW 銷毀時自動重連）
+            // 檢查桌面父視窗、覆蓋視窗存活與嵌入不變量（Explorer 重啟、WorkerW 銷毀或父子關係脫離時自動單獨重啟）
             if (_workerWHwnd == IntPtr.Zero || !WindowInterop.IsWindow(_workerWHwnd)
-                || _overlayHwnd == IntPtr.Zero || !WindowInterop.IsWindow(_overlayHwnd))
+                || _overlayHwnd == IntPtr.Zero || !WindowInterop.IsWindow(_overlayHwnd)
+                || WindowInterop.GetAncestor(_overlayHwnd, WindowInterop.GA_PARENT) != _workerWHwnd)
             {
                 _needReconnect = true;
                 WindowInterop.PostQuitMessage(0);
                 return;
             }
+            EnsureZOrderBehindDesktopIcons();
 
             AudioVizConfig cfg = SnapshotConfig();
             if (cfg.PauseOnFullscreen)
@@ -528,34 +639,56 @@ namespace FluentMonitor
             }
         }
 
+        private void RequestStandaloneOverlayRestart(string reason)
+        {
+            if (_stopping || _needReconnect) return;
+            Logger.Info($"桌面音樂條單獨重啟覆蓋層（原因：{reason}）");
+            _fastReconnect = true;
+            _needReconnect = true;
+            WindowInterop.PostQuitMessage(0);
+        }
+
         private void ApplyConfigOnSta()
         {
             AudioVizConfig cfg = SnapshotConfig();
-            HandleDisplayOrGeometryChange(refreshWallpaper: cfg.BackgroundEnabled && cfg.BackgroundBlur > 0);
+            bool handledRenderOrRestart = HandleDisplayOrGeometryChange(refreshWallpaper: cfg.BackgroundEnabled && cfg.BackgroundBlur > 0);
+            if (_needReconnect) return;
             if (!cfg.PauseOnFullscreen && _fullscreenPaused)
                 SetFullscreenPaused(false);
-            if (!_fullscreenPaused)
+            if (!handledRenderOrRestart && !_fullscreenPaused)
                 RenderOnce();
         }
 
-        private void HandleDisplayOrGeometryChange(bool refreshWallpaper)
+        /// <returns>若已觸發單獨重啟或已在本次幾何調整中完成重繪，回傳 <c>true</c>。</returns>
+        private bool HandleDisplayOrGeometryChange(bool refreshWallpaper)
         {
-            if (_overlayHwnd == IntPtr.Zero || _workerWHwnd == IntPtr.Zero) return;
+            if (_overlayHwnd == IntPtr.Zero || _workerWHwnd == IntPtr.Zero) return false;
             AudioVizConfig cfg = SnapshotConfig();
+            OverlayGeometry prevGeo = _geo;
             OverlayGeometry nextGeo = ComputeGeometry(cfg);
-            bool sizeChanged = nextGeo.Width != _geo.Width || nextGeo.Height != _geo.Height;
-            bool posChanged = nextGeo.ScreenX != _geo.ScreenX || nextGeo.ScreenY != _geo.ScreenY;
+
+            bool monitorChanged = prevGeo.MonitorHandle != IntPtr.Zero && nextGeo.MonitorHandle != prevGeo.MonitorHandle;
+            bool dpiChanged = prevGeo.DpiScale > 0f && MathF.Abs(nextGeo.DpiScale - prevGeo.DpiScale) > 0.01f;
+            bool sizeChanged = nextGeo.Width != prevGeo.Width || nextGeo.Height != prevGeo.Height
+                || nextGeo.Width != _swapWidth || nextGeo.Height != _swapHeight;
+            bool posChanged = nextGeo.ScreenX != prevGeo.ScreenX || nextGeo.ScreenY != prevGeo.ScreenY;
             _geo = nextGeo;
 
-            if (sizeChanged || posChanged)
+            // 跨顯示器或 DPI 變更時直接單獨重啟覆蓋層視窗，確保全新透明表面與正確 DPI 合成
+            if (monitorChanged || dpiChanged)
             {
-                var pt = new WindowInterop.POINT { x = _geo.ScreenX, y = _geo.ScreenY };
-                AudioVizInterop.ScreenToClient(_workerWHwnd, ref pt);
-                WindowInterop.SetWindowPos(
-                    _overlayHwnd, IntPtr.Zero,
-                    pt.x, pt.y, _geo.Width, _geo.Height,
-                    WindowInterop.SWP_NOZORDER | WindowInterop.SWP_NOACTIVATE);
-                EnsureZOrderBehindDesktopIcons();
+                RequestStandaloneOverlayRestart(monitorChanged ? "切換目標顯示器" : "顯示器 DPI 變更");
+                return true;
+            }
+
+            bool rendered = false;
+            if (sizeChanged)
+            {
+                if (!ResizeSwapChainInPlace(_geo.Width, _geo.Height))
+                {
+                    RequestStandaloneOverlayRestart($"SwapChain 縮放失敗 ({prevGeo.Width}x{prevGeo.Height}→{_geo.Width}x{_geo.Height})");
+                    return true;
+                }
             }
 
             if (refreshWallpaper && cfg.BackgroundEnabled && cfg.BackgroundBlur > 0)
@@ -566,6 +699,36 @@ namespace FluentMonitor
             {
                 _renderer.SetWallpaperBlurSource(_d2dContext?.Object, null, 0, 0, 0, _geo.DpiScale);
             }
+
+            if (sizeChanged)
+            {
+                // 先以新尺寸完成一幀透明繪製並 Present，再同步套用視窗邊界與 Commit，避免縮放殘影或黑閃
+                if (!_fullscreenPaused) RenderOnce();
+                else ClearOverlayTransparent();
+                if (_needReconnect) return true;
+                rendered = true;
+            }
+
+            if (sizeChanged || posChanged)
+            {
+                var pt = new WindowInterop.POINT { x = _geo.ScreenX, y = _geo.ScreenY };
+                AudioVizInterop.ScreenToClient(_workerWHwnd, ref pt);
+                uint swpFlags = WindowInterop.SWP_NOZORDER | WindowInterop.SWP_NOACTIVATE | SWP_NOREDRAW;
+                if (!sizeChanged) swpFlags |= WindowInterop.SWP_NOSIZE;
+                if (!posChanged) swpFlags |= WindowInterop.SWP_NOMOVE;
+
+                _suppressWpResize = true;
+                try
+                {
+                    WindowInterop.SetWindowPos(_overlayHwnd, IntPtr.Zero, pt.x, pt.y, _geo.Width, _geo.Height, swpFlags);
+                }
+                finally { _suppressWpResize = false; }
+
+                EnsureZOrderBehindDesktopIcons();
+                try { _dcompDevice?.Object?.Commit(); } catch { }
+            }
+
+            return rendered;
         }
 
         private void CheckWallpaperChanged()
@@ -714,6 +877,7 @@ namespace FluentMonitor
 
             _clearedToTransparent = false;
             var dc = _d2dContext.Object;
+            _renderer.PrepareFrameResources(dc, _geo.Width, _geo.Height, cfg, _geo.DpiScale);
             dc.SetTarget(_backBufferBitmap.Object);
             dc.BeginDraw();
             dc.Clear(new _D3DCOLORVALUE { r = 0f, g = 0f, b = 0f, a = 0f });
@@ -741,17 +905,17 @@ namespace FluentMonitor
             HRESULT hrEnd = dc.EndDraw(IntPtr.Zero, IntPtr.Zero);
             if (hrEnd.IsError)
             {
-                Logger.WarnOnce("audioviz-enddraw", $"桌面音樂條 EndDraw 失敗 (hr=0x{hrEnd.Value:X8})，重建繪圖管線");
-                RebuildDeviceResources();
+                Logger.Warn($"桌面音樂條 EndDraw 失敗 (hr=0x{hrEnd.Value:X8})，單獨重啟覆蓋層");
+                RequestStandaloneOverlayRestart($"EndDraw 失敗 0x{hrEnd.Value:X8}");
                 return;
             }
 
             // 非阻塞 Present(0, 0) 避免與 Wallpaper Engine 爭奪 DWM 同步（原版關鍵相容設計）
             HRESULT hrPres = _swapChain.Object.Present(0, 0);
-            if (IsDeviceLostHr(hrPres))
+            if (hrPres.IsError)
             {
-                Logger.WarnOnce("audioviz-present", $"桌面音樂條裝置遺失 (hr=0x{hrPres.Value:X8})，重建繪圖管線");
-                RebuildDeviceResources();
+                Logger.Warn($"桌面音樂條 Present 失敗 (hr=0x{hrPres.Value:X8})，單獨重啟覆蓋層");
+                RequestStandaloneOverlayRestart($"Present 失敗 0x{hrPres.Value:X8}");
             }
         }
 
@@ -871,34 +1035,45 @@ namespace FluentMonitor
             _backBufferBitmap = _d2dContext.CreateBitmapFromDxgiSurface<ID2D1Bitmap1>(_backBufferSurface, bmpProps);
             _d2dContext.SetTarget(_backBufferBitmap);
 
-            _dcompDevice.Object.CreateTargetForHwnd(_overlayHwnd, false, out _dcompTarget).ThrowOnError();
+            _dcompDevice.Object.CreateTargetForHwnd(_overlayHwnd, true, out _dcompTarget).ThrowOnError();
             _dcompDevice.Object.CreateVisual(out _dcompVisual).ThrowOnError();
             _dcompVisual.SetContent(_swapChain.Object).ThrowOnError();
             _dcompTarget.SetRoot(_dcompVisual).ThrowOnError();
             _dcompDevice.Object.Commit().ThrowOnError();
 
+            _swapWidth = Math.Max(2, width);
+            _swapHeight = Math.Max(2, height);
             _renderer.EnsureDeviceResources(_d2dFactory.Object, _d2dContext.Object);
             return true;
         }
 
-        private bool ResizeSwapChainOrRecreate(int width, int height)
+        private bool ResizeSwapChainInPlace(int width, int height)
         {
             if (_swapChain == null || _d2dContext == null)
-                return RebuildDeviceResources();
+                return false;
 
-            // gotchas §32：ResizeBuffers 前必須先解綁並釋放所有 BackBuffer 包裝
-            _d2dContext.Object.SetTarget(null);
-            ReleaseCom(ref _backBufferBitmap);
-            ReleaseCom(ref _backBufferSurface);
-
-            HRESULT hr = _swapChain.Object.ResizeBuffers(
-                2, (uint)Math.Max(2, width), (uint)Math.Max(2, height),
-                DXGI_FORMAT.DXGI_FORMAT_B8G8R8A8_UNORM, 0);
-            if (hr.IsError)
-                return RebuildDeviceResources();
+            int targetW = Math.Max(2, width);
+            int targetH = Math.Max(2, height);
+            if (targetW == _swapWidth && targetH == _swapHeight && _backBufferBitmap != null)
+                return true;
 
             try
             {
+                // gotchas §32：ResizeBuffers 前必須先 Flush 並解綁釋放所有 BackBuffer 包裝
+                try { _d2dContext.Object.Flush(IntPtr.Zero, IntPtr.Zero); } catch { }
+                _d2dContext.Object.SetTarget(null);
+                ReleaseCom(ref _backBufferBitmap);
+                ReleaseCom(ref _backBufferSurface);
+
+                HRESULT hr = _swapChain.Object.ResizeBuffers(
+                    2, (uint)targetW, (uint)targetH,
+                    DXGI_FORMAT.DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+                if (hr.IsError)
+                {
+                    Logger.Warn($"桌面音樂條 ResizeBuffers({targetW}x{targetH}) 失敗 (hr=0x{hr.Value:X8})");
+                    return false;
+                }
+
                 _backBufferSurface = _swapChain.GetBuffer<IDXGISurface>(0);
                 var bmpProps = new D2D1_BITMAP_PROPERTIES1
                 {
@@ -913,32 +1088,33 @@ namespace FluentMonitor
                 };
                 _backBufferBitmap = _d2dContext.CreateBitmapFromDxgiSurface<ID2D1Bitmap1>(_backBufferSurface, bmpProps);
                 _d2dContext.SetTarget(_backBufferBitmap);
+                _swapWidth = targetW;
+                _swapHeight = targetH;
+                _clearedToTransparent = false;
+                try { _dcompDevice?.Object?.Commit(); } catch { }
                 return true;
             }
-            catch
+            catch (Exception ex)
             {
-                return RebuildDeviceResources();
+                Logger.Warn($"桌面音樂條原地縮放例外 ({targetW}x{targetH}): {ex.Message}");
+                return false;
             }
-        }
-
-        private bool RebuildDeviceResources()
-        {
-            ReleaseAllDeviceResources();
-            if (_overlayHwnd == IntPtr.Zero || !WindowInterop.IsWindow(_overlayHwnd)) return false;
-            bool ok = CreateDeviceAndSwapChain(_geo.Width, _geo.Height);
-            if (ok) RefreshWallpaperBlurIfNeeded(SnapshotConfig());
-            return ok;
         }
 
         private void ReleaseAllDeviceResources()
         {
             _renderer.ReleaseDeviceResources();
+            try { _dcompVisual?.SetContent(null); } catch { }
+            try { _dcompTarget?.SetRoot(null); } catch { }
+            try { _dcompDevice?.Object?.Commit(); } catch { }
+            ReleaseFinalCom(ref _dcompTarget);
+            ReleaseFinalCom(ref _dcompVisual);
+            ReleaseCom(ref _dcompDevice);
+
+            try { _d2dContext?.Object?.Flush(IntPtr.Zero, IntPtr.Zero); } catch { }
             try { _d2dContext?.Object?.SetTarget(null); } catch { }
             ReleaseCom(ref _backBufferBitmap);
             ReleaseCom(ref _backBufferSurface);
-            ReleaseFinalCom(ref _dcompVisual);
-            ReleaseFinalCom(ref _dcompTarget);
-            ReleaseCom(ref _dcompDevice);
             ReleaseCom(ref _d2dContext);
             ReleaseCom(ref _swapChain);
             ReleaseCom(ref _d2dDevice);
@@ -947,6 +1123,8 @@ namespace FluentMonitor
             _dxgiDevice1 = null;
             _dxgiDevice = null;
             ReleaseCom(ref _d3dDevice);
+            _swapWidth = 0;
+            _swapHeight = 0;
         }
 
         private void TeardownSession()
@@ -988,14 +1166,6 @@ namespace FluentMonitor
         private AudioVizConfig SnapshotConfig()
         {
             lock (_cfgLock) return _config;
-        }
-
-        private static bool IsDeviceLostHr(HRESULT hr)
-        {
-            int v = hr.Value;
-            return v == unchecked((int)0x887A0005)
-                || v == unchecked((int)0x887A0007)
-                || v == unchecked((int)0x8899000C);
         }
 
         private static void EnsureClassesRegistered()
@@ -1052,5 +1222,8 @@ namespace FluentMonitor
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern uint RegisterWindowMessageW(string lpString);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        private static extern bool ValidateRect(IntPtr hWnd, IntPtr lpRect);
     }
 }

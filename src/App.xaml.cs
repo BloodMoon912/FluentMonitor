@@ -33,6 +33,8 @@ namespace FluentMonitor
         private MediaTaskbarWindow _mediaBar;
         private AudioVisualizerController _audioViz;
         private TaskbarSpacerClient _taskbarSpacer;
+        private TaskbarClockController _taskbarClock;
+        private TaskbarSeparatorController _taskbarSeparators;
         private UI.SystemUi.MediaFlyoutHost _mediaFlyout;
         // 顯示器變更（拔副屏／DPI 變更）時重新檢查浮動卡片的位置是否還有意義（§7）。
         private EventHandler _displayChangedHandler;
@@ -285,6 +287,18 @@ namespace FluentMonitor
             _mediaBar = null;
             try { _media?.Dispose(); } catch (Exception ex) { Logger.Warn("退出时停止媒体控制器失败", ex); }
             _media = null;
+            try { _taskbarClock?.Dispose(); } catch (Exception ex) { Logger.Warn("退出时还原任务栏时钟失败", ex); }
+            _taskbarClock = null;
+            try
+            {
+                if (_taskbarSeparators != null)
+                {
+                    _taskbarSeparators.ConfigChangedByAction -= OnTaskbarSeparatorsChangedFromController;
+                    _taskbarSeparators.Dispose();
+                }
+            }
+            catch (Exception ex) { Logger.Warn("退出时清理任务栏分隔线控制器失败", ex); }
+            _taskbarSeparators = null;
             try { _taskbarSpacer?.Dispose(); } catch (Exception ex) { Logger.Warn("退出时还原任务栏让位失败", ex); }
             _taskbarSpacer = null;
             DisposeSpare();
@@ -1341,6 +1355,17 @@ namespace FluentMonitor
                 on => OnIconLabelsChanged(on)));
             entries.Add(MenuEntry.Toggle(MenuGlyph.Compact, Loc.T("menu.compact"), _config.CompactLayout == true,
                 on => OnCompactLayoutChanged(on)));
+            if (_config.TaskbarSeparators?.Enabled == true)
+            {
+                entries.Add(MenuEntry.Separator());
+                entries.Add(MenuEntry.Action(MenuGlyph.Separator, Loc.T("menu.separators.add"),
+                    () => { _ = _taskbarSeparators?.AddSeparatorAsync(); }));
+                if (_config.TaskbarSeparators.SeparatorIds != null && _config.TaskbarSeparators.SeparatorIds.Count > 0)
+                {
+                    entries.Add(MenuEntry.Action(MenuGlyph.Separator, Loc.T("menu.separators.remove-last"),
+                        () => { _ = _taskbarSeparators?.RemoveLastSeparatorAsync(); }));
+                }
+            }
             entries.Add(MenuEntry.Separator());
 
             // 群組 3：工具視窗與設定
@@ -1524,9 +1549,20 @@ namespace FluentMonitor
                 AudioViz = AudioVizConfig.FromSettings(_config.AudioVisualizer),
                 AudioVizChanged = OnAudioVisualizerChanged,
                 AudioVizReset = OnAudioVisualizerReset,
+                AudioVizRestartOverlay = () => _audioViz?.RestartOverlay(),
                 GetAudioEndpoints = () => _audioViz?.GetRenderDevices() ?? AudioCaptureEngine.EnumerateRenderDevices(),
                 GetAudioAppSessions = () => _audioViz?.GetAudioAppSessions() ?? AudioCaptureEngine.EnumerateAudioAppSessions(_config.AudioVisualizer?.AudioDeviceId),
                 GetRunningAudioCandidateApps = () => _audioViz?.GetRunningCandidateApps() ?? AudioCaptureEngine.EnumerateRunningCandidateApps(),
+                TaskbarClock = TaskbarClockConfig.FromSettings(_config.TaskbarClock),
+                TaskbarClockChanged = OnTaskbarClockChanged,
+                TaskbarClockReset = OnTaskbarClockReset,
+                TaskbarSeparators = TaskbarSeparatorConfig.FromSettings(_config.TaskbarSeparators),
+                TaskbarSeparatorsChanged = OnTaskbarSeparatorsChanged,
+                TaskbarSeparatorsReset = OnTaskbarSeparatorsReset,
+                AddTaskbarSeparator = () => _taskbarSeparators?.AddSeparatorAsync() ?? System.Threading.Tasks.Task.FromResult(false),
+                RemoveTaskbarSeparator = id => _taskbarSeparators?.RemoveSeparatorAsync(id) ?? System.Threading.Tasks.Task.FromResult(false),
+                RemoveAllTaskbarSeparators = () => _taskbarSeparators?.RemoveAllSeparatorsAsync() ?? System.Threading.Tasks.Task.CompletedTask,
+                BrowseSeparatorIconFile = BrowseSeparatorIconFile,
                 SnapshotProvider = () => _sampling.LatestSnapshot,
                 GetUpdateSnapshot = () => _updater?.Snapshot ?? UpdateSnapshot.Idle(),
                 CheckForUpdates = () => _updater?.CheckNow(),
@@ -1537,7 +1573,7 @@ namespace FluentMonitor
 
         private void ShowSettings() => ShowSettings(0);
 
-        private void ShowSettingsAbout() => ShowSettings(5);
+        private void ShowSettingsAbout() => ShowSettings(7);
 
         private void ShowSettings(int initialPage)
         {
@@ -1820,10 +1856,15 @@ namespace FluentMonitor
             _taskbarSpacer = new TaskbarSpacerClient(() =>
                 Dispatcher.BeginInvoke(new Action(RefreshAfterTaskbarSpaceApplied)));
 
+            _taskbarClock = new TaskbarClockController(_taskbarSpacer);
+            _taskbarSeparators = new TaskbarSeparatorController(_taskbarSpacer);
+            _taskbarSeparators.ConfigChangedByAction += OnTaskbarSeparatorsChangedFromController;
+
             _audioViz = new AudioVisualizerController(_media);
 
             PushMediaBarSettings();
             PushAudioVisualizerSettings();
+            PushTaskbarTweaksSettings();
             ScheduleSpacerRefreshAfterMonitorResize();
         }
 
@@ -1924,6 +1965,92 @@ namespace FluentMonitor
             bool wasEnabled = _config.AudioVisualizer?.Enabled == true;
             var reset = new AudioVizConfig().With(s => s.Enabled = wasEnabled ? true : (bool?)null);
             OnAudioVisualizerChanged(reset);
+        }
+
+        private void PushTaskbarTweaksSettings()
+        {
+            _taskbarClock?.ApplyConfig(TaskbarClockConfig.FromSettings(_config.TaskbarClock));
+            _taskbarSeparators?.ApplyConfig(TaskbarSeparatorConfig.FromSettings(_config.TaskbarSeparators));
+        }
+
+        private void OnTaskbarClockChanged(TaskbarClockConfig cfg)
+        {
+            cfg ??= new TaskbarClockConfig();
+            _config.TaskbarClock = cfg.ToSettings();
+            ScheduleConfigSave();
+            _taskbarClock?.ApplyConfig(cfg);
+        }
+
+        private void OnTaskbarClockReset()
+        {
+            bool wasEnabled = _config.TaskbarClock?.Enabled == true;
+            var reset = new TaskbarClockConfig().With(s => s.Enabled = wasEnabled ? true : (bool?)null);
+            OnTaskbarClockChanged(reset);
+        }
+
+        private void OnTaskbarSeparatorsChanged(TaskbarSeparatorConfig cfg)
+        {
+            cfg ??= new TaskbarSeparatorConfig();
+            _config.TaskbarSeparators = cfg.ToSettings();
+            ScheduleConfigSave();
+            _taskbarSeparators?.ApplyConfig(cfg);
+        }
+
+        private void OnTaskbarSeparatorsChangedFromController(TaskbarSeparatorConfig next)
+        {
+            if (_stopping || next == null) return;
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_stopping) return;
+                    _config.TaskbarSeparators = next.ToSettings();
+                    ScheduleConfigSave();
+                    UI.SystemUi.SettingsUi.SyncTaskbarSeparators(next);
+                    UI.SystemUi.SettingsUi.RefreshLive();
+                }));
+            }
+            catch (Exception ex)
+            {
+                Logger.WarnOnce("sep-ui-dispatch", "工作列分隔線變更派發到 UI 執行緒失敗", ex);
+            }
+        }
+
+        private void OnTaskbarSeparatorsReset()
+        {
+            var cur = TaskbarSeparatorConfig.FromSettings(_config.TaskbarSeparators);
+            var reset = new TaskbarSeparatorConfig().With(s =>
+            {
+                s.Enabled = cur.Enabled ? true : (bool?)null;
+                s.SeparatorIds = cur.SeparatorIds.Count > 0 ? new List<string>(cur.SeparatorIds) : null;
+            });
+            OnTaskbarSeparatorsChanged(reset);
+        }
+
+        private static string BrowseSeparatorIconFile(string currentPath)
+        {
+            try
+            {
+                var dlg = new Microsoft.Win32.OpenFileDialog
+                {
+                    Title = Loc.T("settings.separators.custom-icon.pick-title"),
+                    Filter = Loc.T("settings.separators.custom-icon.filter"),
+                    CheckFileExists = true,
+                };
+                if (!string.IsNullOrWhiteSpace(currentPath))
+                {
+                    string dir = Path.GetDirectoryName(currentPath);
+                    if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+                        dlg.InitialDirectory = dir;
+                }
+                if (dlg.ShowDialog() == true && !string.IsNullOrWhiteSpace(dlg.FileName))
+                    return dlg.FileName.Trim();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"開啟分隔線自訂圖示選擇器失敗: {ex.Message}");
+            }
+            return null;
         }
 
         private void OnMediaBarEnabledChanged(bool enabled)
@@ -2270,6 +2397,7 @@ namespace FluentMonitor
             CloseMenuHost();                     // rebuilt (translated) on the next right-click
             _taskbars.RedrawAll();               // the overlay labels are baked into the draw pass
             PushMediaBarSettings();
+            PushTaskbarTweaksSettings();
             Logger.Info($"界面语言切换为 {Loc.Code(lang)}");
             if (reopenSettings)
                 Dispatcher.BeginInvoke(new Action(() => ShowSettings(0)));

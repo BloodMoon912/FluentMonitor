@@ -86,9 +86,19 @@ try {
     if (-not $SkipPublish) {
         # 先确保原生 Win11 XAML TAP (FluentMonitor.TaskbarTap.dll) 已建置，供 CopyTaskbarTapToPublish 納入發佈包
         $tapBuild = Join-Path $repo 'tools\TaskbarTap\build.ps1'
-        $tapSrc = Join-Path $repo 'tools\TaskbarTap\TaskbarTap.cpp'
+        $tapDir = Join-Path $repo 'tools\TaskbarTap'
         $tapDll = Join-Path $repo 'tools\TaskbarTap\bin\x64\FluentMonitor.TaskbarTap.dll'
-        if ((Test-Path -LiteralPath $tapBuild) -and ((-not (Test-Path -LiteralPath $tapDll)) -or ((Get-Item -LiteralPath $tapSrc).LastWriteTimeUtc -gt (Get-Item -LiteralPath $tapDll).LastWriteTimeUtc))) {
+        $tapNeedsBuild = $false
+        if (Test-Path -LiteralPath $tapBuild) {
+            if (-not (Test-Path -LiteralPath $tapDll)) {
+                $tapNeedsBuild = $true
+            } else {
+                $dllTime = (Get-Item -LiteralPath $tapDll).LastWriteTimeUtc
+                $newestSrc = Get-ChildItem -LiteralPath $tapDir -File | Where-Object { $_.Extension -in @('.cpp', '.h', '.def') } | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+                if ($newestSrc -and $newestSrc.LastWriteTimeUtc -gt $dllTime) { $tapNeedsBuild = $true }
+            }
+        }
+        if ($tapNeedsBuild) {
             Write-Host "==> building FluentMonitor.TaskbarTap.dll"
             & $tapBuild
         }

@@ -20,14 +20,15 @@ if (-not (Test-Path $vcvars)) {
 }
 
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
-$src = Join-Path $PSScriptRoot "TaskbarTap.cpp"
+$srcMain = Join-Path $PSScriptRoot "TaskbarTap.cpp"
+$srcClock = Join-Path $PSScriptRoot "TapClock.cpp"
+$srcSep = Join-Path $PSScriptRoot "TapSeparators.cpp"
 $def = Join-Path $PSScriptRoot "TaskbarTap.def"
 $outDll = Join-Path $OutDir "FluentMonitor.TaskbarTap.dll"
 $objDir = Join-Path $OutDir "obj"
 New-Item -ItemType Directory -Path $objDir -Force | Out-Null
 
-$objFile = Join-Path $objDir "TaskbarTap.obj"
-$cmd = "`"$vcvars`" >nul && cl /nologo /O2 /MT /EHsc /std:c++20 /W3 /LD `"$src`" /Fo`"$objFile`" /Fe`"$outDll`" /link /DEF:`"$def`" ole32.lib oleaut32.lib runtimeobject.lib advapi32.lib user32.lib"
+$cmd = "`"$vcvars`" >nul && cl /nologo /O2 /MT /EHsc /std:c++20 /utf-8 /bigobj /W3 /LD `"$srcMain`" `"$srcClock`" `"$srcSep`" /Fo`"$objDir\\`" /Fe`"$outDll`" /link /DEF:`"$def`" ole32.lib oleaut32.lib runtimeobject.lib advapi32.lib user32.lib shell32.lib shlwapi.lib propsys.lib"
 cmd /c $cmd
 if ($LASTEXITCODE -ne 0) {
     throw "cl.exe failed with exit code $LASTEXITCODE"

@@ -13,6 +13,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #undef GetCurrentTime
+#include "TapProtocol.h"
 #include <oleauto.h>
 #include <sddl.h>
 #include <ocidl.h>
@@ -58,7 +59,7 @@ namespace WinCore = ABI::Windows::UI::Core;
 static const CLSID CLSID_FluentMonitorTaskbarTap =
 { 0xe49a7b46, 0xad8f, 0x4c27, { 0xe0, 0x6d, 0x8f, 0x1d, 0x6b, 0x9e, 0x45, 0x72 } };
 
-static constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\FluentMonitor.TaskbarSpacer.v6";
+static constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\FluentMonitor.TaskbarTap.v7";
 
 static std::atomic<long> g_dllRefCount{ 0 };
 
@@ -88,6 +89,14 @@ public:
         catch (...) {}
         return S_OK;
     }
+};
+
+struct TrackedRootNode
+{
+    void* identityKey = nullptr;
+    ComPtr<WinXaml::IDependencyObject> root;
+    ComPtr<WinCore::ICoreDispatcher> dispatcher;
+    bool isPrimary = false;
 };
 
 struct TrackedStartButton
@@ -270,6 +279,7 @@ class SpacerManager
 {
     std::mutex m_mutex;
     std::unordered_map<void*, TrackedStartButton> m_startButtons;
+    std::unordered_map<void*, TrackedRootNode> m_roots;
     std::unordered_set<void*> m_primaryRootContents;
     std::vector<std::string> m_typeSamples;
     double m_desiredRightDip = 0.0;
@@ -349,8 +359,8 @@ class SpacerManager
                     PIPE_ACCESS_DUPLEX,
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                     1,
-                    2048,
-                    2048,
+                    16384,
+                    16384,
                     0,
                     sd ? &sa : nullptr);
 
@@ -367,7 +377,7 @@ class SpacerManager
                 if (connected && !m_stopPipe.load())
                 {
                     std::string acc;
-                    char buf[256];
+                    char buf[4096];
                     DWORD readBytes = 0;
                     bool quitRequested = false;
 
@@ -385,10 +395,13 @@ class SpacerManager
                             int prim = 0;
                             double applied = 0.0;
                             std::string types;
+                            std::string customReply;
 
                             if (line == "QUIT")
                             {
                                 SetDesiredRightDip(0.0, count, prim);
+                                TapClock_DisableAndRestoreAll();
+                                TapSep_DisableAndRestoreAll();
                                 quitRequested = true;
                                 m_stopPipe.store(true);
                             }
@@ -397,6 +410,90 @@ class SpacerManager
                                 double val = std::strtod(line.c_str() + 4, nullptr);
                                 SetDesiredRightDip(val, count, prim);
                                 applied = val;
+                            }
+                            else if (line.rfind("CLOCK_APPLY ", 0) == 0)
+                            {
+                                TapProto::ClockApplyPayload payload;
+                                if (TapProto::ParseClockPayload(std::string_view(line).substr(12), payload))
+                                {
+                                    TapClock_SetPayloadAndApply(payload);
+                                    if (TapClock_GetTrackedCount() == 0) RescanAllRootsAsync();
+                                }
+                                std::lock_guard<std::mutex> lock(m_mutex);
+                                count = (int)m_startButtons.size();
+                                for (const auto& kv : m_startButtons) if (kv.second.isPrimary) ++prim;
+                                applied = m_desiredRightDip;
+                            }
+                            else if (line == "CLOCK_OFF")
+                            {
+                                TapClock_DisableAndRestoreAll();
+                                std::lock_guard<std::mutex> lock(m_mutex);
+                                count = (int)m_startButtons.size();
+                                for (const auto& kv : m_startButtons) if (kv.second.isPrimary) ++prim;
+                                applied = m_desiredRightDip;
+                            }
+                            else if (line.rfind("SEP_CONFIG ", 0) == 0)
+                            {
+                                // Format: SEP_CONFIG <0|1> <widthDip> <b64RemoveLabel>
+                                std::string_view rest = std::string_view(line).substr(11);
+                                size_t s1 = rest.find(' ');
+                                size_t s2 = (s1 != std::string_view::npos) ? rest.find(' ', s1 + 1) : std::string_view::npos;
+                                if (s1 != std::string_view::npos)
+                                {
+                                    bool en = TapProto::ParseInt(rest.substr(0, s1), 0) != 0;
+                                    std::string wStr(s2 != std::string_view::npos ? rest.substr(s1 + 1, s2 - s1 - 1) : rest.substr(s1 + 1));
+                                    double w = std::strtod(wStr.c_str(), nullptr);
+                                    std::wstring lbl = (s2 != std::string_view::npos)
+                                        ? TapProto::Base64DecodeUtf8ToWide(rest.substr(s2 + 1))
+                                        : L"";
+                                    TapSep_SetConfigAndApply(en, w, lbl);
+                                    if (en) RescanAllRootsAsync();
+                                }
+                                std::lock_guard<std::mutex> lock(m_mutex);
+                                count = (int)m_startButtons.size();
+                                for (const auto& kv : m_startButtons) if (kv.second.isPrimary) ++prim;
+                                applied = m_desiredRightDip;
+                            }
+                            else if (line.rfind("SEP_PIN ", 0) == 0)
+                            {
+                                std::wstring lnk = TapProto::Base64DecodeUtf8ToWide(std::string_view(line).substr(8));
+                                HRESULT hr = TapSep_PinShortcut(lnk);
+                                if (SUCCEEDED(hr)) RescanAllRootsAsync();
+                                char rbuf[128];
+                                std::snprintf(rbuf, sizeof(rbuf), "OK op=PIN hr=0x%08X seps=%d\n", (unsigned int)hr, TapSep_GetTrackedCount());
+                                customReply = rbuf;
+                            }
+                            else if (line.rfind("SEP_UNPIN ", 0) == 0)
+                            {
+                                std::wstring lnk = TapProto::Base64DecodeUtf8ToWide(std::string_view(line).substr(10));
+                                HRESULT hr = TapSep_UnpinShortcut(lnk, true);
+                                RescanAllRootsAsync();
+                                char rbuf[128];
+                                std::snprintf(rbuf, sizeof(rbuf), "OK op=UNPIN hr=0x%08X seps=%d\n", (unsigned int)hr, TapSep_GetTrackedCount());
+                                customReply = rbuf;
+                            }
+                            else if (line.rfind("SEP_MOVE ", 0) == 0)
+                            {
+                                std::string_view rest = std::string_view(line).substr(9);
+                                size_t sp = rest.find(' ');
+                                HRESULT hr = E_INVALIDARG;
+                                if (sp != std::string_view::npos)
+                                {
+                                    int idx = TapProto::ParseInt(rest.substr(0, sp), -1);
+                                    std::wstring lnk = TapProto::Base64DecodeUtf8ToWide(rest.substr(sp + 1));
+                                    hr = TapSep_MoveShortcut(lnk, idx);
+                                }
+                                char rbuf[128];
+                                std::snprintf(rbuf, sizeof(rbuf), "OK op=MOVE hr=0x%08X seps=%d\n", (unsigned int)hr, TapSep_GetTrackedCount());
+                                customReply = rbuf;
+                            }
+                            else if (line == "SEP_REFRESH")
+                            {
+                                RescanAllRootsAsync();
+                                std::lock_guard<std::mutex> lock(m_mutex);
+                                count = (int)m_startButtons.size();
+                                for (const auto& kv : m_startButtons) if (kv.second.isPrimary) ++prim;
+                                applied = m_desiredRightDip;
                             }
                             else if (line == "PING")
                             {
@@ -407,38 +504,61 @@ class SpacerManager
                                 applied = m_desiredRightDip;
                             }
 
-                            {
-                                std::lock_guard<std::mutex> lock(m_mutex);
-                                types = BuildTypesLocked();
-                            }
-
-                            char reply[512];
-                            int n = std::snprintf(
-                                reply, sizeof(reply),
-                                "OK count=%d applied=%.1f sites=%d add=%d src=%d frames=%d prim=%d unadv=%d hr=0x%08X types=[%s]\n",
-                                count, applied,
-                                m_sitesAttached.load(),
-                                m_totalAdds.load(),
-                                m_xamlSourcesSeen.load(),
-                                m_taskbarFramesSeen.load(),
-                                prim,
-                                m_unadvisedCount.load(),
-                                (unsigned int)m_lastAdviseHr.load(),
-                                types.c_str());
-                            if (n > 0)
+                            if (!customReply.empty())
                             {
                                 DWORD written = 0;
-                                WriteFile(hPipe, reply, (DWORD)n, &written, nullptr);
+                                WriteFile(hPipe, customReply.data(), (DWORD)customReply.size(), &written, nullptr);
                                 FlushFileBuffers(hPipe);
+                            }
+                            else
+                            {
+                                {
+                                    std::lock_guard<std::mutex> lock(m_mutex);
+                                    types = BuildTypesLocked();
+                                }
+
+                                auto removedIds = TapSep_ConsumeRemovedStableIds();
+                                std::string removedCsv;
+                                for (size_t i = 0; i < removedIds.size(); ++i)
+                                {
+                                    if (i > 0) removedCsv.push_back(',');
+                                    removedCsv += removedIds[i];
+                                }
+
+                                char reply[1024];
+                                int n = std::snprintf(
+                                    reply, sizeof(reply),
+                                    "OK count=%d applied=%.1f sites=%d add=%d src=%d frames=%d prim=%d unadv=%d clocks=%d seps=%d removed=[%s] hr=0x%08X types=[%s]\n",
+                                    count, applied,
+                                    m_sitesAttached.load(),
+                                    m_totalAdds.load(),
+                                    m_xamlSourcesSeen.load(),
+                                    m_taskbarFramesSeen.load(),
+                                    prim,
+                                    m_unadvisedCount.load(),
+                                    TapClock_GetTrackedCount(),
+                                    TapSep_GetTrackedCount(),
+                                    removedCsv.c_str(),
+                                    (unsigned int)m_lastAdviseHr.load(),
+                                    types.c_str());
+                                if (n > 0)
+                                {
+                                    DWORD written = 0;
+                                    WriteFile(hPipe, reply, (DWORD)n, &written, nullptr);
+                                    FlushFileBuffers(hPipe);
+                                }
                             }
                             if (quitRequested) break;
                         }
                         if (quitRequested) break;
                     }
 
-                    // Client exited/crashed/closed -> immediately restore StartButton.Margin.Right!
+                    // Client exited/crashed/closed -> immediately restore StartButton.Margin.Right & Clock;
+                    // keep pinned separator shortcuts intact (positions survive reboot), only release XAML overrides!
                     int d1 = 0, d2 = 0;
                     SetDesiredRightDip(0.0, d1, d2);
+                    TapClock_DisableAndRestoreAll();
+                    TapSep_DisableAndRestoreAll();
                 }
 
                 DisconnectNamedPipe(hPipe);
@@ -480,6 +600,46 @@ public:
         if (!key) return;
         std::lock_guard<std::mutex> lock(m_mutex);
         m_startButtons.erase(key);
+    }
+
+    void EvictRoot(void* key)
+    {
+        if (!key) return;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_roots.erase(key);
+    }
+
+    void RescanAllRootsAsync()
+    {
+        std::vector<TrackedRootNode> snapshot;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            snapshot.reserve(m_roots.size());
+            for (const auto& kv : m_roots)
+            {
+                if (kv.second.root && kv.second.dispatcher)
+                    snapshot.push_back(kv.second);
+            }
+        }
+
+        for (auto& item : snapshot)
+        {
+            auto root = item.root;
+            void* key = item.identityKey;
+            bool isPrim = item.isPrimary;
+            auto handler = Microsoft::WRL::Make<DispatchedLambda>([this, root, key, isPrim]()
+            {
+                if (!GetXamlRootContentIdentity(root.Get()))
+                {
+                    EvictRoot(key);
+                    return;
+                }
+                ScanTaskbarSubtreeOnUiThread(root.Get(), isPrim);
+            });
+            if (!handler) continue;
+            ComPtr<ABI::Windows::Foundation::IAsyncAction> asyncAction;
+            item.dispatcher->RunAsync(WinCore::CoreDispatcherPriority_Normal, handler.Get(), &asyncAction);
+        }
     }
 
     void NoteAdd(const wchar_t* typeName)
@@ -601,12 +761,33 @@ public:
     }
 
     // Walks a Taskbar.TaskbarFrame or DesktopWindowXamlSource.Content subtree on the UI thread.
+    // Simultaneously discovers StartButton, SystemTray.DateTimeIconContent, and Taskbar.TaskListButton nodes.
     void ScanTaskbarSubtreeOnUiThread(WinXaml::IDependencyObject* rootNode, bool forcePrimary)
     {
         if (!rootNode) return;
 
         ComPtr<WinCore::ICoreDispatcher> disp;
         if (FAILED(rootNode->get_Dispatcher(&disp)) || !disp) return;
+
+        void* rootKey = GetComIdentity(rootNode);
+        if (rootKey)
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            auto it = m_roots.find(rootKey);
+            if (it == m_roots.end())
+            {
+                TrackedRootNode rn;
+                rn.identityKey = rootKey;
+                rn.root = rootNode;
+                rn.dispatcher = disp;
+                rn.isPrimary = forcePrimary;
+                m_roots[rootKey] = std::move(rn);
+            }
+            else if (forcePrimary)
+            {
+                it->second.isPrimary = true;
+            }
+        }
 
         ComPtr<WinMedia::IVisualTreeHelperStatics> vth;
         if (FAILED(GetVisualTreeHelper(vth)) || !vth) return;
@@ -619,8 +800,8 @@ public:
         bool foundTray = forcePrimary;
         std::vector<ComPtr<WinXaml::IFrameworkElement>> starts;
         int visited = 0;
-        constexpr int kMaxVisited = 2000;
-        constexpr int kMaxDepth = 20;
+        constexpr int kMaxVisited = 3500;
+        constexpr int kMaxDepth = 26;
 
         while (!stack.empty() && visited < kMaxVisited)
         {
@@ -643,6 +824,15 @@ public:
                      ContainsIgnoreCase(nm.c_str(), L"SystemTrayFrame")))
                 {
                     foundTray = true;
+                }
+
+                if (ContainsIgnoreCase(cls.c_str(), L"DateTimeIconContent"))
+                {
+                    TapClock_TrackElementOnUiThread(cur.obj.Get());
+                }
+                else if (_wcsicmp(cls.c_str(), L"Taskbar.TaskListButton") == 0)
+                {
+                    TapSep_InspectTaskListButtonOnUiThread(cur.obj.Get());
                 }
 
                 std::wstring autoId;
@@ -722,7 +912,7 @@ class VisualTreeWatcher final : public RuntimeClass<
         ComPtr<VisualTreeWatcher> self(this);
         std::thread([self]()
         {
-            Sleep(1200);
+            Sleep(2200);
             self->UnadviseSafe();
         }).detach();
     }
@@ -871,6 +1061,22 @@ public:
                             SpacerManager::Instance().ScanTaskbarSubtreeOnUiThread(dep.Get(), isPrimary);
                             ScheduleAutoUnadviseOnceFound();
                         }
+                    }
+                }
+                else if (ContainsIgnoreCase(bType.ptr, L"DateTimeIconContent"))
+                {
+                    ComPtr<IInspectable> insp;
+                    if (SUCCEEDED(m_diag->GetIInspectableFromHandle(element.Handle, &insp)) && insp)
+                    {
+                        TapClock_TrackElementOnUiThread(insp.Get());
+                    }
+                }
+                else if (_wcsicmp(bType.ptr, L"Taskbar.TaskListButton") == 0)
+                {
+                    ComPtr<IInspectable> insp;
+                    if (SUCCEEDED(m_diag->GetIInspectableFromHandle(element.Handle, &insp)) && insp)
+                    {
+                        TapSep_InspectTaskListButtonOnUiThread(insp.Get());
                     }
                 }
                 else if (ContainsIgnoreCase(bType.ptr, L"ExperienceToggleButton") ||

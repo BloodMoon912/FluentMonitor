@@ -1773,8 +1773,19 @@ Win11 置中工作列在「開始按鈕右側」並無獨立 Win32 預留槽，�
 
 1. **避免 DirectN `IAudioClient.Initialize(ref tWAVEFORMATEX)` 截斷 `WAVEFORMATEXTENSIBLE`**：Windows 混音裝置 `GetMixFormat` 常回傳 40-byte `WAVEFORMATEXTENSIBLE`（`wFormatTag=0xFFFE`），DirectN 的 `ref tWAVEFORMATEX` 僅封送 18 bytes 會導致 `AUDCLNT_E_UNSUPPORTED_FORMAT`（`0x88890008`）。必須經 `AudioVizInterop.IAudioClientRaw` 直接傳遞 `IntPtr pFormat`；而 Process Loopback 虛擬裝置不實作 `GetMixFormat`，須由呼叫端傳入標準 48 kHz IEEE Float `RawWaveFormatEx`。
 2. **`ActivateAudioInterfaceAsync` 回呼必須實作 `IAgileObject` 與 24-byte x64 `PROPVARIANT(VT_BLOB)`**：C# 回呼類別未實作 `IAgileObject` 會導致跨 Apartment 卡死或失敗；`VT_BLOB` 的 `pBlobData` 在 x64 上位於 offset 16（`cbSize` 在 offset 8，中間 4 bytes 對齊填補）。啟動前須將同一行程樹的父子 PID 去重至頂層根 PID，否則 `INCLUDE_TARGET_PROCESS_TREE` 會重複擷取加倍音量；Win10 舊版回傳 `E_INVALIDARG`/`ERROR_NOT_SUPPORTED` 時自動降級為 `IAudioSessionManager2` + `IAudioMeterInformation` 門控。
-3. **外部行程嵌入 `WorkerW` 與 Wallpaper Engine 相容**：先檢查現存兄弟 `WorkerW` 或 Win11 24H2/26H2 的 `Progman` 子層（掛進 `Progman` 時用 `SetWindowPos(hwnd, defViewSibling, ...)` 壓在 `SHELLDLL_DefView` 之後確保位於桌面圖示後方），找不到時才送一次 `0x052C`；呈現採非阻塞 `Present(0, 0)`、桌布模糊截圖禁用 `CAPTUREBLT`、全螢幕暫停須連續 2 次 1s 命中防抖，避免 Wallpaper Engine 閃爍或誤判。
+3. **外部行程嵌入 `WorkerW` 必須採 `WS_EX_NOREDIRECTIONBITMAP`（嚴禁 `WS_EX_LAYERED` + `LWA_ALPHA=255`）**：先以不可見 `WS_POPUP` + `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` 建立覆蓋窗，再切 `WS_CHILD | WS_CLIPSIBLINGS` 並 `SetParent` 嵌入 `WorkerW`/`Progman`（5×250ms 重試＋`GA_PARENT` 核驗，§45），配合 `CreateTargetForHwnd(hwnd, true)` 與 `WM_NCHITTEST → HTTRANSPARENT`。若改用 `WS_EX_LAYERED` + `SetLayeredWindowAttributes(0, 255, LWA_ALPHA)` 且缺 `WS_EX_NOREDIRECTIONBITMAP`，調整設定觸發 `SetWindowPos` 縮放時 USER/DWM 會重配零填滿的 GDI 重定向表面，在 DirectComposition 視覺樹後方永久疊出不透明純黑矩形（2026-12-22 實機回報與即時視窗屬性核驗確認）。先檢查現存兄弟 `WorkerW` 或 Win11 24H2/26H2 的 `Progman` 子層（掛進 `Progman` 時用 `SetWindowPos(hwnd, defViewSibling, ...)` 壓在 `SHELLDLL_DefView` 之後），找不到時才送一次 `0x052C`；呈現採非阻塞 `Present(0, 0)`、桌布模糊截圖禁用 `CAPTUREBLT`、全螢幕暫停須連續 2 次 1s 命中防抖；跨螢幕／DPI 變更或 `ResizeBuffers`/`EndDraw`/`Present` 失敗時單獨重啟音樂條覆蓋層視窗（60ms 快速重建，不動主程式與音訊擷取）。
 4. **AGC 禁止乘以硬截斷高倍增益**：原版將 `rawEnergy / gainMax` 直接乘 5 倍後 `clamp(0,1)` 造成大聲滿條；升級為 2048 點 FFT（32 對數頻段）＋慢速全域響度基準與適度頻段平衡＋Soft-Knee `tanh` 壓縮保留 Headroom＋Spectral Flux 瞬態增強，使穩態音樂跳動在 65%–82%，僅重音鼓點衝頂。
+
+## 78. 統一 TAP v7（`FluentMonitor.TaskbarTap.dll`）：工作列時鐘自訂與圖示分隔線
+
+**適用**：`tools/TaskbarTap/TapProtocol.h`、`TapClock.cpp`、`TapSeparators.cpp`、`TaskbarTap.cpp`、`src/UI/TaskbarSpacerClient.cs`、`src/TaskbarTweaks/`。
+
+2026-12-22 起，工作列讓位（`RightOfStart`）、原生工作列時鐘自訂與工作列圖示分隔線共用單一官方 Windows 11 XAML Diagnostics TAP（管道 `\\.\pipe\FluentMonitor.TaskbarTap.v7`），零 Windhawk、零 PDB 符號下載、零二進位函式 Hook：
+
+1. **WRL/ABI 與 C++/WinRT 分檔隔離**：`TaskbarTap.cpp` 維持純 WRL/ABI（處理 `IVisualTreeService3` / `IVisualTreeServiceCallback2` 與 Named Pipe 伺服器），`TapClock.cpp` 與 `TapSeparators.cpp` 各自在獨立翻譯單元使用純 C++/WinRT（`#include <inspectable.h>` 先於 `<winrt/base.h>`，另含 `<winrt/Windows.UI.Xaml.Interop.h>` 提供 `winrt::xaml_typename`，`build.ps1` 加 `/utf-8 /bigobj`），透過 `TapProtocol.h` 以原始 `IInspectable*` 橋接，避免 WRL 與 C++/WinRT 標頭衝突。
+2. **時鐘重入防護與完整還原**：`TapClock.cpp` 鎖定全螢幕所有 `SystemTray.DateTimeIconContent` → `ContainerGrid` → `StackPanel` → `TimeInnerTextBlock`/`DateInnerTextBlock`，透過 `RegisterPropertyChangedCallback` 與 `thread_local ReentryGuard` 攔截 Explorer 系統每分鐘覆寫，並保存原始 `ReadLocalValue` 與文字／Tooltip；關閉或管線斷線時即時完整還原。
+3. **分隔線擁有權標記與生命週期隔離**：`TaskbarSeparatorController` 為每條分隔線建立惰性 `systray.exe` 捷徑並寫入含 `.FMSEP8F3.` 標記的 `PKEY_AppUserModel_ID`；刪除或清理 `User Pinned\TaskBar` 複本前必先讀回 `IPropertyStore` 嚴格核驗該標記，絕不誤刪其他使用者釘選。`TapSeparators.cpp` 於 `explorer.exe` 行程內直接透過 COM `IPinManagerInterop3` 執行釘選／取消釘選，並在 `Taskbar.TaskListButton` 上套用窄寬（直立工作列切換套用 `MaxHeight` 與 90° `RotateTransform`）、置中與隱藏 hover 背景；正常退出主程式**不**取消釘選以保留使用者拖曳順序，唯有關閉分隔線總開關或點擊「移除全部」時才取消釘選並清檔。
+4. **按需喚起與 350ms 外觀節流**：`TaskbarSpacerClient` 僅於 Spacer、時鐘或分隔線任一啟用時才建立背景執行緒與注入 TAP（全部預設關閉時零常駐）；設定頁的旋轉／亮度／不透明度滑桿經 350ms 節流（切換分頁或關閉視窗時自動 Flush）避免拖曳過程反覆重建 `.lnk` 閃爍工作列。
 
 
 

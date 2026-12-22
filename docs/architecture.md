@@ -211,6 +211,10 @@ src/
                    DesktopAudioVisualizerWindow (STA WorkerW desktop background overlay, D3D11/D2D1/DComp
                    Present(0,0), Wallpaper Engine compatible) · AudioVizRenderer (13 styles, 9 color modes,
                    optional D2D Gaussian neon glow)
+  TaskbarTweaks/   TaskbarClockModels · TaskbarClockFormatter (pure-local Win32 GetTimeFormatEx/GetDateFormatEx +
+                   multi-timezone tokens) · TaskbarClockController (zero-resident when off; aligned 1s/1min timer) ·
+                   TaskbarSeparatorModels · TaskbarSeparatorIconBuilder (4-frame DIB .ico + custom .ico + rotation/brightness/alpha) ·
+                   TaskbarSeparatorController (IShellLinkW + PKEY_AppUserModel_ID + IPinManagerInterop3 via TAP v7)
   UI/
     TaskbarWindow.cs        one overlay + WndProc + per-HWND RenderState (no sampler ownership)
     TaskbarOverlayManager.cs selected-display entries, rebuild, settings broadcast, exit joins

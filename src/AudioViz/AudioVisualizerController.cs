@@ -102,6 +102,15 @@ namespace FluentMonitor
         public IReadOnlyList<AudioAppSessionInfo> GetRunningCandidateApps()
             => AudioCaptureEngine.EnumerateRunningCandidateApps();
 
+        /// <summary>僅單獨重啟桌面音樂條覆蓋層視窗與渲染管線，不重啟主程式或中斷音訊擷取。</summary>
+        public void RestartOverlay()
+        {
+            bool active;
+            lock (_lock) active = _active && !_disposed;
+            if (!active) return;
+            _window.RequestRestart("使用者手動重啟");
+        }
+
         public void Dispose()
         {
             lock (_lock)

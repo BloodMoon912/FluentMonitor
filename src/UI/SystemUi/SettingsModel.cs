@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 
 namespace FluentMonitor.UI.SystemUi
 {
@@ -170,9 +171,24 @@ namespace FluentMonitor.UI.SystemUi
         public AudioVizConfig AudioViz;
         public Action<AudioVizConfig> AudioVizChanged;
         public Action AudioVizReset;
+        public Action AudioVizRestartOverlay;
         public Func<IReadOnlyList<AudioEndpointInfo>> GetAudioEndpoints;
         public Func<IReadOnlyList<AudioAppSessionInfo>> GetAudioAppSessions;
         public Func<IReadOnlyList<AudioAppSessionInfo>> GetRunningAudioCandidateApps;
+
+        // ---------- 工作列時鐘自訂 ----------
+        public TaskbarClockConfig TaskbarClock;
+        public Action<TaskbarClockConfig> TaskbarClockChanged;
+        public Action TaskbarClockReset;
+
+        // ---------- 工作列圖示分隔線 ----------
+        public TaskbarSeparatorConfig TaskbarSeparators;
+        public Action<TaskbarSeparatorConfig> TaskbarSeparatorsChanged;
+        public Action TaskbarSeparatorsReset;
+        public Func<Task<bool>> AddTaskbarSeparator;
+        public Func<string, Task<bool>> RemoveTaskbarSeparator;
+        public Func<Task> RemoveAllTaskbarSeparators;
+        public Func<string, string> BrowseSeparatorIconFile;
 
         // ---------- 關於 ----------
         public Func<SystemSnapshot> SnapshotProvider;

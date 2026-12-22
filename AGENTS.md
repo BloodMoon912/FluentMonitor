@@ -58,7 +58,7 @@ the working tree, and say it is uncommitted. "Finish the change" (including the 
 **Commit messages are always English** (subject and body), never Chinese — the history is read by
 people who do not read Chinese.
 
-**PowerShell's text cmdlets corrupt encodings** — use UTF-8-safe file tools only (`Get-Content`/`Set-Content` eat chars).
+**PowerShell's text cmdlets corrupt encodings** — use UTF-8-safe file tools only.
 
 
 
@@ -158,16 +158,17 @@ statement is a comment at the code site named there. Companions:
 54. **详情浮窗＝真 WinUI `Window`（`DetailWindowHost`）** — 每 tick 只改 `Text`；`Activate()`+`ForceForeground()` 后设边框且保留边框（§54、§65）。
 55. **`read` 只回 ~978 行** — 别整读再整写；只做字串替换或分段拼回（§55）。
 56. **岛内 flyout 三坑** — 锚点 `IsLoaded` 恒 false、未就绪 `ShowAt` 静默 no-op、`constrain=false` 在岛内等于不显示（gotchas §56）。
-57. **材质＝设置 `MicaSurface`、浮窗 `AcrylicSurface`（Base）** — 根恒 `Transparent`；浮窗有材质时底层透明（勿盖 `LayerOnMicaBaseAlt`）、无材质换 `SolidBackgroundFillColorBaseBrush`，外叠 1 px 中性内框；勿用 `RemoveWindowBorder`（§57、§64、§76）。
+57. **材质＝设置 `MicaSurface`、浮窗 `AcrylicSurface`（Base）** — 根恒透明；浮窗有材质时不叠 `LayerOnMicaBaseAlt`、无材质换 `SolidBackgroundFillColorBaseBrush`＋1 px 内框；勿用 `RemoveWindowBorder`（§57、§64、§76）。
 58. **别去掉 WinUI 窗边框** — `SetBorderAndTitleBar(true,false)` 才留 DWM 圆角/高光/阴影；`ResizeClient` 差 31 px caption band、落点用 `ClientToScreen` 反推（§65）。
 59. **同一个控件不能换父再 Add** — `UIElementCollection.Add` 抛 `0x800F1000`，浮窗换页会自杀；每页新建实例（§66）。
 60. **详情窗主题与材质同源** — 材质读根元素 `ActualTheme`，`RequestedTheme` 用 `FluentStyle.IsLight`（§67）。
 61. **选单 light-dismiss 看 `PopupWindowSiteBridge` HWND**，`ShowAt` 按 `IsOpen` 重试 40ms×8（§59）；悬浮坐标用 `MonitorFromPoint(DEFAULTTONULL)` 校验（§60）。
 62. **`dotnet build` 会假成功** — 一律 `-t:Rebuild` 且先停 app，再核 dll mtime/内含字符串；runas 不继承环境变量；WinUI 全黑先杀 `dwm`（§62–63、§61）。
 71. **详情窗停泊復用、隐藏释材质；图示有上限**（§20、§71）。
-72. **低常駐設計** — 覆蓋層用 WARP D3D11（`DCompositionCreateDevice` `Marshal.Release`、`deviceContext` `Dispose`）；WPF `SoftwareOnly` 並由 `WpfThemeLoader` 按需載入 iNKORE；WinUI 3 按需啟動；`MicaSurface`/`AcrylicSurface.ThemeSource` 釋放必置 `null`（§72）。
+72. **低常駐設計** — 覆蓋層用 WARP D3D11（`Marshal.Release` DComp、`Dispose` context）；WPF `SoftwareOnly`＋`WpfThemeLoader` 按需載入；WinUI 3 按需啟動；釋放 `MicaSurface`/`AcrylicSurface` 必清 `ThemeSource=null`（§72）。
 73. **应用内更新** — 临时 `HttpClient` 查 Releases + 强制 `.zip.sha256`；`--apply-update` 在 `Logger.Init`/提权前接管，保留 `settings.yaml`/`logs/`/`history/`（§73）。
-77. **桌面音樂條（預設關閉零常駐）** — `IAudioClientRaw` 傳 `IntPtr pFormat` 防 `WAVEFORMATEXTENSIBLE` 截斷；Process Loopback 回呼實作 `IAgileObject`＋行程樹去重；`WorkerW` 採 `Present(0,0)`＋2 次全螢幕防抖（§77）。
+77. **桌面音樂條（預設關閉零常駐）** — `IAudioClientRaw` 傳 `IntPtr` 防截斷；Process Loopback 用 `IAgileObject`＋行程樹去重；`WorkerW` 用 `WS_EX_NOREDIRECTIONBITMAP`＋`SetParent` 防調整設定黑底，異常僅單獨重啟覆蓋層（§77）。
+78. **工作列時鐘＆分隔線（統一 TAP v7，預設關閉）** — 共用 `TaskbarTap.dll`（WRL/WinRT 分檔）；時鐘純本機＋重入還原；分隔線核驗 `.FMSEP8F3.`，退出保留、關閉總開關才取消釘選清檔（§78）。
 
 **UI / theme / settings**
 

@@ -1,3 +1,29 @@
+## v26.12.24
+
+### 新增
+
+ 1. **工作列時鐘自訂（Taskbar Clock Customization）**：
+    - 共用單一官方 Windows 11 XAML Diagnostics TAP v7（管道 `\\.\pipe\FluentMonitor.TaskbarTap.v7`），零 Windhawk、零 PDB 下載、零二進位 Hook；預設關閉（零常駐開銷），不啟動計時器亦不注入 TAP。
+    - 支援純本機日期／時間／星期／週數／多時區格式語法（`%time%`/`%timeN%`、`%date%`/`%dateN%`、`dateLocale`、`%weekday%`/`%weekday_num%`、`%weeknum%`/`%weeknum_iso%`、`%dayofyear%`、`%timezone%`、`%time_tzN%`/`%date_tzN%`/`%weekday_tzN%`、`%newline%`/`%n%`、`showSeconds` 與工具提示 `Append`/`Replace`），無任何對外網路請求。
+    - 支援上下兩行獨立樣式（隱藏、文字色彩、對齊、字型、大小、字重、斜體、寬度、字元間距、行高）與 `StackPanel` 最大寬度／行距；透過 `RegisterPropertyChangedCallback` 與重入防護穩定攔截系統刷新，關閉或管線斷線時即時完整還原。
+    - 新增 WinUI 3 設定分頁「工作列時鐘」，提供即時格式預覽與語法速查。
+ 2. **工作列圖示分隔線（Taskbar Icon Separators）**：
+    - 經由統一 TAP v7 在 `explorer.exe` 行程內呼叫 `IPinManagerInterop3` 自動釘選／取消釘選窄版分隔線捷徑（惰性 `systray.exe` 捷徑搭配含 `.FMSEP8F3.` 擁有權標記的 `PKEY_AppUserModel_ID`，刪除前嚴格核驗絕不誤刪其他釘選）。
+    - 支援 4 幀多尺寸 DIB `.ico` 自動生成或自訂 `.ico`、寬度、旋轉角度、亮度、不透明度（設定頁滑桿帶 350 ms 節流防閃爍）、直立工作列自動 90° 旋轉、置中對齊與隱藏 hover 背景／Tooltip。
+    - 新增 WinUI 3 設定分頁「圖示分隔線」，開啟時亦於右鍵選單提供快速「新增／移除最後一條」；工作列分隔線本體右鍵改顯示單一「移除分隔線」。正常退出保留已釘選順序，關閉總開關或移除全部時才自動取消釘選並清檔。
+ 3. **桌面音樂條手動重啟覆蓋層**：
+    - 「設定 → 桌面音樂條」新增「重啟音樂條覆蓋層」按鈕，跨螢幕／DPI 變更或畫面異常時可於 60 ms 內單獨重建覆蓋層視窗，不動主程式亦不中斷音訊擷取。
+
+### 修復
+
+ 1. **修復桌面音樂條調整設定時出現不透明純黑背景矩形**：嵌入 `WorkerW` 視窗改採 `WS_EX_NOREDIRECTIONBITMAP`（取代 `WS_EX_LAYERED` + `LWA_ALPHA=255`），徹底避免縮放時 USER/DWM 重配 GDI 重定向表面造成 DirectComposition 後方疊出黑底。
+ 2. **最佳化桌面音樂條霓虹發光顯存管理**：將離屏光暈資源預備與釋放移至 `BeginDraw()` 之前（`PrepareFrameResources`），關閉發光效果時即時釋放離屏位圖與高斯模糊特效。
+
+### 變更
+
+ 1. **統一 TAP v7 多檔建置與打包**：`tools/TaskbarTap/build.ps1` 改為 WRL/ABI（`TaskbarTap.cpp`）與純 C++/WinRT（`TapClock.cpp`、`TapSeparators.cpp`）分檔編譯；`tools/pack.ps1` 自動掃描 `tools/TaskbarTap` 全部 `.cpp`/`.h`/`.def` 時間戳決定重編。
+ 2. 完整補齊工作列時鐘與圖示分隔線之 `zh-TW`／`zh-CN`／`en` 三語本地化字串（各新增 131 行），並同步更新 `AGENTS.md` 與 `docs/`。
+
 ## v26.12.23
 
 ### 新增
