@@ -1,3 +1,15 @@
+## v26.12.22
+
+### 修復
+
+ 1. **修復全螢幕退出與開啟開始功能表後音樂／歌詞消失的問題**：移除具黏滯性的 `SHQueryUserNotificationState(QUNS_BUSY)` 隱藏判定，改以 `Shell_TrayWnd` 可見性與螢幕交集判斷工作列是否隱藏；並於 `MediaTaskbarWindow` 加入子視窗可見性與 Win11 兄弟視窗（`DesktopWindowContentBridge` 等）Z-order 自癒機制及歌詞父視窗不變量檢查，確保進出全螢幕或切換開始功能表後穩定恢復顯示。
+ 2. **修復 MusicBee 橋接外掛「正在播放」清單順序不同步（v1.2.1）**：改為優先透過 `NowPlayingList_GetListFileUrl` 讀取與 `NowPlayingList_GetCurrentIndex()` 完全一致的即時佇列順序，並於點擊清單跳播（`playIndex`）後立即推送最新狀態。
+
+### 變更
+
+ 1. 清理工作列歌詞條停用左鍵點開浮窗後殘留的無用懸停狀態程式碼，消除建置警告。
+ 2. `tools/pack.ps1` 打包發佈前自動建置原生 `FluentMonitor.TaskbarTap.dll`，確保 GitHub Release 壓縮包完整附帶「開始按鈕右側」原生讓位支援。
+
 ## v26.12.21
 
 ### 新增

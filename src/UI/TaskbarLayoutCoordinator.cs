@@ -733,7 +733,7 @@ namespace FluentMonitor
             return 0.2126 * Lin(r) + 0.7152 * Lin(g) + 0.0722 * Lin(b);
         }
 
-        /// <summary>偵測工作列是否因自動隱藏滑出螢幕，或系統正處於全螢幕獨佔／忙碌狀態。</summary>
+        /// <summary>偵測工作列是否隱藏或因自動隱藏滑出螢幕。嵌入工作列的子視窗由系統原生 Z-order 隨工作列於全螢幕時自動遮蔽，不依賴具黏滯性的 SHQueryUserNotificationState(QUNS_BUSY)。</summary>
         public static bool IsTaskbarHiddenOrFullscreen(IntPtr trayWnd)
         {
             if (trayWnd == IntPtr.Zero || !GetWindowRect(trayWnd, out MediaTaskbarWindow.RECT rc))
@@ -743,26 +743,20 @@ namespace FluentMonitor
 
         private static bool IsTaskbarHiddenOrFullscreen(IntPtr trayWnd, MediaTaskbarWindow.RECT trayRc)
         {
+            if (!IsWindowVisible(trayWnd))
+                return true;
+
             IntPtr mon = WindowInterop.MonitorFromWindow(trayWnd, WindowInterop.MONITOR_DEFAULTTONEAREST);
             var mi = new WindowInterop.MONITORINFO { cbSize = (uint)Marshal.SizeOf<WindowInterop.MONITORINFO>() };
             if (mon != IntPtr.Zero && WindowInterop.GetMonitorInfoW(mon, ref mi))
             {
                 int interTop = Math.Max(trayRc.Top, mi.rcMonitor.top);
                 int interBottom = Math.Min(trayRc.Bottom, mi.rcMonitor.bottom);
-                if (interBottom - interTop < 2)
+                int interLeft = Math.Max(trayRc.Left, mi.rcMonitor.left);
+                int interRight = Math.Min(trayRc.Right, mi.rcMonitor.right);
+                if (interBottom - interTop < 2 || interRight - interLeft < 2)
                     return true;
             }
-
-            try
-            {
-                if (SHQueryUserNotificationState(out int state) == 0)
-                {
-                    // QUNS_BUSY = 2, QUNS_RUNNING_D3D_FULL_SCREEN = 3
-                    if (state == 2 || state == 3)
-                        return true;
-                }
-            }
-            catch { }
 
             return false;
         }
@@ -871,7 +865,7 @@ namespace FluentMonitor
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindowW(string cls, string title);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
         [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out MediaTaskbarWindow.RECT rect);
+        [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
         [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
-        [DllImport("shell32.dll")] private static extern int SHQueryUserNotificationState(out int pquns);
     }
 }

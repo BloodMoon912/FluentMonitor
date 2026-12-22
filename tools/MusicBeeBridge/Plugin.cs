@@ -44,7 +44,7 @@ namespace MusicBeePlugin
             _about.Type = PluginType.General;
             _about.VersionMajor = 1;
             _about.VersionMinor = 2;
-            _about.Revision = 0;
+            _about.Revision = 1;
             _about.MinInterfaceVersion = MinInterfaceVersion;
             _about.MinApiRevision = MinApiRevision;
             _about.ReceiveNotifications = (ReceiveNotificationFlags.PlayerEvents | ReceiveNotificationFlags.TagEvents | ReceiveNotificationFlags.DownloadEvents);
@@ -237,9 +237,15 @@ namespace MusicBeePlugin
                     case "playIndex":
                         if (arg >= 0)
                         {
-                            string fileUrl = _mbApi.NowPlayingList_GetListFileUrl((int)arg);
+                            string fileUrl = _mbApi.NowPlayingList_GetListFileUrl != null
+                                ? _mbApi.NowPlayingList_GetListFileUrl((int)arg)
+                                : null;
                             if (!string.IsNullOrEmpty(fileUrl))
+                            {
                                 _mbApi.NowPlayingList_PlayNow(fileUrl);
+                                _lastQueueFingerprint = ComputeQueueFingerprint();
+                                PushState(includeCover: true, includeQueue: true, includeLyrics: true);
+                            }
                         }
                         break;
                 }
@@ -369,17 +375,31 @@ namespace MusicBeePlugin
                     int total = 0;
                     sb.Append(",\"queue\":[");
                     bool ok = false;
-                    try { ok = _mbApi.NowPlayingList_QueryFilesEx != null && _mbApi.NowPlayingList_QueryFilesEx("", out files) && files != null; } catch { ok = false; }
-                    if (!ok && _mbApi.NowPlayingList_GetListFileUrl != null)
+                    // 優先使用 NowPlayingList_GetListFileUrl(i) 依序讀取真正的即時「正在播放」清單順序
+                    // （與 NowPlayingList_GetCurrentIndex() 100% 一致；NowPlayingList_QueryFilesEx("") 在部分版本會回傳未依即時佇列排序的清單）
+                    if (_mbApi.NowPlayingList_GetListFileUrl != null)
                     {
-                        var list = new System.Collections.Generic.List<string>();
-                        for (int idx = 0; idx < 2000; idx++)
+                        try
                         {
-                            string u = _mbApi.NowPlayingList_GetListFileUrl(idx);
-                            if (string.IsNullOrEmpty(u)) break;
-                            list.Add(u);
+                            int maxScan = Math.Max(4000, queueIdx + MaxQueueWindow + 50);
+                            var list = new System.Collections.Generic.List<string>(256);
+                            for (int idx = 0; idx < maxScan; idx++)
+                            {
+                                string u = _mbApi.NowPlayingList_GetListFileUrl(idx);
+                                if (string.IsNullOrEmpty(u)) break;
+                                list.Add(u);
+                            }
+                            if (list.Count > 0)
+                            {
+                                files = list.ToArray();
+                                ok = true;
+                            }
                         }
-                        if (list.Count > 0) { files = list.ToArray(); ok = true; }
+                        catch { ok = false; }
+                    }
+                    if (!ok)
+                    {
+                        try { ok = _mbApi.NowPlayingList_QueryFilesEx != null && _mbApi.NowPlayingList_QueryFilesEx("", out files) && files != null; } catch { ok = false; }
                     }
 
                     if (ok && files != null)

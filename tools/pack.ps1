@@ -84,6 +84,15 @@ try {
 
     # 2. 发布（WASDK 运行时自带；.NET 运行时可选自带）
     if (-not $SkipPublish) {
+        # 先确保原生 Win11 XAML TAP (FluentMonitor.TaskbarTap.dll) 已建置，供 CopyTaskbarTapToPublish 納入發佈包
+        $tapBuild = Join-Path $repo 'tools\TaskbarTap\build.ps1'
+        $tapSrc = Join-Path $repo 'tools\TaskbarTap\TaskbarTap.cpp'
+        $tapDll = Join-Path $repo 'tools\TaskbarTap\bin\x64\FluentMonitor.TaskbarTap.dll'
+        if ((Test-Path -LiteralPath $tapBuild) -and ((-not (Test-Path -LiteralPath $tapDll)) -or ((Get-Item -LiteralPath $tapSrc).LastWriteTimeUtc -gt (Get-Item -LiteralPath $tapDll).LastWriteTimeUtc))) {
+            Write-Host "==> building FluentMonitor.TaskbarTap.dll"
+            & $tapBuild
+        }
+
         if (Test-Path -LiteralPath $payload) { Remove-Item -LiteralPath $payload -Recurse -Force }
 
         $args = @(

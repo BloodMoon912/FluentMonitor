@@ -69,6 +69,7 @@ namespace FluentMonitor
         private const uint SWP_NOACTIVATE = 0x0010;
         private const uint SWP_SHOWWINDOW = 0x0040;
         private const uint SWP_HIDEWINDOW = 0x0080;
+        private const uint GW_HWNDPREV = 3;
         private const uint TME_LEAVE = 0x00000002;
         private const int GWL_STYLE = -16;
         private const int GWLP_USERDATA = -21;
@@ -139,16 +140,8 @@ namespace FluentMonitor
         private long _controlsHideDelayUntilTicks;
         private bool _controlsHidePending;
 
-        // ---- 歌詞區互動、換句、淡出與跑馬燈狀態 ----
-        private bool _lyricsHovered;
-        private bool _lyricsPressed;
+        // ---- 歌詞區換句、淡出與跑馬燈狀態（純顯示，不提供懸停或點擊開啟浮窗） ----
         private bool _lyricsFadedByCollision;
-
-        private float _lyricsHoverAlpha;
-        private float _lyricsHoverFrom;
-        private float _lyricsHoverTarget;
-        private long _lyricsHoverStartTicks;
-        private int _lyricsHoverDurationMs;
 
         private float _lyricSlotAlpha;
         private float _lyricSlotFrom;
@@ -664,10 +657,7 @@ namespace FluentMonitor
             _controlsReveal = _controlsFrom = _controlsTarget = _controlsMode == MediaControlsDisplayMode.Always ? 1f : 0f;
             _controlsHidePending = false;
 
-            _lyricsHovered = false;
-            _lyricsPressed = false;
             _lyricsFadedByCollision = false;
-            _lyricsHoverAlpha = _lyricsHoverFrom = _lyricsHoverTarget = 0f;
             _lyricSlotAlpha = _lyricSlotFrom = _lyricSlotTarget = 0f;
             _activeLyricKey = "";
             _activeLyricText = "";
@@ -986,7 +976,8 @@ namespace FluentMonitor
         {
             if (_stopping || !_mediaEnabled
                 || _trayWnd == IntPtr.Zero || !IsWindow(_trayWnd)
-                || (_mediaSlot?.Hwnd != IntPtr.Zero && GetAncestor(_mediaSlot.Hwnd, 1) != _trayWnd))
+                || (_mediaSlot?.Hwnd != IntPtr.Zero && GetAncestor(_mediaSlot.Hwnd, 1) != _trayWnd)
+                || (_lyricsSlot?.Hwnd != IntPtr.Zero && GetAncestor(_lyricsSlot.Hwnd, 1) != _trayWnd))
             {
                 _needReconnect = true;
                 PostQuitMessage(0);
@@ -1083,7 +1074,6 @@ namespace FluentMonitor
             else
             {
                 // 歌詞區僅作純粹顯示用途，不提供懸停按鈕高亮與左鍵點開浮窗
-                _lyricsHovered = false;
             }
         }
 
@@ -1115,11 +1105,6 @@ namespace FluentMonitor
                 RenderSlot(_mediaSlot, force: true, now);
                 SyncAnimationTimer();
             }
-            else
-            {
-                _lyricsHovered = false;
-                _lyricsPressed = false;
-            }
         }
 
         private void OnSurfaceLeftDown(SurfaceSlot slot, float xDip, float yDip)
@@ -1134,11 +1119,6 @@ namespace FluentMonitor
                        : Contains(_rcNext, xDip, yDip) ? 2 : -1)
                     : -1;
                 RenderSlot(_mediaSlot, force: true, now);
-            }
-            else
-            {
-                // 歌詞區不允許點開浮窗
-                _lyricsPressed = false;
             }
         }
 
@@ -1161,11 +1141,6 @@ namespace FluentMonitor
                 if (GetWindowRect(slot.Hwnd, out RECT ownRc))
                     ToggleFlyoutRequested?.Invoke(ownRc, MediaFlyoutOpenMode.Compact);
             }
-            else
-            {
-                // 歌詞區禁止點開浮窗（歌詞已完整整合進媒體播放器浮窗）
-                _lyricsPressed = false;
-            }
         }
 
         private void ClearPressedState(SurfaceSlot slot)
@@ -1178,12 +1153,6 @@ namespace FluentMonitor
                 _pressedBtn = -1;
                 RenderSlot(_mediaSlot, force: true, now);
             }
-            else
-            {
-                if (!_lyricsPressed) return;
-                _lyricsPressed = false;
-                RenderSlot(_lyricsSlot, force: true, now);
-            }
         }
 
         private void StartMediaHoverTransition(float target, int ms, long now)
@@ -1193,15 +1162,6 @@ namespace FluentMonitor
             _mediaHoverStartTicks = now;
             _mediaHoverDurationMs = _animationsEnabled ? ms : 0;
             if (_mediaHoverDurationMs == 0) _mediaHoverAlpha = target;
-        }
-
-        private void StartLyricsHoverTransition(float target, int ms, long now)
-        {
-            _lyricsHoverFrom = _lyricsHoverAlpha;
-            _lyricsHoverTarget = target;
-            _lyricsHoverStartTicks = now;
-            _lyricsHoverDurationMs = _animationsEnabled ? ms : 0;
-            if (_lyricsHoverDurationMs == 0) _lyricsHoverAlpha = target;
         }
 
         private void StartControlsTransition(float target, int ms, long now)
@@ -1313,8 +1273,12 @@ namespace FluentMonitor
                 }
             }
 
-            if (initial || sizeChanged || posChanged || needResizeSwap)
+            bool hiddenBySystem = slot.WindowShown && !IsWindowVisible(slot.Hwnd);
+            bool buriedInZOrder = slot.WindowShown && !hiddenBySystem && IsBuriedBehindExplorerSibling(slot.Hwnd);
+
+            if (initial || sizeChanged || posChanged || needResizeSwap || hiddenBySystem || buriedInZOrder)
             {
+                bool wasShown = slot.WindowShown;
                 // 關鍵防閃爍：先完成 Render → Present → DComp.Commit，再呼叫 SetWindowPos
                 slot.LastRenderHash = 0;
                 slot.WindowShown = true;
@@ -1323,8 +1287,35 @@ namespace FluentMonitor
 
                 slot.LastPlaceLeft = place.LeftPx;
                 slot.LastPlaceTop = place.TopPx;
-                SetWindowPos(slot.Hwnd, IntPtr.Zero, place.LeftPx, place.TopPx, targetW, targetH, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                bool keepZOrder = wasShown && !initial && !hiddenBySystem && !buriedInZOrder;
+                uint flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | (keepZOrder ? SWP_NOZORDER : 0u);
+                SetWindowPos(slot.Hwnd, IntPtr.Zero, place.LeftPx, place.TopPx, targetW, targetH, flags);
             }
+        }
+
+        /// <summary>
+        /// 檢查是否有任何非本程式之可見工作列兄弟視窗（例如 Win11 的 DesktopWindowContentBridge、Start、ReBarWindow32）
+        /// 在全螢幕進出或開始功能表切換後被 Explorer 拉到本覆蓋層上方；忽略本程式自有的覆蓋層（FluentMonitor*）避免互搶 Z-order。
+        /// </summary>
+        private static bool IsBuriedBehindExplorerSibling(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            var sb = new System.Text.StringBuilder(64);
+            int guard = 0;
+            for (IntPtr prev = GetWindow(hwnd, GW_HWNDPREV); prev != IntPtr.Zero && guard < 32; prev = GetWindow(prev, GW_HWNDPREV), guard++)
+            {
+                if (!IsWindowVisible(prev)) continue;
+                sb.Clear();
+                int len = GetClassName(prev, sb, sb.Capacity);
+                if (len > 0)
+                {
+                    string cls = sb.ToString(0, len);
+                    if (cls.StartsWith("FluentMonitor", StringComparison.Ordinal))
+                        continue;
+                }
+                return true;
+            }
+            return false;
         }
 
         // ==================== 繪製調度與 0 FPS 計時器管理 ====================
@@ -1377,7 +1368,6 @@ namespace FluentMonitor
             int nextLineWakeMs = 0;
             if (_lyricsSlot?.WindowShown == true)
             {
-                if (IsTransitionActive(_lyricsHoverAlpha, _lyricsHoverTarget)) needAnim = true;
                 if (IsTransitionActive(_lyricSlotAlpha, _lyricSlotTarget)) needAnim = true;
                 if (_lineSwitching) needAnim = true;
 
@@ -2007,11 +1997,7 @@ namespace FluentMonitor
             float scale = s.Dpi / (float)USER_DEFAULT_SCREEN_DPI;
             HeightTier tier = ResolveHeightTier(s.TaskbarHeightDip);
 
-            // 1. Hover 底框過渡（83ms / 167ms linear）
-            if (AdvanceLinear(ref _lyricsHoverAlpha, _lyricsHoverFrom, _lyricsHoverTarget, _lyricsHoverStartTicks, _lyricsHoverDurationMs, now))
-                force = true;
-
-            // 2. 判定歌詞可見性（無歌詞／純音樂／碰撞暫隱／暫停超過 5 秒 → 250ms 淡出歌詞並切入待機顏文字）
+            // 1. 判定歌詞可見性（無歌詞／純音樂／碰撞暫隱／暫停超過 5 秒 → 250ms 淡出歌詞並切入待機顏文字）
             bool pausedToIdle = false;
             if (snap.HasMedia && !snap.IsPlaying)
             {
@@ -2142,8 +2128,6 @@ namespace FluentMonitor
 
             var hc = new HashCode();
             hc.Add(_activeLyricKey);
-            hc.Add(_lyricsPressed);
-            hc.Add((int)Math.Round(_lyricsHoverAlpha * 255f));
             hc.Add((int)Math.Round(_lyricSlotAlpha * 255f));
             hc.Add(_lineSwitching);
             hc.Add(kaomojiText);
@@ -2164,31 +2148,6 @@ namespace FluentMonitor
 
             if (_isClassicalTaskbar && s.BackdropBrush != null)
                 ctx.FillRectangle(new D2D_RECT_F { left = 0, top = 0, right = w, bottom = h }, s.BackdropBrush);
-
-            float frameTop = Math.Min(4f, Math.Max(0f, (h - 20f) / 2f));
-            float frameBottom = h - frameTop;
-            if (_lyricsHoverAlpha > 0.005f || _lyricsPressed)
-            {
-                if (_lyricsPressed)
-                {
-                    ctx.FillRoundedRectangle(new D2D1_ROUNDED_RECT
-                    {
-                        rect = new D2D_RECT_F { left = 0f, top = frameTop, right = w, bottom = frameBottom },
-                        radiusX = 4f,
-                        radiusY = 4f,
-                    }, s.SubtlePressedBrush);
-                }
-                else
-                {
-                    SetHoverAlphaBrush(s.AnimHoverBrush, _isLightTheme, _lyricsHoverAlpha);
-                    ctx.FillRoundedRectangle(new D2D1_ROUNDED_RECT
-                    {
-                        rect = new D2D_RECT_F { left = 0f, top = frameTop, right = w, bottom = frameBottom },
-                        radiusX = 4f,
-                        radiusY = 4f,
-                    }, s.AnimHoverBrush);
-                }
-            }
 
             // 左右 padding 8 DIP
             float slotLeft = 8f;
@@ -3146,6 +3105,9 @@ namespace FluentMonitor
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr CreateWindowEx(uint exStyle, string cls, string title, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);
         [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr hwnd);
         [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder lpClassName, int nMaxCount);
         [DllImport("user32.dll")] private static extern IntPtr SetParent(IntPtr child, IntPtr parent);
         [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindow(string cls, string title);
