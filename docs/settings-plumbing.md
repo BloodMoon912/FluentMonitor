@@ -418,6 +418,18 @@ count); 24 h stay in memory, older days are read back from `history\yyyy-MM-dd.c
 
 此外，LRCLIB 線上結果快取存放於安裝目錄下的 `cache/lyrics/*.json`（上限 300 檔，由 `UpdateApplier.ProtectedTopLevelNames` 保護，設定頁可一鍵清除）。
 
+## 22. 桌面音樂條（音訊視覺化）— `AudioVisualizer`（`audioVisualizer` 巢狀區塊，預設關閉）
+
+| 項目 | 說明 |
+|---|---|
+| Owner | `AudioVisualizerController`（`src/AudioViz/`），由 `App` 持有並於 `OnExit` 釋放 |
+| Storage | `settings.yaml` 的 `audioVisualizer:` 巢狀鍵（所有子欄位 nullable，僅寫入非預設值；預設 `enabled = false`） |
+| 零常駐原則 | 停用時不建立任何擷取執行緒、桌面視窗、D3D11/D2D1/DComp 或 WASAPI 裝置 |
+| 入口 | 右鍵選單群組 1 快捷開關（`menu.audioviz.show`）與 WinUI 3 設定頁獨立分頁「桌面音樂條」（`SettingsUi.AudioViz.cs`） |
+| 媒體連動 | `MediaBarEnabled=false` 但桌面音樂條開啟且使用 `AlbumArt`/`DynamicAlbum`/`FollowMediaPlayer` 時，`App.PushMediaBarSettings` 按需維持 `MediaController` 執行 |
+| 軟體篩選 | `filterMode`（`All`/`Whitelist`/`Blacklist`/`FollowMediaPlayer`）＋ `filterApps`（`.exe` 名稱清單）；Win11 優先透過 `ActivateAudioInterfaceAsync` + `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` 真・行程樹隔離擷取，不支援時自動降級為 `IAudioSessionManager2` 峰值門控 |
+| AGC 與風格 | `agcMode`（`Off`/`Gentle`/`Dynamic`/`Punchy`）＋ `agcTargetLevel`（50–95%）＋ `sensitivity` ＋ `eqPreset`；`shape`（13 種風格）、`colorMode`（9 種色彩）、`glowEnabled`/`glowIntensity`、`monitorId`（`TaskbarDisplayCatalog` 穩定 ID）、`background*`、`targetFps`、`pauseOnFullscreen`、`silentBehavior`（`FadeOut`/`IdleBars`） |
+
 ## Not in settings.yaml at all
 
 **开机自启动** — the scheduled task itself is the state (`src/StartupTask.cs`). Never add a

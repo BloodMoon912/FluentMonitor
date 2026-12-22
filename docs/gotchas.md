@@ -1767,6 +1767,16 @@ Win11 置中工作列在「開始按鈕右側」並無獨立 Win32 預留槽，�
 3. **1 px 中性圓角內邊框＋12 DIP 間距＋四方位動效**：維持 `SetBorderAndTitleBar(true, false)` 與 `DWMWA_BORDER_COLOR = NONE`（留住 DWM 8px 圓角與陰影、避免 Windows 強調色污染外框），由頂層 `FluentStyle.CreateFlyoutFrameOverlay()`（`IsHitTestVisible=false`、`CornerRadius=8`、`1px` 半透明中性線）補上開始選單高光外框；間距統一為 `12 DIP`，進出滑動依工作列四方位（下／上／左／右）自適應。
 4. **分區卡片＋44 DIP 微暗頁尾列＋釘選拖曳**：詳情頁（圖表／指標／高佔用程序）與媒體頁（歌詞／播放清單）以 `FluentStyle.CreateFlyoutSectionCard` 分區，行程列具圓角 hover 回饋；兩類浮窗底部共用 `44 DIP` 開始選單微暗頁尾列（`CreateFlyoutFooterBar`），釘選鈕與釘選關閉鈕移入頁尾列（詳情窗不再於頂部長出 32 DIP 標題帶、媒體封面右上角無遮擋），並由頁首／頁尾非互動空白區經 `DetailWindowHost.BeginDragMove()`（`WM_NCLBUTTONDOWN` + `HTCAPTION`）原生拖曳。
 
+## 77. 桌面音樂條（外部行程 `WorkerW` 嵌入＋Win11 Process Loopback 隔離陷阱）
+
+**適用**：`src/Interop/AudioVizInterop.cs`、`src/AudioViz/AudioCaptureEngine.cs`、`DesktopAudioVisualizerWindow.cs`、`AudioSpectrumAnalyzer.cs`。
+
+1. **避免 DirectN `IAudioClient.Initialize(ref tWAVEFORMATEX)` 截斷 `WAVEFORMATEXTENSIBLE`**：Windows 混音裝置 `GetMixFormat` 常回傳 40-byte `WAVEFORMATEXTENSIBLE`（`wFormatTag=0xFFFE`），DirectN 的 `ref tWAVEFORMATEX` 僅封送 18 bytes 會導致 `AUDCLNT_E_UNSUPPORTED_FORMAT`（`0x88890008`）。必須經 `AudioVizInterop.IAudioClientRaw` 直接傳遞 `IntPtr pFormat`；而 Process Loopback 虛擬裝置不實作 `GetMixFormat`，須由呼叫端傳入標準 48 kHz IEEE Float `RawWaveFormatEx`。
+2. **`ActivateAudioInterfaceAsync` 回呼必須實作 `IAgileObject` 與 24-byte x64 `PROPVARIANT(VT_BLOB)`**：C# 回呼類別未實作 `IAgileObject` 會導致跨 Apartment 卡死或失敗；`VT_BLOB` 的 `pBlobData` 在 x64 上位於 offset 16（`cbSize` 在 offset 8，中間 4 bytes 對齊填補）。啟動前須將同一行程樹的父子 PID 去重至頂層根 PID，否則 `INCLUDE_TARGET_PROCESS_TREE` 會重複擷取加倍音量；Win10 舊版回傳 `E_INVALIDARG`/`ERROR_NOT_SUPPORTED` 時自動降級為 `IAudioSessionManager2` + `IAudioMeterInformation` 門控。
+3. **外部行程嵌入 `WorkerW` 與 Wallpaper Engine 相容**：先檢查現存兄弟 `WorkerW` 或 Win11 24H2/26H2 的 `Progman` 子層（掛進 `Progman` 時用 `SetWindowPos(hwnd, defViewSibling, ...)` 壓在 `SHELLDLL_DefView` 之後確保位於桌面圖示後方），找不到時才送一次 `0x052C`；呈現採非阻塞 `Present(0, 0)`、桌布模糊截圖禁用 `CAPTUREBLT`、全螢幕暫停須連續 2 次 1s 命中防抖，避免 Wallpaper Engine 閃爍或誤判。
+4. **AGC 禁止乘以硬截斷高倍增益**：原版將 `rawEnergy / gainMax` 直接乘 5 倍後 `clamp(0,1)` 造成大聲滿條；升級為 2048 點 FFT（32 對數頻段）＋慢速全域響度基準與適度頻段平衡＋Soft-Knee `tanh` 壓縮保留 Headroom＋Spectral Flux 瞬態增強，使穩態音樂跳動在 65%–82%，僅重音鼓點衝頂。
+
+
 
 
 

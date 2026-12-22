@@ -31,6 +31,7 @@ namespace FluentMonitor
         private TaskbarOverlayManager _taskbars;
         private MediaController _media;
         private MediaTaskbarWindow _mediaBar;
+        private AudioVisualizerController _audioViz;
         private TaskbarSpacerClient _taskbarSpacer;
         private UI.SystemUi.MediaFlyoutHost _mediaFlyout;
         // 顯示器變更（拔副屏／DPI 變更）時重新檢查浮動卡片的位置是否還有意義（§7）。
@@ -276,6 +277,8 @@ namespace FluentMonitor
             _settings = null;
             try { _systemMenu?.Dispose(); } catch (Exception ex) { Logger.Warn("退出时释放右键菜单失败", ex); }
             _systemMenu = null;
+            try { _audioViz?.Dispose(); } catch (Exception ex) { Logger.Warn("退出时关闭桌面音乐条失败", ex); }
+            _audioViz = null;
             try { _mediaFlyout?.Dispose(); } catch (Exception ex) { Logger.Warn("退出时关闭媒体飞出卡片失败", ex); }
             _mediaFlyout = null;
             try { _mediaBar?.Dispose(); } catch (Exception ex) { Logger.Warn("退出时关闭媒体与歌词任务栏失败", ex); }
@@ -1314,6 +1317,8 @@ namespace FluentMonitor
                     on => OnMediaBarEnabledChanged(on)),
                 MenuEntry.Toggle(MenuGlyph.Lyrics, Loc.T("menu.media.show-lyrics"), lyricsOn,
                     on => OnMediaLyricsEnabledChanged(on)).WithEnabled(barEnabled),
+                MenuEntry.Toggle(MenuGlyph.AudioViz, Loc.T("menu.audioviz.show"), _config.AudioVisualizer?.Enabled == true,
+                    on => OnAudioVisualizerEnabledChanged(on)),
                 MenuEntry.Separator(),
 
                 // 群組 2：工作列模式與外觀快捷
@@ -1516,6 +1521,12 @@ namespace FluentMonitor
                 SubscribeMusicBeeConnection = handler => { if (_media != null) _media.MusicBeeConnectionChanged += handler; },
                 UnsubscribeMusicBeeConnection = handler => { if (_media != null) _media.MusicBeeConnectionChanged -= handler; },
                 InstallMusicBeePlugin = MusicBeePluginInstaller.InstallInteractive,
+                AudioViz = AudioVizConfig.FromSettings(_config.AudioVisualizer),
+                AudioVizChanged = OnAudioVisualizerChanged,
+                AudioVizReset = OnAudioVisualizerReset,
+                GetAudioEndpoints = () => _audioViz?.GetRenderDevices() ?? AudioCaptureEngine.EnumerateRenderDevices(),
+                GetAudioAppSessions = () => _audioViz?.GetAudioAppSessions() ?? AudioCaptureEngine.EnumerateAudioAppSessions(_config.AudioVisualizer?.AudioDeviceId),
+                GetRunningAudioCandidateApps = () => _audioViz?.GetRunningCandidateApps() ?? AudioCaptureEngine.EnumerateRunningCandidateApps(),
                 SnapshotProvider = () => _sampling.LatestSnapshot,
                 GetUpdateSnapshot = () => _updater?.Snapshot ?? UpdateSnapshot.Idle(),
                 CheckForUpdates = () => _updater?.CheckNow(),
@@ -1526,7 +1537,7 @@ namespace FluentMonitor
 
         private void ShowSettings() => ShowSettings(0);
 
-        private void ShowSettingsAbout() => ShowSettings(4);
+        private void ShowSettingsAbout() => ShowSettings(5);
 
         private void ShowSettings(int initialPage)
         {
@@ -1809,7 +1820,10 @@ namespace FluentMonitor
             _taskbarSpacer = new TaskbarSpacerClient(() =>
                 Dispatcher.BeginInvoke(new Action(RefreshAfterTaskbarSpaceApplied)));
 
+            _audioViz = new AudioVisualizerController(_media);
+
             PushMediaBarSettings();
+            PushAudioVisualizerSettings();
             ScheduleSpacerRefreshAfterMonitorResize();
         }
 
@@ -1864,17 +1878,52 @@ namespace FluentMonitor
             _taskbars?.SetPrimaryMediaHorizontalReserve(reserveLeftDip, reserveRightDip, monOffsetDip);
             _taskbarSpacer?.SetRightOfStartWidthDip(TaskbarLayoutCoordinator.ComputeRightOfStartSpacerDip(layoutCfg));
 
+            bool mediaNeededByAudioViz = AudioVizConfig.FromSettings(_config.AudioVisualizer).NeedsMediaController;
             if (!barEnabled)
             {
                 _mediaFlyout?.Hide();
                 _mediaBar?.UpdateSettings(false, false, controlsMode, bilingualEnabled, scrollMode, mediaScrollMode);
-                _media?.Stop();
+                if (mediaNeededByAudioViz) _media?.Start();
+                else _media?.Stop();
             }
             else
             {
                 _media?.Start();
                 _mediaBar?.UpdateSettings(true, lyricsEnabled, controlsMode, bilingualEnabled, scrollMode, mediaScrollMode);
             }
+        }
+
+        private void PushAudioVisualizerSettings()
+        {
+            var cfg = AudioVizConfig.FromSettings(_config.AudioVisualizer);
+            _audioViz?.ApplyConfig(cfg);
+        }
+
+        private void OnAudioVisualizerEnabledChanged(bool enabled)
+        {
+            var next = AudioVizConfig.FromSettings(_config.AudioVisualizer)
+                .With(s => s.Enabled = enabled ? true : (bool?)null);
+            OnAudioVisualizerChanged(next);
+            UI.SystemUi.SettingsUi.SyncAudioViz(next);
+            UI.SystemUi.SettingsUi.RefreshLive();
+        }
+
+        private void OnAudioVisualizerChanged(AudioVizConfig cfg)
+        {
+            cfg ??= new AudioVizConfig();
+            bool prevMediaNeed = AudioVizConfig.FromSettings(_config.AudioVisualizer).NeedsMediaController;
+            _config.AudioVisualizer = cfg.ToSettings();
+            ScheduleConfigSave();
+            if (prevMediaNeed != cfg.NeedsMediaController)
+                PushMediaBarSettings();
+            _audioViz?.ApplyConfig(cfg);
+        }
+
+        private void OnAudioVisualizerReset()
+        {
+            bool wasEnabled = _config.AudioVisualizer?.Enabled == true;
+            var reset = new AudioVizConfig().With(s => s.Enabled = wasEnabled ? true : (bool?)null);
+            OnAudioVisualizerChanged(reset);
         }
 
         private void OnMediaBarEnabledChanged(bool enabled)

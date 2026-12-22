@@ -68,7 +68,7 @@ namespace FluentMonitor.UI.SystemUi
     /// Every value is read from <see cref="SettingsModel"/> and written back through it, so the
     /// plumbing is unchanged from the WPF window this replaced.
     /// </summary>
-    internal static class SettingsUi
+    internal static partial class SettingsUi
     {
         // ---- the few reference numbers FluentStyle does not carry ---------------------------
         //
@@ -137,11 +137,11 @@ namespace FluentMonitor.UI.SystemUi
         /// (28249-28251).</summary>
         private static readonly Dictionary<string, bool> _expanderOpen = new Dictionary<string, bool>(StringComparer.Ordinal);
 
-        private static readonly string[] NavIcons = { "\uE713", "\uE790", "\uE9D9", "\uE8D6", "\uE946" };
+        private static readonly string[] NavIcons = { "\uE713", "\uE790", "\uE9D9", "\uE8D6", "\uE9E9", "\uE946" };
         private static readonly string[] NavLabels =
         {
             "settings.nav.general", "settings.nav.taskbar", "settings.nav.monitor",
-            "settings.nav.media", "settings.nav.about",
+            "settings.nav.media", "settings.nav.audioviz", "settings.nav.about",
         };
 
         internal static UIElement Build(SettingsModel model, int initialPage = 0)
@@ -745,6 +745,7 @@ namespace FluentMonitor.UI.SystemUi
                 1 => BuildTaskbarLayoutPage(_model),
                 2 => BuildMonitorPage(_model),
                 3 => BuildMediaPage(_model),
+                4 => BuildAudioVizPage(_model),
                 _ => BuildAboutPage(_model),
             };
             if (page != null) _pagePanel.Children.Add(page);

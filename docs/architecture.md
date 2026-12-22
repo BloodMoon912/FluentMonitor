@@ -203,6 +203,14 @@ src/
                    MusicBeePipeClient (Named Pipe incremental cache) · SmtcMediaProvider (multi-session) ·
                    LocalLyricsReader (.lrc / FLAC / MP3) · LyricsEngine (bilingual + disk cache + LRCLIB) ·
                    MusicBeePluginInstaller (one-click Plugins\ copy)
+  AudioViz/        AudioVisualizerController (zero-resident coordinator, off by default) · AudioVizModels ·
+                   AudioCaptureEngine (MTA WASAPI device loopback + Win11 Process Loopback multi-app tree
+                   isolation + Win10 Audio Session gate fallback) · AudioSpectrumAnalyzer (2048-pt FFT,
+                   32 log bands, dual-layer AGC + Soft-Knee headroom + Spectral Flux + waveform) ·
+                   AlbumColorExtractor (MusicBee/SMTC dominant+secondary palette) ·
+                   DesktopAudioVisualizerWindow (STA WorkerW desktop background overlay, D3D11/D2D1/DComp
+                   Present(0,0), Wallpaper Engine compatible) · AudioVizRenderer (13 styles, 9 color modes,
+                   optional D2D Gaussian neon glow)
   UI/
     TaskbarWindow.cs        one overlay + WndProc + per-HWND RenderState (no sampler ownership)
     TaskbarOverlayManager.cs selected-display entries, rebuild, settings broadcast, exit joins

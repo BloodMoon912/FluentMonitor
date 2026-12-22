@@ -38,6 +38,57 @@ namespace FluentMonitor
     }
 
     /// <summary>
+    /// 桌面音訊視覺化（音樂條）設定區塊（settings.yaml <c>audioVisualizer</c>）。
+    /// 所有欄位皆為可空，null 代表預設值；僅寫入非預設設定。
+    /// </summary>
+    public sealed class AudioVisualizerSettings
+    {
+        public bool? Enabled { get; set; }
+        public string MonitorId { get; set; }
+        public int? HorizontalPosition { get; set; }
+        public int? VerticalPosition { get; set; }
+
+        public string AudioDeviceId { get; set; }
+        public AudioVizFilterMode? FilterMode { get; set; }
+        public List<string> FilterApps { get; set; }
+
+        public AudioVizAgcMode? AgcMode { get; set; }
+        public int? AgcTargetLevel { get; set; }
+        public int? Sensitivity { get; set; }
+        public AudioVizEqPreset? EqPreset { get; set; }
+
+        public AudioVizShape? Shape { get; set; }
+        public AudioVizOrientation? Orientation { get; set; }
+        public AudioVizAnchor? VerticalAnchor { get; set; }
+        public int? BarCount { get; set; }
+        public int? BarWidth { get; set; }
+        public int? BarGap { get; set; }
+        public int? BarMaxSize { get; set; }
+        public int? BarIdleSize { get; set; }
+        public string BarCornerRadius { get; set; }
+
+        public AudioVizColorMode? ColorMode { get; set; }
+        public string Color { get; set; }
+        public string GradientColor1 { get; set; }
+        public string GradientColor2 { get; set; }
+        public bool? GlowEnabled { get; set; }
+        public int? GlowIntensity { get; set; }
+
+        public bool? BackgroundEnabled { get; set; }
+        public string BackgroundColor { get; set; }
+        public int? BackgroundPadding { get; set; }
+        public string BackgroundCornerRadius { get; set; }
+        public int? BackgroundBlur { get; set; }
+        public int? BackgroundBorderSize { get; set; }
+        public string BackgroundBorderColor { get; set; }
+
+        public int? TargetFps { get; set; }
+        public bool? PauseOnFullscreen { get; set; }
+        public AudioVizSilentBehavior? SilentBehavior { get; set; }
+        public int? PauseWhenSilentSeconds { get; set; }
+    }
+
+    /// <summary>
     /// Persistent settings store — <c>settings.yaml</c> in the exe's own directory (the
     /// run directory; resolved from <see cref="AppDomain.BaseDirectory"/> because the
     /// working directory is not stable across the runas self-relaunch). The single store
@@ -469,6 +520,9 @@ namespace FluentMonitor
 
         /// <summary>工作列是否以雙行精湊呈現雙語翻譯歌詞（settings.yaml <c>mediaLyricsBilingual</c>）：null = 開啟。</summary>
         public bool? MediaLyricsBilingual { get; set; }
+
+        /// <summary>桌面音訊視覺化（音樂條）設定（settings.yaml <c>audioVisualizer</c>）：null = 停用且全預設。</summary>
+        public AudioVisualizerSettings AudioVisualizer { get; set; }
 
         public static string FilePath { get; } =
             Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.yaml");

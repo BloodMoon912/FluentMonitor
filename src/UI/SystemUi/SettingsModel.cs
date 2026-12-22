@@ -166,6 +166,14 @@ namespace FluentMonitor.UI.SystemUi
         public Action<Action<bool>> UnsubscribeMusicBeeConnection;
         public Func<MusicBeePluginInstaller.InstallResult> InstallMusicBeePlugin;
 
+        // ---------- 桌面音樂條（音訊視覺化） ----------
+        public AudioVizConfig AudioViz;
+        public Action<AudioVizConfig> AudioVizChanged;
+        public Action AudioVizReset;
+        public Func<IReadOnlyList<AudioEndpointInfo>> GetAudioEndpoints;
+        public Func<IReadOnlyList<AudioAppSessionInfo>> GetAudioAppSessions;
+        public Func<IReadOnlyList<AudioAppSessionInfo>> GetRunningAudioCandidateApps;
+
         // ---------- 關於 ----------
         public Func<SystemSnapshot> SnapshotProvider;
         public Func<UpdateSnapshot> GetUpdateSnapshot;

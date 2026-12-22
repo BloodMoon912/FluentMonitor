@@ -166,7 +166,8 @@ statement is a comment at the code site named there. Companions:
 62. **`dotnet build` 会假成功** — 一律 `-t:Rebuild` 且先停 app，再核 dll mtime/内含字符串；runas 不继承环境变量；WinUI 全黑先杀 `dwm`（§62–63、§61）。
 71. **详情窗停泊復用、隐藏释材质；图示有上限**（§20、§71）。
 72. **低常駐設計** — 覆蓋層用 WARP D3D11（`DCompositionCreateDevice` `Marshal.Release`、`deviceContext` `Dispose`）；WPF `SoftwareOnly` 並由 `WpfThemeLoader` 按需載入 iNKORE；WinUI 3 按需啟動；`MicaSurface`/`AcrylicSurface.ThemeSource` 釋放必置 `null`（§72）。
-73. **应用内更新** — 临时 `HttpClient`（零常驻）查 GitHub Releases + 强制 `.zip.sha256`；`--apply-update` 在 `Logger.Init`/提权前接管，等旧 PID 退出后可回滚覆盖并保留 `settings.yaml`/`logs/`/`history/`（§73）。
+73. **应用内更新** — 临时 `HttpClient` 查 Releases + 强制 `.zip.sha256`；`--apply-update` 在 `Logger.Init`/提权前接管，保留 `settings.yaml`/`logs/`/`history/`（§73）。
+77. **桌面音樂條（預設關閉零常駐）** — `IAudioClientRaw` 傳 `IntPtr pFormat` 防 `WAVEFORMATEXTENSIBLE` 截斷；Process Loopback 回呼實作 `IAgileObject`＋行程樹去重；`WorkerW` 採 `Present(0,0)`＋2 次全螢幕防抖（§77）。
 
 **UI / theme / settings**
 
@@ -189,8 +190,8 @@ statement is a comment at the code site named there. Companions:
 35. **A lost D3D device is recoverable, never a crash** — only the raw `EndDraw`/`Present`/`ResizeBuffers` HRESULTs can tell (DirectN's helpers lose the code as E_FAIL): latch `RenderState.DeviceLost`, rebuild in place, release DComp with `Marshal.FinalReleaseComObject`.
 36. **悬浮模式始终单实例** — no `SetParent`; self-drawn rounded card, no material/frame; the drag moves the pair, the dodge separates it. Home uses independent validity (negative coords valid); ordinary clamp runs only when out-of-bounds is OFF.
 37. **A native crash is invisible to managed handlers** — `CrashTrace`'s VEH is the only record; don't add a WndProc handler for one. Crashless stalls → per-thread `CheckOverlayHealth`, trace slots and `SystemSampler.Timed`.
-38. **贴边隐藏 — home owns dock + clip, slide owns position** — ≤8 DIP (左/右/上); home point selects monitor; clip region to home work area, unclip while pressed; re-hide only when the cursor is outside the visible clip. Ordinary clamp depends on out-of-bounds; slides/held buttons suspend reposition; slides never write home.
-39. **全屏时隐藏 — probe owns VISIBILITY, never position** — per-tick, DWM extended-frame bounds (MAXIMIZED never counts); `SW_HIDE`/`SW_SHOWNOACTIVATE` only; tick, heartbeat and sampling keep running; held button defers hiding; dodge suppressed while hidden.
+38. **贴边隐藏 — home owns dock + clip, slide owns position** — ≤8 DIP (左/右/上); clip to home work area, unclip while pressed; slides never write home（§38）。
+39. **全屏时隐藏 — probe owns VISIBILITY, never position** — per-tick DWM extended-frame bounds (`SW_HIDE`/`SW_SHOWNOACTIVATE`); held button defers; dodge suppressed（§39）。
 40. **细节窗无亚克力** — 自绘圆角已废，走 §58 真 WinUI 窗。
 41. **停泊/退出竞态** — `_stopping` 时跳过，启动在 mutex 后清残留 sentinel（§41）。
 42. **经典任务栏(Win10)下覆盖层自画不透明底色** — `WS_CLIPCHILDREN` 残影只能遮盖（`CardBrush` alpha 恒 1）；底色每 tick 采样 `SampleTaskbarBackdropColor`；Win11 保持全透明（§42）。

@@ -1,3 +1,22 @@
+## v26.12.23
+
+### 新增
+
+ 1. **桌面音樂條（Desktop Audio Visualizer）**：
+    - 以獨立 STA 與高精準渲染節拍執行緒直接嵌入桌面 `WorkerW` 圖層（位於圖示後方，相容 Windows 10／Windows 11 24H2–26H2 與 Wallpaper Engine），採 D3D11 + Direct2D + DirectComposition `Present(0, 0)` 低延遲呈現、滑鼠穿透、全螢幕雙次防抖自動隱藏、Explorer 重啟自癒與 `DeviceLost` 原地重建。
+    - 預設關閉（零常駐開銷），可透過右鍵選單或「設定 → 桌面音樂條」一鍵開啟，背景面板預設**全透明**。
+ 2. **指定應用程式音效觸發**：
+    - 支援「全部音訊」、「白名單」、「黑名單」與「跟隨目前播放軟體」四種過濾模式。
+    - Windows 11 原生採用 `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`（多行程混音與單一黑名單 `EXCLUDE` 模式，含行程樹去重與 `IAgileObject` 非同步啟用回呼）；不支援之系統自動無縫回退 `IAudioSessionManager2` + `IAudioMeterInformation` 工作階段閘門。
+ 3. **13 種視覺風格與 9 種色彩模式**：
+    - 內建 13 種音樂條風格（經典長條、鏡像、對稱、點陣、波形、階梯、峰值帽、分段 LED、平滑面積、倒影、放射環、膠囊、示波器）。
+    - 內建 9 種色彩模式（含垂直漸層、彩虹，並直接串接 `MediaController` 專輯封面取色），支援選用之 Direct2D 高斯霓虹發光效果。
+ 4. **雙層自動增益（AGC）與無聲平滑淡出**：
+    - 採 2048 點 Radix-2 FFT（32 對數頻段、Hann 窗函數）、雜訊閘門、Soft-Knee `tanh` 壓縮與 Spectral Flux 瞬態鼓點增強；支援「關閉／柔和／動態／強勁」四檔 AGC 模式與目標高度調整，大音量不易爆頂、小音量亦能保持靈動。
+    - 支援無聲時平滑淡出（預設）或維持待機微幅長條。
+ 5. **專屬 WinUI 3 設定頁面與三語本地化**：
+    - 新增「設定 → 桌面音樂條」分頁，提供即時播放中音訊工作階段清單（含 Playing 標示與手動 `.exe` 加入）、WinUI 3 `ColorPicker` 與雙向 Hex 色碼輸入，並完整補齊 `zh-TW`／`zh-CN`／`en` 三語字串（各 122 鍵）。
+
 ## v26.12.22-FixUI
 
 ### 變更

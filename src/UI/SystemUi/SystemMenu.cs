@@ -27,6 +27,7 @@ namespace FluentMonitor.UI.SystemUi
         History,
         Media,
         Lyrics,
+        AudioViz,
         Update,
         Settings,
         Exit,
@@ -729,6 +730,7 @@ namespace FluentMonitor.UI.SystemUi
         {
             if (glyph == MenuGlyph.Media) return "\uE8D6";
             if (glyph == MenuGlyph.Lyrics) return "\uE8D2";
+            if (glyph == MenuGlyph.AudioViz) return "\uE9E9";
             if (glyph == MenuGlyph.IconLabels) return "\uE8A9";
             Symbol? symbol = SymbolOf(glyph);
             return symbol.HasValue ? char.ConvertFromUtf32((int)symbol.Value) : null;
