@@ -6,16 +6,16 @@
 顯示裝置與各行程的即時資料。
 
 <p align="center">
-  <img src="assets/header.png" alt="FluentMonitor 26.12.24">
+  <img src="assets/header.png" alt="FluentMonitor 26.12.25">
 </p>
 
-- **版本**：26.12.24
+- **版本**：26.12.25
 - **平台**：Windows 10 1809 以上 / Windows 11（x64）
 - **介面語言**：繁體中文、简体中文、English
 
 ## 下載
 
-免安裝版：下載 `FluentMonitor-26.12.24-x64.zip`，解壓到任意資料夾（例如 `D:\Apps\FluentMonitor`），
+免安裝版：下載 `FluentMonitor-26.12.25-x64.zip`，解壓到任意資料夾（例如 `D:\Apps\FluentMonitor`），
 執行 `FluentMonitor.exe`。
 
 - 壓縮檔約 21 MiB，解壓後約 22 MiB。
@@ -45,17 +45,17 @@
   </tr>
 </table>
 
-詳情窗共五頁，每頁包含趨勢圖與高佔用行程。詳情與媒體浮窗採 Windows 11 開始選單風格壓克力材質（`DesktopAcrylicKind.Base`）與分區卡片，設定視窗使用系統 Mica 材質，不使用捲軸。
+詳情窗共五頁，每頁包含趨勢圖與高佔用行程，且不使用捲軸。詳情與媒體浮窗採 Windows 11 開始選單風格壓克力材質（`DesktopAcrylicKind.Base`）與分區卡片（媒體浮窗展開歌詞／佇列抽屜時支援捲動），設定視窗則使用系統 Mica 材質。
 
 <p align="center">
   <img src="docs/images/menu.png" alt="右鍵選單" width="220">
 </p>
 
-右鍵選單：浮動模式、置頂顯示、貼邊隱藏、全螢幕時隱藏、精簡模式、媒體與歌詞、桌面音樂條、圖示分隔線、語言、字體大小、監控歷史、設定、檢查更新、結束。
+右鍵選單：浮動模式（開啟時顯示「浮動選項」子選單：置頂顯示、貼邊隱藏、全螢幕時隱藏）、精簡模式、圖示化精簡標籤、顯示媒體條、顯示歌詞條、桌面音樂條、圖示分隔線（啟用時顯示新增／移除項目）、監控歷史、設定、有可用更新（偵測到新版本時顯示）、結束。
 
 ## 使用
 
-- **左鍵點圖磚** → 開啟該項目的詳情窗（趨勢圖 + 高佔用行程）；點擊工作列媒體／歌詞區開啟獨立媒體浮窗。
+- **左鍵點圖磚** → 開啟該項目的詳情窗（趨勢圖 + 高佔用行程）；點擊工作列媒體區開啟獨立媒體浮窗。
 - **右鍵** → 選單。
 - **拖動覆蓋層** → 換位置；設定 → 外觀 可切換到懸浮模式。
 - **全域快捷鍵**：`Ctrl+Alt+Shift+S` 開啟設定、`Ctrl+Alt+Shift+F` 切換懸浮模式。
@@ -85,8 +85,8 @@
 - **自由擺放與原生讓位**：監控／媒體／歌詞支援 6 種區塊排序，並在 Windows 11 置中工作列透過官方 XAML Diagnostics TAP 支援「開始按鈕右側」原生讓位。
 
 ### 桌面音樂條（Desktop Audio Visualizer，預設關閉零常駐）
-- **桌面背景層嵌入**：以獨立 STA 透過 `WS_EX_NOREDIRECTIONBITMAP` + D3D11 + Direct2D + DirectComposition `Present(0, 0)` 嵌入 `WorkerW`（位於桌面圖示後方），完全滑鼠穿透、相容 Wallpaper Engine、全螢幕雙次防抖自動隱藏，並支援 60 ms 單獨重啟覆蓋層。
-- **指定應用程式音訊觸發**：支援「全部音訊」、「白名單」、「黑名單」與「跟隨目前播放軟體」四種過濾模式；Windows 11 原生採 `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` 行程樹真隔離擷取，舊版系統自動回退工作階段峰值門控。
+- **桌面背景層嵌入**：以獨立 STA 透過 `WS_EX_NOREDIRECTIONBITMAP` + D3D11 + Direct2D + DirectComposition `Present(0, 0)` 嵌入 `WorkerW`（位於桌面圖示後方），完全滑鼠穿透、相容 Wallpaper Engine、全螢幕雙次防抖自動隱藏，並支援 60 ms 單獨重啟覆蓋層、D3D11 WARP 優先渲染與待機釋放發光緩衝。
+- **指定應用程式音訊觸發**：支援「全部音訊」、「白名單」、「黑名單」與「跟隨目前播放軟體」四種過濾模式；Windows 11 原生採 `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` 行程樹真隔離擷取，舊版系統自動回退工作階段峰值門控；使用 MusicBee WASAPI Exclusive / ASIO 模式時，亦可透過外掛直接擷取 BASS PCM 音訊（並保留頻譜回退）。
 - **13 種視覺風格與 9 種色彩模式**：內建 13 種頻譜風格（經典長條、山脈、鏡像、波形、呼吸、點陣、峰值帽、分段 LED、平滑面積、倒影、放射環、膠囊、示波器）與 9 種色彩模式（含垂直漸層、彩虹光譜與專輯封面即時取色），支援選用 Direct2D 高斯霓虹發光。
 - **雙層自動增益（AGC）與無聲淡出**：2048 點 Radix-2 FFT（32 對數頻段）、Soft-Knee `tanh` 壓縮與 Spectral Flux 瞬態鼓點增強，提供「關閉／柔和／動態／強勁」四檔 AGC 與無聲平滑淡出／待機模式。
 
@@ -95,7 +95,7 @@
 - **工作列圖示分隔線**：透過 `explorer.exe` 內 `IPinManagerInterop3` 一鍵釘選窄版圖示分隔線；支援寬度、旋轉角度、亮度、不透明度與自訂 `.ico`、直立工作列自動 90° 旋轉、隱藏 hover 背景與 Tooltip，並以 `.FMSEP8F3.` 擁有權標記確保清理時絕不誤刪其他釘選。
 
 ### 其他
-- 深色 / 淺色主題、三種語言（繁體中文／简体中文／English）、四段字體大小、自訂取樣間隔、合併相同程式、結束行程、開機自動啟動，以及直連 GitHub Releases 的應用程式內自動更新（強制 `.zip.sha256` 校驗與保留設定檔）。
+- 深色 / 淺色主題、圖示化精簡標籤（以小圖示取代 CPU／RAM／GPU／磁碟文字標籤，縮減監控寬度約 35%）、三種語言（繁體中文／简体中文／English）、四段字體大小、自訂取樣間隔、合併相同程式、結束行程、開機自動啟動，以及直連 GitHub Releases 的應用程式內自動更新（強制 `.zip.sha256` 校驗與保留設定檔）。
 
 ## 系統需求與限制
 
@@ -129,8 +129,9 @@ src/
   Interop/               P/Invoke（視窗、DWM、SRUM、NVML、磁碟效能計數器、WASAPI）與崩潰追蹤
   UI/                    TaskbarOverlayManager / TaskbarWindow / MediaTaskbarWindow / TaskbarSpacerClient、
                          SystemUi/（WinUI 3 詳情窗、媒體浮窗、設定窗、MicaSurface / AcrylicSurface、右鍵選單）
+  Bench/                 記憶體量測基準工具
 lang/                    zh-CN.yaml、zh-TW.yaml、en.yaml（三檔 key 集合必須一致）
-docs/                    gotchas / architecture / fluent-style / settings-plumbing / scroll-stack / release
+docs/                    gotchas / architecture / fluent-style / settings-plumbing / scroll-stack / memory-measurement / release
 tools/                   pack.ps1、sign.ps1、TaskbarTap/（Win11 XAML TAP v7 C++ DLL）、
                          MusicBeeBridge/（MusicBee 外掛）、make-icon.py 等
 assets/                  logo 與 README 圖片
@@ -164,8 +165,8 @@ pwsh -File tools\pack.ps1
 
 ## 發版流程
 
-1. 改 `FluentMonitor.csproj` 的 `<Version>`（四段，例如 `26.12.24.0`）與
-   `<InformationalVersion>`（例如 `26.12.24`）。
+1. 改 `FluentMonitor.csproj` 的 `<Version>`（四段，例如 `26.12.25.0`）與
+   `<InformationalVersion>`（例如 `26.12.25`）。
 2. 在 `CHANGELOG.md` 最上方寫 `## v<InformationalVersion>` 段落。
 3. 推送 `v<InformationalVersion>` tag，由 GitHub Actions 自動打包並建立 Release。
 

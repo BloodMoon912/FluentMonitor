@@ -6,16 +6,16 @@ Real-time performance monitoring that stays in the Windows taskbar. The overlay 
 taskbar; clicking an item opens a detail window with device and per-process data.
 
 <p align="center">
-  <img src="assets/header.png" alt="FluentMonitor 26.12.24">
+  <img src="assets/header.png" alt="FluentMonitor 26.12.25">
 </p>
 
-- **Version**: 26.12.24
+- **Version**: 26.12.25
 - **Platform**: Windows 10 1809+ / Windows 11 (x64)
 - **Interface languages**: Traditional Chinese, Simplified Chinese, English
 
 ## Download
 
-Portable build: download `FluentMonitor-26.12.24-x64.zip`, extract it anywhere (say
+Portable build: download `FluentMonitor-26.12.25-x64.zip`, extract it anywhere (say
 `D:\Apps\FluentMonitor`) and run `FluentMonitor.exe`.
 
 - Archive about 21 MiB; extracted about 22 MiB.
@@ -46,22 +46,24 @@ The taskbar overlay shows CPU, GPU, memory, disk and network; clicking a column 
   </tr>
 </table>
 
-The detail window has five pages, each with a trend chart and the top processes. Detail and media
-flyouts use the Windows 11 Start Menu Desktop Acrylic backdrop (`DesktopAcrylicKind.Base`) with
-section cards, while the Settings window uses system Mica, all without scroll viewers.
+The detail window has five pages, each with a trend chart and the top processes, without scroll
+viewers. Detail and media flyouts use the Windows 11 Start Menu Desktop Acrylic backdrop
+(`DesktopAcrylicKind.Base`) with section cards (the media flyout supports scrolling when its synced
+lyrics or playlist drawer is expanded), while the Settings window uses system Mica.
 
 <p align="center">
   <img src="docs/images/menu.png" alt="Context menu" width="220">
 </p>
 
-Context menu: floating mode, always on top, auto-hide at the edge, hide in fullscreen, compact mode,
-media & lyrics, desktop audio visualizer, taskbar separators, language, font size, history, settings,
-check for updates, exit.
+Context menu: floating mode (reveals a "Floating options" submenu: always on top, auto-hide at the
+edge, hide in fullscreen), compact mode, icon labels, show media bar, show lyrics bar, desktop audio
+visualizer, taskbar separators (add/remove items shown when enabled), history, settings, update
+available (shown when a new release is detected), exit.
 
 ## Usage
 
 - **Left-click a tile** opens that item's detail window (trend chart plus top processes); clicking the
-  taskbar media or lyrics area opens the standalone Mini Player flyout.
+  taskbar media area opens the standalone Mini Player flyout.
 - **Right-click** opens the menu.
 - **Drag the overlay** to move it; Settings → Appearance switches to floating mode.
 - **Global hotkeys**: `Ctrl+Alt+Shift+S` opens settings, `Ctrl+Alt+Shift+F` toggles floating mode.
@@ -100,10 +102,12 @@ check for updates, exit.
 ### Desktop Audio Visualizer (Off by default, zero resident overhead)
 - **Desktop `WorkerW` overlay**: renders behind desktop icons via `WS_EX_NOREDIRECTIONBITMAP` + D3D11 +
   Direct2D + DirectComposition `Present(0, 0)`, fully click-through, Wallpaper Engine compatible, with
-  2-hit fullscreen debounce auto-hide and 60 ms standalone overlay restart.
+  2-hit fullscreen debounce auto-hide, 60 ms standalone overlay restart, D3D11 WARP-first rendering,
+  and idle glow-target release.
 - **Per-app audio filtering**: All, Whitelist, Blacklist, and Follow Media Player modes; uses native
-  Windows 11 `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` process-tree isolation with automatic session
-  meter gate fallback on older builds.
+  Windows 11 `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` process-tree isolation (with automatic session
+  meter gate fallback on older builds) and direct BASS PCM capture via the MusicBee plugin when using
+  WASAPI Exclusive / ASIO (with spectrum fallback).
 - **13 visual styles & 9 color modes**: includes classic bars, mountain, mirror, wave, breathe, dots,
   peak caps, segmented LED, smooth area, reflection, radial ring, capsule, and oscilloscope; supports
   vertical gradients, rainbow, live album-art color extraction, and optional Direct2D Gaussian neon glow.
@@ -122,7 +126,8 @@ check for updates, exit.
   other user pins are never touched.
 
 ### Other
-- Dark / light theme, three languages (Traditional Chinese, Simplified Chinese, English), four font
+- Dark / light theme, icon labels (replacing CPU/RAM/GPU/Disk text labels with compact icons to trim
+  monitor width by ~35%), three languages (Traditional Chinese, Simplified Chinese, English), four font
   sizes, custom sampling interval, merge identical programs, end process, start with Windows, and
   in-app auto-updates via GitHub Releases with mandatory `.zip.sha256` verification.
 
@@ -159,8 +164,9 @@ src/
   Interop/               P/Invoke (windows, DWM, SRUM, NVML, disk perf counters, WASAPI) and crash tracing
   UI/                    TaskbarOverlayManager / TaskbarWindow / MediaTaskbarWindow / TaskbarSpacerClient,
                          SystemUi/ (WinUI 3 detail/media/settings windows, Mica/AcrylicSurface, context menu)
+  Bench/                 memory benchmark tooling
 lang/                    zh-CN.yaml, zh-TW.yaml, en.yaml (all three must share one key set)
-docs/                    gotchas / architecture / fluent-style / settings-plumbing / scroll-stack / release
+docs/                    gotchas / architecture / fluent-style / settings-plumbing / scroll-stack / memory-measurement / release
 tools/                   pack.ps1, sign.ps1, TaskbarTap/ (Win11 XAML TAP v7 C++ DLL),
                          MusicBeeBridge/ (MusicBee plugin), make-icon.py, etc.
 assets/                  logo and README images
@@ -197,7 +203,7 @@ build, and outputs `dist/FluentMonitor-<version>-x64.zip` along with its `.sha25
 
 ## Release process
 
-1. Bump `<Version>` (four parts, e.g. `26.12.24.0`) and `<InformationalVersion>` (e.g. `26.12.24`) in
+1. Bump `<Version>` (four parts, e.g. `26.12.25.0`) and `<InformationalVersion>` (e.g. `26.12.25`) in
    `FluentMonitor.csproj`.
 2. Add a `## v<InformationalVersion>` section at the top of `CHANGELOG.md`.
 3. Push tag `v<InformationalVersion>`; GitHub Actions packages and publishes the Release automatically.
