@@ -232,7 +232,7 @@ namespace FluentMonitor
                                     Guid iid = IidIAudioClient;
                                     if (Marshal.QueryInterface(unk, ref iid, out IntPtr ppv) == 0 && ppv != IntPtr.Zero)
                                     {
-                                        try { AudioClient = (IAudioClientRaw)Marshal.GetObjectForIUnknown(ppv); }
+                                        try { AudioClient = (IAudioClientRaw)Marshal.GetUniqueObjectForIUnknown(ppv); }
                                         finally { Marshal.Release(ppv); }
                                     }
                                 }
@@ -369,7 +369,7 @@ namespace FluentMonitor
             IPropertyStoreRaw store = null;
             try
             {
-                store = (IPropertyStoreRaw)Marshal.GetObjectForIUnknown(storePtr);
+                store = (IPropertyStoreRaw)Marshal.GetUniqueObjectForIUnknown(storePtr);
                 var key = PkeyDeviceFriendlyName;
                 if (store.GetValue(ref key, out RawPropVariant pv) >= 0)
                 {
@@ -412,7 +412,9 @@ namespace FluentMonitor
                 {
                     try
                     {
-                        client = (IAudioClientRaw)Marshal.GetObjectForIUnknown(ppv);
+                        // 必須使用 GetUniqueObjectForIUnknown 建立獨立 RCW，否則會與 obj 共用同一個 RCW，
+                        // 導致 finally 釋放 obj 時把回傳的 client 一起提早釋放（COM 雙重釋放 → coreclr 0x80131506）。
+                        client = (IAudioClientRaw)Marshal.GetUniqueObjectForIUnknown(ppv);
                         return client != null;
                     }
                     finally { Marshal.Release(ppv); }
@@ -457,10 +459,16 @@ namespace FluentMonitor
                     {
                         try
                         {
-                            var m = (IAudioMeterInformation)Marshal.GetObjectForIUnknown(ppv);
-                            float peak = m.GetPeakValue(out float p) >= 0 ? p : 0f;
-                            if (Marshal.IsComObject(m)) Marshal.ReleaseComObject(m);
-                            return peak;
+                            // 必須使用 GetUniqueObjectForIUnknown，避免 ReleaseComObject(m) 扣減呼叫端 session 的 RCW 計數
+                            var m = (IAudioMeterInformation)Marshal.GetUniqueObjectForIUnknown(ppv);
+                            try
+                            {
+                                return m.GetPeakValue(out float p) >= 0 ? p : 0f;
+                            }
+                            finally
+                            {
+                                if (Marshal.IsComObject(m)) Marshal.ReleaseComObject(m);
+                            }
                         }
                         finally { Marshal.Release(ppv); }
                     }

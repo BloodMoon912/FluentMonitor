@@ -32,10 +32,14 @@ namespace FluentMonitor.UI.SystemUi
     internal sealed class DetailWindowHost : IDisposable
     {
         private const int DismissPollMs = 80;
-        private const double OpenAnimMs = 230.0;
-        private const double OpenFadeMs = 110.0;
-        private const double CloseAnimMs = 155.0;
-        private const double SlideDip = 36.0;
+        private const double OpenAnimMs = 200.0;
+        private const double OpenFadeMs = 95.0;
+        private const double CloseAnimMs = 135.0;
+        private const double SlideDip = 20.0;
+        private const int DWMWA_TRANSITIONS_FORCEDISABLED = 3;
+        private const int GWL_EXSTYLE = -20;
+        private const long WS_EX_TOOLWINDOW = 0x00000080L;
+        private const long WS_EX_APPWINDOW = 0x00040000L;
 
         private enum AnimMode { None, Opening, Closing }
 
@@ -123,6 +127,7 @@ namespace FluentMonitor.UI.SystemUi
             AttachMaterial();
 
             _hwnd = Win32Interop.GetWindowFromWindowId(_window.AppWindow.Id);
+            ApplyFlyoutShellFlags();
             DwmMaterial.ApplyMaterialFrame(_hwnd, FluentStyle.IsLight);
 
             _window.Closed += OnWindowClosed;
@@ -397,9 +402,43 @@ namespace FluentMonitor.UI.SystemUi
             }
         }
 
+        /// <summary>Hides the flyout from the taskbar / Alt+Tab and disables OS window open/close transitions.</summary>
+        private void ApplyFlyoutShellFlags()
+        {
+            try
+            {
+                if (_window?.AppWindow != null)
+                {
+                    _window.AppWindow.IsShownInSwitchers = false;
+                }
+            }
+            catch { }
+
+            if (_hwnd == IntPtr.Zero) return;
+
+            try
+            {
+                long exStyle = WindowInterop.GetWindowLongPtr(_hwnd, GWL_EXSTYLE).ToInt64();
+                long next = (exStyle | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW;
+                if (next != exStyle)
+                {
+                    WindowInterop.SetWindowLongPtr(_hwnd, GWL_EXSTYLE, new IntPtr(next));
+                }
+            }
+            catch { }
+
+            try
+            {
+                int disable = 1;
+                DwmSetWindowAttribute(_hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, ref disable, sizeof(int));
+            }
+            catch { }
+        }
+
         /// <summary>Keeps the frame, drops the caption buttons, once, after the first composite.</summary>
         private void ApplyBorderless()
         {
+            ApplyFlyoutShellFlags();
             if (_borderless)
             {
                 return;
@@ -627,7 +666,7 @@ namespace FluentMonitor.UI.SystemUi
 
             if (_animTimer == null)
             {
-                _animTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(12) };
+                _animTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(8) };
                 _animTimer.Tick += OnAnimTick;
             }
             _animTimer.Start();
@@ -658,7 +697,7 @@ namespace FluentMonitor.UI.SystemUi
             if (_animMode == AnimMode.Opening)
             {
                 double t = Math.Clamp(elapsedMs / OpenAnimMs, 0.0, 1.0);
-                double ease = 1.0 - Math.Pow(1.0 - t, 4.0); // Strong ease-out（開始選單平滑滑入感）
+                double ease = 1.0 - Math.Pow(1.0 - t, 5.0); // Quintic ease-out（貼近 Win11 開始選單滑出減速感）
                 int curLeft = (int)Math.Round(_animStartFrameLeft + (_animTargetFrameLeft - _animStartFrameLeft) * ease);
                 int curTop = (int)Math.Round(_animStartFrameTop + (_animTargetFrameTop - _animStartFrameTop) * ease);
                 MoveFrameFast(curLeft, curTop);
@@ -776,6 +815,9 @@ namespace FluentMonitor.UI.SystemUi
             }
         }
 
+
+        [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
         /// <summary>Best-effort foreground hand-off for an elevated process: plain
         /// SetForegroundWindow is refused, so the calling thread temporarily attaches to the

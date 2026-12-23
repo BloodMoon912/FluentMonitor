@@ -33,6 +33,7 @@ namespace FluentMonitor
         private string _hdCoverTrackKey = "";
         private byte[] _hdCoverBytes;
         private string _hdCoverResolvedForKey = "";
+        private bool _flyoutVisible;
         private bool _started;
 
         public MediaSnapshot LatestSnapshot => _currentSnap;
@@ -45,6 +46,32 @@ namespace FluentMonitor
         public event Action<LyricsState> LyricsChanged;
         public event Action<int> LyricsOffsetAdjustedFromUi;
         public event Action<bool> MusicBeeConnectionChanged;
+        public event Action<float[], int, uint> MusicBeeSpectrumReceived;
+        public event Action<float[], int, uint> MusicBeePcmReceived;
+
+        public void SetMusicBeeSpectrumStreaming(bool enabled) => _musicBee.SetSpectrumStreaming(enabled);
+
+        /// <summary>僅於媒體浮窗開啟時按需載入最高解析度本機封面；關閉後立即釋放 LOH 緩衝避免常駐佔用記憶體。</summary>
+        public void SetFlyoutVisible(bool visible)
+        {
+            bool triggerResolve = false;
+            lock (_sync)
+            {
+                if (_flyoutVisible == visible) return;
+                _flyoutVisible = visible;
+                if (!visible)
+                {
+                    _hdCoverBytes = null;
+                    _hdCoverTrackKey = "";
+                    _hdCoverResolvedForKey = "";
+                }
+                else
+                {
+                    triggerResolve = true;
+                }
+            }
+            if (triggerResolve) RecomputeActiveSnapshot();
+        }
 
         public MediaController()
         {
@@ -58,6 +85,8 @@ namespace FluentMonitor
                 lock (_sync) _musicBeeSnap = snap ?? MediaSnapshot.Empty;
                 RecomputeActiveSnapshot();
             };
+            _musicBee.SpectrumReceived += (bins, count, sr) => MusicBeeSpectrumReceived?.Invoke(bins, count, sr);
+            _musicBee.PcmReceived += (samples, count, sr) => MusicBeePcmReceived?.Invoke(samples, count, sr);
             _musicBee.Disconnected += () =>
             {
                 lock (_sync) _musicBeeSnap = MediaSnapshot.Empty;
@@ -286,19 +315,27 @@ namespace FluentMonitor
             bool needHdCoverResolve = false;
             lock (_sync)
             {
-                if (!string.IsNullOrEmpty(trackKeyForCover)
-                    && string.Equals(_hdCoverTrackKey, trackKeyForCover, StringComparison.Ordinal)
-                    && _hdCoverBytes != null && _hdCoverBytes.Length > 0)
+                // 切歌或無媒體時立即釋放上一首的高清封面緩衝，避免多 MB 位元組陣列滯留 LOH
+                if (!string.Equals(_hdCoverTrackKey, trackKeyForCover, StringComparison.Ordinal))
                 {
-                    effectiveCover = _hdCoverBytes;
-                    effectiveCoverKey = effectiveCoverKey + "|hd";
+                    _hdCoverBytes = null;
+                    _hdCoverTrackKey = "";
                 }
-                else if (!string.IsNullOrEmpty(trackKeyForCover)
-                         && (!string.IsNullOrEmpty(chosenBase.FilePath) || !string.IsNullOrEmpty(chosenBase.ArtworkPath))
-                         && !string.Equals(_hdCoverResolvedForKey, trackKeyForCover, StringComparison.Ordinal))
+
+                if (_flyoutVisible && !string.IsNullOrEmpty(trackKeyForCover))
                 {
-                    _hdCoverResolvedForKey = trackKeyForCover;
-                    needHdCoverResolve = true;
+                    if (string.Equals(_hdCoverTrackKey, trackKeyForCover, StringComparison.Ordinal)
+                        && _hdCoverBytes != null && _hdCoverBytes.Length > 0)
+                    {
+                        effectiveCover = _hdCoverBytes;
+                        effectiveCoverKey = effectiveCoverKey + "|hd";
+                    }
+                    else if ((!string.IsNullOrEmpty(chosenBase.FilePath) || !string.IsNullOrEmpty(chosenBase.ArtworkPath))
+                             && !string.Equals(_hdCoverResolvedForKey, trackKeyForCover, StringComparison.Ordinal))
+                    {
+                        _hdCoverResolvedForKey = trackKeyForCover;
+                        needHdCoverResolve = true;
+                    }
                 }
             }
 

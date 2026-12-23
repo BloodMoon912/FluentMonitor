@@ -21,10 +21,14 @@ namespace FluentMonitor
     internal sealed class AudioCaptureEngine : IDisposable
     {
         private const int MaxProcessStreams = 8;
-        private const int ReconcileIntervalMs = 1000;
+        private const int ReconcileIntervalMs = 3000;
+        private const int ReconcileEmptyIntervalMs = 1000;
+        private const long ExternalFftStaleMs = 260;
+        private const long WasapiGraceMs = 220;
 
         private readonly AudioSpectrumAnalyzer _analyzer;
         private readonly object _stateLock = new object();
+        private readonly object _extFftLock = new object();
 
         private Thread _thread;
         private volatile bool _running;
@@ -34,6 +38,24 @@ namespace FluentMonitor
 
         private AudioVizConfig _config = new AudioVizConfig();
         private volatile string _followedMediaApp = "";
+
+        // MusicBee 獨佔模式（WASAPI Exclusive / ASIO）即時 FFT 後備緩衝
+        private float[] _extFftBuf = new float[1024];
+        private float[] _extFftWork = new float[1024];
+        private int _extFftCount;
+        private uint _extFftSampleRate = 44100;
+        private long _extFftReceivedMs;
+        private long _extFftSeq;
+        private long _extFftConsumedSeq;
+
+        // 來自 MusicBee BASS 混音器的直接 32-bit 浮點 PCM FIFO 緩衝（與非獨佔 WASAPI Loopback 走完全相同管線）
+        private readonly object _extPcmLock = new object();
+        private float[] _extPcmQueue = new float[16384];
+        private float[] _extPcmWork = new float[16384];
+        private int _extPcmCount;
+        private uint _extPcmSampleRate = 44100;
+        private long _extPcmReceivedMs;
+        private int _extPcmConsumeLogged;
 
         public AudioSpectrumAnalyzer Analyzer => _analyzer;
 
@@ -62,6 +84,58 @@ namespace FluentMonitor
             {
                 _followedMediaApp = norm;
                 _configChanged = true;
+                Logger.Info($"AudioCaptureEngine 跟隨目標變更：{(string.IsNullOrEmpty(norm) ? "(無)" : norm)}");
+            }
+        }
+
+        /// <summary>接收來自 MusicBee 橋接外掛的直接 BASS 單聲道浮點 PCM 取樣（WASAPI 獨佔／ASIO 優先路徑）。</summary>
+        public void PushExternalMusicBeePcm(float[] samples, int count, uint sampleRate)
+        {
+            if (!_running || samples == null || count <= 0) return;
+            uint sr = sampleRate >= 8000 ? sampleRate : 44100;
+            lock (_extPcmLock)
+            {
+                if (sr != _extPcmSampleRate)
+                {
+                    _extPcmCount = 0;
+                    _extPcmSampleRate = sr;
+                }
+                // 避免極端堆積造成延遲：最多保留 16384 取樣（約 0.37 秒）
+                const int maxQueue = 16384;
+                if (count >= maxQueue)
+                {
+                    Array.Copy(samples, count - maxQueue, _extPcmQueue, 0, maxQueue);
+                    _extPcmCount = maxQueue;
+                }
+                else
+                {
+                    int overflow = (_extPcmCount + count) - maxQueue;
+                    if (overflow > 0)
+                    {
+                        int keep = _extPcmCount - overflow;
+                        if (keep > 0) Array.Copy(_extPcmQueue, overflow, _extPcmQueue, 0, keep);
+                        _extPcmCount = Math.Max(0, keep);
+                    }
+                    Array.Copy(samples, 0, _extPcmQueue, _extPcmCount, count);
+                    _extPcmCount += count;
+                }
+                _extPcmReceivedMs = Environment.TickCount64;
+            }
+        }
+
+        /// <summary>接收來自 MusicBee 橋接外掛的即時 FFT 幅度譜（備援路徑）。</summary>
+        public void PushExternalMusicBeeSpectrum(float[] magnitudes, int count, uint sampleRate)
+        {
+            if (!_running || magnitudes == null || count < 32) return;
+            lock (_extFftLock)
+            {
+                if (count > _extFftBuf.Length)
+                    _extFftBuf = new float[Math.Max(count, _extFftBuf.Length * 2)];
+                Array.Copy(magnitudes, 0, _extFftBuf, 0, count);
+                _extFftCount = count;
+                _extFftSampleRate = sampleRate >= 8000 ? sampleRate : 44100;
+                _extFftReceivedMs = Environment.TickCount64;
+                _extFftSeq++;
             }
         }
 
@@ -87,6 +161,20 @@ namespace FluentMonitor
             {
                 t.Join(2000);
             }
+            lock (_extFftLock)
+            {
+                _extFftCount = 0;
+                _extFftReceivedMs = 0;
+                _extFftSeq = 0;
+                _extFftConsumedSeq = 0;
+            }
+            lock (_extPcmLock)
+            {
+                _extPcmCount = 0;
+                _extPcmReceivedMs = 0;
+            }
+            Interlocked.Exchange(ref _extFftConsumeLogged, 0);
+            Interlocked.Exchange(ref _extPcmConsumeLogged, 0);
             _analyzer.Reset();
         }
 
@@ -348,6 +436,7 @@ namespace FluentMonitor
             bool usingSessionGateFallback = false;
             long lastReconcileMs = 0;
             long lastSampleTickMs = Environment.TickCount64;
+            long lastWasapiAudibleMs = 0;
             float[] mixBuf = new float[8192];
             float[] streamTmp = new float[8192];
 
@@ -373,8 +462,9 @@ namespace FluentMonitor
 
                     long nowMs = Environment.TickCount64;
                     bool forceReconcile = _deviceChanged || _configChanged;
+                    int reconcileGap = streams.Count == 0 ? ReconcileEmptyIntervalMs : ReconcileIntervalMs;
                     bool needPeriodicReconcile = cfg.FilterMode != AudioVizFilterMode.All
-                        && (nowMs - lastReconcileMs >= ReconcileIntervalMs);
+                        && (nowMs - lastReconcileMs >= reconcileGap);
 
                     // 檢查是否有任何串流回報失效
                     for (int i = 0; i < streams.Count; i++)
@@ -382,7 +472,7 @@ namespace FluentMonitor
                         if (streams[i].Invalidated) { forceReconcile = true; break; }
                     }
 
-                    if (forceReconcile || needPeriodicReconcile || (cfg.FilterMode == AudioVizFilterMode.All && streams.Count == 0 && nowMs - lastReconcileMs >= 1000))
+                    if (forceReconcile || needPeriodicReconcile || (cfg.FilterMode == AudioVizFilterMode.All && streams.Count == 0 && nowMs - lastReconcileMs >= ReconcileEmptyIntervalMs))
                     {
                         _deviceChanged = false;
                         _configChanged = false;
@@ -397,8 +487,9 @@ namespace FluentMonitor
                     {
                         float dt = Math.Clamp((nowMs - lastSampleTickMs) / 1000f, 0.005f, 0.1f);
                         lastSampleTickMs = nowMs;
-                        _analyzer.DecayOnSilence(dt);
-                        Thread.Sleep(16);
+                        if (!TryConsumeExternalMusicBeeFft(cfg, nowMs, dt))
+                            _analyzer.DecayOnSilence(dt);
+                        Thread.Sleep(12);
                         continue;
                     }
 
@@ -439,7 +530,18 @@ namespace FluentMonitor
                     float dtSec = Math.Clamp((afterMs - lastSampleTickMs) / 1000f, 0.004f, 0.1f);
                     lastSampleTickMs = afterMs;
 
+                    bool wasapiAudible = false;
                     if (maxFramesRead > 0 && gateOpen)
+                    {
+                        for (int i = 0; i < maxFramesRead; i += 4)
+                        {
+                            if (MathF.Abs(mixBuf[i]) > 0.00045f) { wasapiAudible = true; break; }
+                        }
+                        if (wasapiAudible) lastWasapiAudibleMs = afterMs;
+                    }
+
+                    bool wasapiActive = wasapiAudible || (lastWasapiAudibleMs > 0 && (afterMs - lastWasapiAudibleMs) < WasapiGraceMs);
+                    if (maxFramesRead > 0 && gateOpen && wasapiActive)
                     {
                         // 多串流混音防過載微縮放
                         if (streams.Count > 1)
@@ -449,7 +551,7 @@ namespace FluentMonitor
                         }
                         _analyzer.PushMonoSamples(mixBuf, maxFramesRead);
                     }
-                    else
+                    else if (!TryConsumeExternalMusicBeeFft(cfg, afterMs, dtSec))
                     {
                         _analyzer.DecayOnSilence(dtSec);
                     }
@@ -470,6 +572,85 @@ namespace FluentMonitor
                 }
                 ReleaseCom(enumerator);
             }
+        }
+
+        private bool IsMusicBeeAllowedByFilter(AudioVizConfig cfg)
+        {
+            if (cfg == null) return false;
+            switch (cfg.FilterMode)
+            {
+                case AudioVizFilterMode.All:
+                    return true;
+                case AudioVizFilterMode.FollowMediaPlayer:
+                    return string.Equals(_followedMediaApp, "musicbee.exe", StringComparison.OrdinalIgnoreCase);
+                case AudioVizFilterMode.Whitelist:
+                    return cfg.BuildFilterAppSet().Contains("musicbee.exe");
+                case AudioVizFilterMode.Blacklist:
+                    return !cfg.BuildFilterAppSet().Contains("musicbee.exe");
+                default:
+                    return false;
+            }
+        }
+
+        private int _extFftConsumeLogged;
+
+        private bool TryConsumeExternalMusicBeeFft(AudioVizConfig cfg, long nowMs, float dtSec)
+        {
+            if (!IsMusicBeeAllowedByFilter(cfg)) return false;
+
+            // 優先路徑：消費 MusicBee BASS 混音器直接擷取的原始 PCM（與非獨佔模式走完全相同的 FFT／AGC／示波器管線）
+            int pcmCount = 0;
+            uint pcmSr = 44100;
+            bool pcmFresh = false;
+            lock (_extPcmLock)
+            {
+                if (_extPcmReceivedMs > 0 && (nowMs - _extPcmReceivedMs) <= ExternalFftStaleMs)
+                {
+                    pcmFresh = true;
+                    if (_extPcmCount > 0)
+                    {
+                        pcmCount = _extPcmCount;
+                        pcmSr = _extPcmSampleRate;
+                        if (pcmCount > _extPcmWork.Length)
+                            _extPcmWork = new float[Math.Max(pcmCount, _extPcmWork.Length * 2)];
+                        Array.Copy(_extPcmQueue, 0, _extPcmWork, 0, pcmCount);
+                        _extPcmCount = 0;
+                    }
+                }
+            }
+            if (pcmFresh)
+            {
+                if (pcmCount > 0)
+                {
+                    if (Interlocked.Exchange(ref _extPcmConsumeLogged, 1) == 0)
+                        Logger.Info($"AudioCaptureEngine 已接手 MusicBee BASS 原始 PCM：samples={pcmCount} sr={pcmSr} filter={cfg.FilterMode} followed={_followedMediaApp}");
+                    _analyzer.ConfigureSampleRate(pcmSr);
+                    _analyzer.PushMonoSamples(_extPcmWork, pcmCount);
+                }
+                return true;
+            }
+
+            // 備援路徑：MusicBee 官方 2048-bin 頻譜 API
+            int count;
+            uint sr;
+            bool hasNew;
+            lock (_extFftLock)
+            {
+                if (_extFftCount < 32 || (nowMs - _extFftReceivedMs) > ExternalFftStaleMs)
+                    return false;
+                hasNew = _extFftSeq != _extFftConsumedSeq;
+                if (!hasNew) return true;
+                count = _extFftCount;
+                sr = _extFftSampleRate;
+                if (count > _extFftWork.Length)
+                    _extFftWork = new float[Math.Max(count, _extFftWork.Length * 2)];
+                Array.Copy(_extFftBuf, 0, _extFftWork, 0, count);
+                _extFftConsumedSeq = _extFftSeq;
+            }
+            if (Interlocked.Exchange(ref _extFftConsumeLogged, 1) == 0)
+                Logger.Info($"AudioCaptureEngine 已接手 MusicBee 備援頻譜 API：bins={count} sr={sr} filter={cfg.FilterMode} followed={_followedMediaApp}");
+            _analyzer.PushExternalFftMagnitudes(_extFftWork, count, sr, dtSec);
+            return true;
         }
 
         private void ReconcileStreams(
@@ -544,6 +725,7 @@ namespace FluentMonitor
                 if (exists) continue;
 
                 var procStream = TryOpenProcessLoopback(pid, desired.ExcludeMode, out int hr);
+                Logger.Info($"AudioCaptureEngine 開啟 ProcessLoopback：pid={pid} exclude={desired.ExcludeMode} ok={procStream != null} hr=0x{hr:X8}");
                 if (procStream != null)
                 {
                     streams.Add(procStream);

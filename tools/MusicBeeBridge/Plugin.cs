@@ -24,9 +24,18 @@ namespace MusicBeePlugin
         private PluginInfo _about = new PluginInfo();
 
         private readonly object _clientSync = new object();
+        private readonly object _spectrumSync = new object();
         private volatile bool _stopping;
+        private volatile bool _spectrumEnabled;
         private Thread _serverThread;
         private Timer _posTimer;
+        private Timer _spectrumTimer;
+        private int _spectrumBusy;
+        private int _spectrumDiagSent;
+        private readonly BassAudioTap _bassTap = new BassAudioTap();
+        private readonly float[] _fftBuf = new float[2048];
+        private byte[] _audioBytes = new byte[4096 * 4];
+        private volatile int _cachedSampleRate = 44100;
         private NamedPipeServerStream _activePipe;
         private StreamWriter _activeWriter;
         private string _lastCoverKey = "";
@@ -38,13 +47,13 @@ namespace MusicBeePlugin
             _mbApi = (MusicBeeApiInterface)Marshal.PtrToStructure(apiInterfacePtr, typeof(MusicBeeApiInterface));
             _about.PluginInfoVersion = PluginInfoVersion;
             _about.Name = "FluentMonitor Bridge";
-            _about.Description = "Named Pipe bridge pushing Now Playing track, file path, cover, lyrics and playlist queue to FluentMonitor.";
+            _about.Description = "Named Pipe bridge pushing Now Playing track, file path, cover, lyrics, playlist queue and real-time spectrum to FluentMonitor.";
             _about.Author = "FluentMonitor";
             _about.TargetApplication = "";
             _about.Type = PluginType.General;
             _about.VersionMajor = 1;
-            _about.VersionMinor = 2;
-            _about.Revision = 1;
+            _about.VersionMinor = 4;
+            _about.Revision = 0;
             _about.MinInterfaceVersion = MinInterfaceVersion;
             _about.MinApiRevision = MinApiRevision;
             _about.ReceiveNotifications = (ReceiveNotificationFlags.PlayerEvents | ReceiveNotificationFlags.TagEvents | ReceiveNotificationFlags.DownloadEvents);
@@ -93,6 +102,7 @@ namespace MusicBeePlugin
         public void Close(PluginCloseReason reason)
         {
             _stopping = true;
+            SetSpectrumEnabled(false);
             try { _posTimer?.Dispose(); } catch { }
             _posTimer = null;
             lock (_clientSync)
@@ -191,6 +201,7 @@ namespace MusicBeePlugin
                 }
                 finally
                 {
+                    SetSpectrumEnabled(false);
                     lock (_clientSync)
                     {
                         try { _activeWriter?.Dispose(); } catch { }
@@ -248,9 +259,188 @@ namespace MusicBeePlugin
                             }
                         }
                         break;
+                    case "spectrum":
+                        SetSpectrumEnabled(arg != 0);
+                        break;
                 }
             }
             catch { }
+        }
+
+        private void SetSpectrumEnabled(bool enabled)
+        {
+            bool sendAck = false;
+            lock (_spectrumSync)
+            {
+                bool want = enabled && !_stopping;
+                _spectrumEnabled = want;
+                if (want)
+                {
+                    Interlocked.Exchange(ref _spectrumDiagSent, 0);
+                    sendAck = true;
+                    if (_spectrumTimer == null)
+                    {
+                        _spectrumTimer = new Timer(_ => PushSpectrumTick(), null, 16, 16);
+                    }
+                }
+                else
+                {
+                    try { _spectrumTimer?.Dispose(); } catch { }
+                    _spectrumTimer = null;
+                    _bassTap.Reset();
+                }
+            }
+            if (sendAck)
+            {
+                try
+                {
+                    if (_mbApi.NowPlaying_GetSpectrumData != null)
+                        _bassTap.Bind(_mbApi.NowPlaying_GetSpectrumData);
+                    string ps = _mbApi.Player_GetPlayState != null ? _mbApi.Player_GetPlayState().ToString() : "null";
+                    SendSpectrumDiag($"ack spectrum=1 playState={ps} bassTap={_bassTap.Status} apiRev={_mbApi.ApiRevision}");
+                }
+                catch (Exception ex)
+                {
+                    SendSpectrumDiag("ack exception: " + ex.GetType().Name + ": " + ex.Message);
+                }
+            }
+        }
+
+        private void SendSpectrumDiag(string msg)
+        {
+            string line = "{\"type\":\"spectrum_diag\",\"ver\":\"1.4.0\",\"msg\":\"" + EscapeJson(msg) + "\"}";
+            lock (_clientSync)
+            {
+                try { _activeWriter?.WriteLine(line); } catch { }
+            }
+        }
+
+        private void PushSpectrumTick()
+        {
+            if (_stopping || !_spectrumEnabled || _activeWriter == null) return;
+            if (Interlocked.CompareExchange(ref _spectrumBusy, 1, 0) != 0) return;
+            try
+            {
+                var playState = _mbApi.Player_GetPlayState();
+                if (playState != PlayState.Playing)
+                {
+                    _bassTap.Reset();
+                    return;
+                }
+
+                if (!_bassTap.IsBound && _mbApi.NowPlaying_GetSpectrumData != null)
+                    _bassTap.Bind(_mbApi.NowPlaying_GetSpectrumData);
+
+                // 優先路徑：直接從 MusicBee 內部 BASS 混音器讀取原始 32-bit 浮點 PCM（相容 WASAPI 獨佔／ASIO，與非獨佔模式走完全相同的 FFT／AGC／示波器管線）
+                if (_bassTap.IsBound && _bassTap.TryReadMonoDelta(out float[] monoSamples, out int sampleCount, out int sampleRate, out int chans, out bool decoding))
+                {
+                    if (sampleCount > 0)
+                    {
+                        int byteLen = sampleCount * 4;
+                        if (_audioBytes.Length < byteLen)
+                            _audioBytes = new byte[Math.Max(byteLen, _audioBytes.Length * 2)];
+                        Buffer.BlockCopy(monoSamples, 0, _audioBytes, 0, byteLen);
+                        string b64 = Convert.ToBase64String(_audioBytes, 0, byteLen);
+                        string line = "{\"type\":\"pcm\",\"sr\":" + sampleRate + ",\"n\":" + sampleCount + ",\"d\":\"" + b64 + "\"}";
+
+                        if (Interlocked.Exchange(ref _spectrumDiagSent, 1) == 0)
+                        {
+                            float pk = 0f;
+                            for (int i = 0; i < sampleCount; i++)
+                            {
+                                float a = Math.Abs(monoSamples[i]);
+                                if (a > pk) pk = a;
+                            }
+                            SendSpectrumDiag($"mode=BASS_PCM sr={sampleRate} ch={chans} decoding={decoding} frames={sampleCount} peak={pk:F4}");
+                        }
+
+                        if (Monitor.TryEnter(_clientSync, 0))
+                        {
+                            try { _activeWriter?.WriteLine(line); }
+                            finally { Monitor.Exit(_clientSync); }
+                        }
+                        return;
+                    }
+                }
+
+                // 備援路徑：僅當 BASS 混音器勾點未綁定或無法讀取時，退回 MusicBee 官方 2048-bin 頻譜 API
+                if (_mbApi.NowPlaying_GetSpectrumData == null) return;
+                Array.Clear(_fftBuf, 0, _fftBuf.Length);
+                int rawCount = _mbApi.NowPlaying_GetSpectrumData(_fftBuf);
+                if (rawCount <= 0) return;
+
+                int lastNz = -1;
+                float maxV = 0f;
+                for (int i = 0; i < _fftBuf.Length; i++)
+                {
+                    float v = _fftBuf[i];
+                    if (float.IsNaN(v) || float.IsInfinity(v) || v < 0f)
+                    {
+                        _fftBuf[i] = 0f;
+                        continue;
+                    }
+                    if (v > 1e-7f)
+                    {
+                        lastNz = i;
+                        if (v > maxV) maxV = v;
+                    }
+                }
+
+                if (Interlocked.Exchange(ref _spectrumDiagSent, 1) == 0)
+                    SendSpectrumDiag($"mode=API_FFT_FALLBACK bassStatus={_bassTap.Status} problem={_bassTap.LastProblem} raw={rawCount} lastNz={lastNz} max={maxV:F6} sr={_cachedSampleRate}");
+
+                if (lastNz < 0 || maxV <= 1e-7f) return;
+
+                int bins = _fftBuf.Length;
+                int fftByteLen = bins * 4;
+                if (_audioBytes.Length < fftByteLen)
+                    _audioBytes = new byte[fftByteLen];
+                Buffer.BlockCopy(_fftBuf, 0, _audioBytes, 0, fftByteLen);
+                string fftB64 = Convert.ToBase64String(_audioBytes, 0, fftByteLen);
+                string fftLine = "{\"type\":\"spectrum\",\"sr\":" + _cachedSampleRate + ",\"n\":" + bins + ",\"d\":\"" + fftB64 + "\"}";
+
+                if (Monitor.TryEnter(_clientSync, 0))
+                {
+                    try { _activeWriter?.WriteLine(fftLine); }
+                    finally { Monitor.Exit(_clientSync); }
+                }
+            }
+            catch (Exception ex)
+            {
+                if (Interlocked.Exchange(ref _spectrumDiagSent, 1) == 0)
+                    SendSpectrumDiag("exception: " + ex.GetType().Name + ": " + ex.Message);
+            }
+            finally
+            {
+                Volatile.Write(ref _spectrumBusy, 0);
+            }
+        }
+
+        private int TryReadSampleRate()
+        {
+            try
+            {
+                // 官方 FilePropertyType.SampleRate = 9（例："44.1 kHz" / "48.0 kHz" / "96.0 kHz"）
+                string raw = _mbApi.NowPlaying_GetFileProperty != null ? _mbApi.NowPlaying_GetFileProperty(9) : null;
+                if (!string.IsNullOrWhiteSpace(raw))
+                {
+                    string s = raw.Trim().ToLowerInvariant();
+                    bool isKhz = s.Contains("khz");
+                    var num = new StringBuilder(16);
+                    foreach (char c in s)
+                    {
+                        if ((c >= '0' && c <= '9') || c == '.') num.Append(c);
+                        else if (num.Length > 0) break;
+                    }
+                    if (double.TryParse(num.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double val) && val > 0)
+                    {
+                        int hz = isKhz || val < 1000.0 ? (int)Math.Round(val * 1000.0) : (int)Math.Round(val);
+                        if (hz >= 8000 && hz <= 384000) return hz;
+                    }
+                }
+            }
+            catch { }
+            return 44100;
         }
 
         private string ComputeQueueFingerprint()
@@ -330,6 +520,7 @@ namespace MusicBeePlugin
                 string artworkPath = "";
                 if (hasMedia && (includeCover || coverKey != _lastCoverKey))
                 {
+                    _cachedSampleRate = TryReadSampleRate();
                     artworkPath = TryGetArtworkPath();
                     string art = _mbApi.NowPlaying_GetArtwork();
                     if (!string.IsNullOrEmpty(art))
@@ -346,7 +537,7 @@ namespace MusicBeePlugin
                 string embeddedLyrics = hasMedia && includeLyrics ? ReadMusicBeeLyrics() : "";
 
                 var sb = new StringBuilder(includeQueue ? 8192 : 512);
-                sb.Append("{\"type\":\"state\"");
+                sb.Append("{\"type\":\"state\",\"pluginVer\":\"1.4.0\"");
                 sb.Append(",\"hasMedia\":").Append(hasMedia ? "true" : "false");
                 sb.Append(",\"isPlaying\":").Append(isPlaying ? "true" : "false");
                 sb.Append(",\"title\":\"").Append(EscapeJson(title)).Append('"');

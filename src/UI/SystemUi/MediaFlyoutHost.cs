@@ -171,7 +171,8 @@ namespace FluentMonitor.UI.SystemUi
             FluentStyle.RefreshThemeFromSystem();
             RefreshTheme();
             ApplyActiveTabVisuals();
-            // 開啟時主動請求 MusicBee 同步最新「正在播放」清單與狀態
+            // 開啟時按需載入高清本機封面並請求 MusicBee 同步最新「正在播放」清單與狀態
+            _media.SetFlyoutVisible(true);
             _media.RequestQueueSync();
             RefreshMetadataAndLists(force: true);
             RefreshProgressAndActiveLyric();
@@ -183,14 +184,43 @@ namespace FluentMonitor.UI.SystemUi
         {
             _progressTimer?.Stop();
             _hiding = false;
-            if (_host == null || !_host.IsOpen) return;
-            _host.Hide(animate: true);
+            _media.SetFlyoutVisible(false);
+            int gen = ++_hideGen;
+            if (_host == null || !_host.IsOpen)
+            {
+                ReleaseHeavyVisualsOnHide();
+                return;
+            }
+            _host.Hide(animate: true, onHidden: () =>
+            {
+                if (gen != _hideGen || IsOpen) return;
+                ReleaseHeavyVisualsOnHide();
+                SystemInfo.TrimMemory();
+            });
+        }
+
+        /// <summary>浮窗隱藏後立即釋放解碼後的大尺寸專輯封面位圖與大量播放清單 WinUI 節點，降低背景常駐記憶體。</summary>
+        private void ReleaseHeavyVisualsOnHide()
+        {
+            _coverLoadGen++;
+            if (_coverImg != null) _coverImg.Source = null;
+            if (_coverGlyph != null) _coverGlyph.Visibility = Visibility.Visible;
+            _drawnCoverKey = "";
+            if (_queuePanel != null && _queuePanel.Children.Count > 0)
+            {
+                _queuePanel.Children.Clear();
+                _queueRows.Clear();
+                _drawnQueueVersion = -1;
+                _drawnQueueIndex = -2;
+            }
         }
 
         public void Dispose()
         {
             _progressTimer?.Stop();
             _progressTimer = null;
+            _media.SetFlyoutVisible(false);
+            ReleaseHeavyVisualsOnHide();
             _media.SnapshotChanged -= OnMediaEvent;
             _media.LyricsChanged -= OnLyricsEvent;
             FluentStyle.ThemeChanged -= OnFluentThemeChanged;

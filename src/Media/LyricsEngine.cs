@@ -171,7 +171,7 @@ namespace FluentMonitor
             {
                 lock (_cacheSync)
                 {
-                    if (_cache.Count > 80) _cache.Clear();
+                    if (_cache.Count >= 24) _cache.Clear();
                     _cache[key] = resolved;
                 }
             }

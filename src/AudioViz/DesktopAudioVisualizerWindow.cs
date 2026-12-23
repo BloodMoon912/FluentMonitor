@@ -11,7 +11,7 @@ namespace FluentMonitor
     /// 純桌面背景層音訊視覺化視窗（專用 STA 執行緒＋獨立高幀率節拍器）：
     /// <list type="bullet">
     /// <item>透過 <see cref="AudioVizInterop.FindDesktopWorkerW"/> 嵌入桌面背景層（位於桌面圖示與所有普通視窗後方，完全點擊穿透且相容 Wallpaper Engine）。</item>
-    /// <item>使用 Direct3D 11（優先硬體加速，失敗自動退回 WARP）＋ Direct2D 1.1 ＋ DirectComposition <c>Present(0, 0)</c> 非阻塞呈現。</item>
+    /// <item>使用 Direct3D 11（優先 WARP 軟體裝置以維持低常駐記憶體，失敗自動退回硬體加速，gotchas §72）＋ Direct2D 1.1 ＋ DirectComposition <c>Present(0, 0)</c> 非阻塞呈現。</item>
     /// <item>支援多顯示器穩定 ID、全螢幕連續 2 次防抖暫停、靜音平緩淡出完全隱藏／靜止降幀、桌布變更重抓模糊與 Explorer 重啟自動復原。</item>
     /// </list>
     /// </summary>
@@ -95,6 +95,7 @@ namespace FluentMonitor
         private bool _needReconnect;
         private bool _fastReconnect;
         private string _restartReason;
+        private bool _loggedFirstVisibleFrame;
 
         private struct OverlayGeometry
         {
@@ -197,6 +198,7 @@ namespace FluentMonitor
                 {
                     _needReconnect = false;
                     _fastReconnect = false;
+                    _loggedFirstVisibleFrame = false;
                     Interlocked.Exchange(ref _configPending, 0);
                     _accentColorArgb = AudioVizInterop.ReadWindowsAccentColorArgb();
                     _lastWallpaperTicks = AudioVizInterop.GetWallpaperLastWriteUtcTicks();
@@ -843,7 +845,18 @@ namespace FluentMonitor
         private void RenderOnce()
         {
             if (_stopping || _d2dContext == null || _swapChain == null || _backBufferBitmap == null) return;
+            try
+            {
+                RenderOnceCore();
+            }
+            catch (Exception ex)
+            {
+                Logger.WarnOnce("audioviz-render-once", $"桌面音樂條繪製異常: {ex.Message}", ex);
+            }
+        }
 
+        private void RenderOnceCore()
+        {
             long nowQpc = Stopwatch.GetTimestamp();
             float dt = _lastFrameQpc > 0 ? (float)((nowQpc - _lastFrameQpc) / (double)Stopwatch.Frequency) : 1f / 60f;
             dt = Math.Clamp(dt, 0.001f, 0.08f);
@@ -866,7 +879,11 @@ namespace FluentMonitor
 
                 if (_visibilityAlpha <= 0.002f)
                 {
-                    if (!_clearedToTransparent) ClearOverlayTransparent();
+                    if (!_clearedToTransparent)
+                    {
+                        ClearOverlayTransparent();
+                        _renderer.ReleaseTransientOffscreenResources();
+                    }
                     return;
                 }
             }
@@ -876,6 +893,11 @@ namespace FluentMonitor
             }
 
             _clearedToTransparent = false;
+            if (!_loggedFirstVisibleFrame && _visibilityAlpha > 0.01f)
+            {
+                _loggedFirstVisibleFrame = true;
+                Logger.Info($"桌面音樂條首幀已繪製：peak={peak:F4} alpha={_visibilityAlpha:F2} shape={cfg.Shape} color={cfg.ColorMode} size={_geo.Width}x{_geo.Height}");
+            }
             var dc = _d2dContext.Object;
             _renderer.PrepareFrameResources(dc, _geo.Width, _geo.Height, cfg, _geo.DpiScale);
             dc.SetTarget(_backBufferBitmap.Object);
@@ -945,12 +967,13 @@ namespace FluentMonitor
                 height = Math.Max(2, height);
 
                 IComObject<ID3D11DeviceContext> devCtx = null;
+                string driverUsed = "WARP";
                 try
                 {
-                    // 桌面音樂條開啟時以 60–144 FPS 繪製，優先使用硬體 D3D11，失敗退回 WARP
+                    // gotchas §72：優先使用 WARP 軟體 D3D11（失敗才回退硬體加速），避免拉起整套 GPU 使用者態驅動 DLL 與執行緒池（單項可省 ~80–130 MB RAM）
                     _d3dDevice = D3D11Functions.D3D11CreateDevice(
                         null,
-                        D3D_DRIVER_TYPE.D3D_DRIVER_TYPE_HARDWARE,
+                        D3D_DRIVER_TYPE.D3D_DRIVER_TYPE_WARP,
                         D3D11_CREATE_DEVICE_FLAG.D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                         out devCtx);
                 }
@@ -958,9 +981,10 @@ namespace FluentMonitor
                 {
                     devCtx?.Dispose();
                     devCtx = null;
+                    driverUsed = "HARDWARE";
                     _d3dDevice = D3D11Functions.D3D11CreateDevice(
                         null,
-                        D3D_DRIVER_TYPE.D3D_DRIVER_TYPE_WARP,
+                        D3D_DRIVER_TYPE.D3D_DRIVER_TYPE_HARDWARE,
                         D3D11_CREATE_DEVICE_FLAG.D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                         out devCtx);
                 }
@@ -968,6 +992,7 @@ namespace FluentMonitor
                 {
                     devCtx?.Dispose();
                 }
+                Logger.Info($"桌面音樂條 D3D11 裝置已建立（驅動={driverUsed}）");
 
                 _dxgiDevice = _d3dDevice.As<IDXGIDevice>();
                 _dxgiDevice1 = _d3dDevice.As<IDXGIDevice1>();

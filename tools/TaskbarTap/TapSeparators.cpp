@@ -138,6 +138,7 @@ namespace
         std::optional<int64_t> maxHeightToken;
         std::optional<int64_t> bgOpacityToken;
         std::optional<int64_t> btnTipToken;
+        std::optional<int64_t> autoNameToken;
         std::optional<winrt::event_token> contextToken;
         bool styled = false;
     };
@@ -228,6 +229,21 @@ namespace
         return true;
     }
 
+    bool IsButtonStillSeparator(const wx::FrameworkElement& fe, std::wstring* outStableId = nullptr)
+    {
+        if (!fe) return false;
+        try
+        {
+            winrt::hstring autoName = wxa::AutomationProperties::GetName(fe);
+            std::wstring sid;
+            if (!ExtractStableIdFromAutomationName(autoName.c_str(), sid))
+                return false;
+            if (outStableId) *outStableId = std::move(sid);
+            return true;
+        }
+        catch (...) { return false; }
+    }
+
     void UnhookSeparatorNode(TrackedSeparatorButton& st)
     {
         if (auto btn = st.button.get())
@@ -235,6 +251,7 @@ namespace
             if (st.maxWidthToken) { try { btn.UnregisterPropertyChangedCallback(wx::FrameworkElement::MaxWidthProperty(), *st.maxWidthToken); } catch (...) {} }
             if (st.maxHeightToken) { try { btn.UnregisterPropertyChangedCallback(wx::FrameworkElement::MaxHeightProperty(), *st.maxHeightToken); } catch (...) {} }
             if (st.btnTipToken) { try { btn.UnregisterPropertyChangedCallback(wxc::ToolTipService::ToolTipProperty(), *st.btnTipToken); } catch (...) {} }
+            if (st.autoNameToken) { try { btn.UnregisterPropertyChangedCallback(wxa::AutomationProperties::NameProperty(), *st.autoNameToken); } catch (...) {} }
             if (st.contextToken)
             {
                 try { btn.ContextRequested(*st.contextToken); } catch (...) {}
@@ -247,6 +264,7 @@ namespace
         st.maxWidthToken.reset();
         st.maxHeightToken.reset();
         st.btnTipToken.reset();
+        st.autoNameToken.reset();
         st.bgOpacityToken.reset();
         st.contextToken.reset();
     }
@@ -289,13 +307,13 @@ namespace
         }
 
         // Verify the button STILL belongs to a FluentMonitor separator (virtualized containers may be recycled!)
-        try
+        bool recycled = false;
         {
-            winrt::hstring autoName = wxa::AutomationProperties::GetName(btn);
             std::wstring curStableId;
-            if (!ExtractStableIdFromAutomationName(autoName.c_str(), curStableId))
+            if (!IsButtonStillSeparator(btn, &curStableId))
             {
-                enabled = false; // recycled for a normal app button -> immediately restore!
+                recycled = true;
+                enabled = false; // recycled for a normal app button -> immediately restore & stop tracking!
             }
             else if (curStableId != stableId)
             {
@@ -305,7 +323,6 @@ namespace
                 if (it != g_sepButtons.end()) it->second.stableId = curStableId;
             }
         }
-        catch (...) { enabled = false; }
 
         if (!iconPanel) iconPanel = FindDescendantByName(btn, L"IconPanel");
         if (!icon && iconPanel) icon = FindDescendantByName(iconPanel, L"Icon");
@@ -350,17 +367,23 @@ namespace
 
         if (!enabled)
         {
-            if (!styled) return;
             TrackedSeparatorButton snapshot;
+            bool hadStyled = false;
             {
                 std::lock_guard<std::mutex> lock(g_sepMutex);
                 auto it = g_sepButtons.find(key);
                 if (it == g_sepButtons.end()) return;
                 UnhookSeparatorNode(it->second);
+                hadStyled = it->second.styled;
                 snapshot = it->second;
                 it->second.styled = false;
                 it->second.appliedRotation = nullptr;
+                if (recycled)
+                {
+                    g_sepButtons.erase(it);
+                }
             }
+            if (!hadStyled) return;
 
             RestoreLocal(btn, wx::FrameworkElement::MaxWidthProperty(), snapshot.origMaxW);
             RestoreLocal(btn, wx::FrameworkElement::MaxHeightProperty(), snapshot.origMaxH);
@@ -478,6 +501,11 @@ namespace
                     if (t_applyingSep) return;
                     auto fe = sender.try_as<wx::FrameworkElement>();
                     if (!fe) return;
+                    if (!IsButtonStillSeparator(fe))
+                    {
+                        ApplyOrRestoreSeparatorOnUiThread(key);
+                        return;
+                    }
                     bool en = false;
                     double w = 20.0;
                     {
@@ -498,11 +526,30 @@ namespace
 
                 int64_t mwTok = btn.RegisterPropertyChangedCallback(wx::FrameworkElement::MaxWidthProperty(), onDimChanged);
                 int64_t mhTok = btn.RegisterPropertyChangedCallback(wx::FrameworkElement::MaxHeightProperty(), onDimChanged);
-                int64_t tipTok = btn.RegisterPropertyChangedCallback(
-                    wxc::ToolTipService::ToolTipProperty(),
-                    [](wx::DependencyObject const& sender, wx::DependencyProperty const&)
+                int64_t nameTok = btn.RegisterPropertyChangedCallback(
+                    wxa::AutomationProperties::NameProperty(),
+                    [key](wx::DependencyObject const& sender, wx::DependencyProperty const&)
                     {
                         if (t_applyingSep) return;
+                        auto fe = sender.try_as<wx::FrameworkElement>();
+                        if (!fe) return;
+                        if (!IsButtonStillSeparator(fe))
+                        {
+                            ApplyOrRestoreSeparatorOnUiThread(key);
+                        }
+                    });
+                int64_t tipTok = btn.RegisterPropertyChangedCallback(
+                    wxc::ToolTipService::ToolTipProperty(),
+                    [key](wx::DependencyObject const& sender, wx::DependencyProperty const&)
+                    {
+                        if (t_applyingSep) return;
+                        auto fe = sender.try_as<wx::FrameworkElement>();
+                        if (!fe) return;
+                        if (!IsButtonStillSeparator(fe))
+                        {
+                            ApplyOrRestoreSeparatorOnUiThread(key);
+                            return;
+                        }
                         bool en = false;
                         { std::lock_guard<std::mutex> lock(g_sepMutex); en = g_sepEnabled; }
                         if (!en) return;
@@ -515,9 +562,15 @@ namespace
                 {
                     bgTok = bg.RegisterPropertyChangedCallback(
                         wx::UIElement::OpacityProperty(),
-                        [](wx::DependencyObject const& sender, wx::DependencyProperty const&)
+                        [key, weakBtn = winrt::make_weak(btn)](wx::DependencyObject const& sender, wx::DependencyProperty const&)
                         {
                             if (t_applyingSep) return;
+                            auto ownerBtn = weakBtn.get();
+                            if (!ownerBtn || !IsButtonStillSeparator(ownerBtn))
+                            {
+                                ApplyOrRestoreSeparatorOnUiThread(key);
+                                return;
+                            }
                             bool en = false;
                             { std::lock_guard<std::mutex> lock(g_sepMutex); en = g_sepEnabled; }
                             if (!en) return;
@@ -536,6 +589,12 @@ namespace
                 winrt::event_token ctxTok = btn.ContextRequested(
                     [key](wx::UIElement const& sender, wxi::ContextRequestedEventArgs const& args)
                     {
+                        auto fe = sender.try_as<wx::FrameworkElement>();
+                        if (!fe || !IsButtonStillSeparator(fe))
+                        {
+                            ApplyOrRestoreSeparatorOnUiThread(key);
+                            return;
+                        }
                         std::wstring label;
                         std::wstring sid;
                         bool en = false;
@@ -551,8 +610,6 @@ namespace
 
                         try
                         {
-                            auto fe = sender.try_as<wx::FrameworkElement>();
-                            if (!fe) return;
                             wxc::MenuFlyout flyout;
                             wxc::MenuFlyoutItem item;
                             item.Text(label.empty() ? L"Remove separator" : label);
@@ -574,6 +631,7 @@ namespace
                     it->second.maxWidthToken = mwTok;
                     it->second.maxHeightToken = mhTok;
                     it->second.btnTipToken = tipTok;
+                    it->second.autoNameToken = nameTok;
                     it->second.bgOpacityToken = bgTok;
                     it->second.contextToken = ctxTok;
                 }
@@ -643,16 +701,26 @@ void TapSep_InspectTaskListButtonOnUiThread(IInspectable* taskListButtonRaw)
         auto fe = insp.try_as<wx::FrameworkElement>();
         if (!fe) return;
 
-        winrt::hstring autoName = wxa::AutomationProperties::GetName(fe);
-        std::wstring stableId;
-        if (!ExtractStableIdFromAutomationName(autoName.c_str(), stableId))
-            return;
-
         IUnknown* unk = nullptr;
         if (FAILED(taskListButtonRaw->QueryInterface(IID_IUnknown, reinterpret_cast<void**>(&unk))) || !unk)
             return;
         void* key = unk;
         unk->Release();
+
+        std::wstring stableId;
+        if (!IsButtonStillSeparator(fe, &stableId))
+        {
+            bool wasTracked = false;
+            {
+                std::lock_guard<std::mutex> lock(g_sepMutex);
+                wasTracked = (g_sepButtons.find(key) != g_sepButtons.end());
+            }
+            if (wasTracked)
+            {
+                ApplyOrRestoreSeparatorOnUiThread(key);
+            }
+            return;
+        }
 
         auto disp = fe.Dispatcher();
         if (!disp) return;

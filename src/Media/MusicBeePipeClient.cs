@@ -25,6 +25,7 @@ namespace FluentMonitor
         private Task _loopTask;
         private StreamWriter _writer;
         private volatile bool _connected;
+        private volatile bool _spectrumRequested;
 
         // 跨增量狀態包保留快取（只在連線中斷或收到新完整欄位時刷新）
         private byte[] _lastCoverBytes;
@@ -36,10 +37,17 @@ namespace FluentMonitor
         private string _lastEmbeddedLyrics = "";
         private string _lastTrackPath = "";
 
+        // 可重用頻譜解碼緩衝區（零每幀堆積配置，對齊 MusicBee 4096-sample FFT 最大 4096 floats）
+        private byte[] _spectrumByteBuf = new byte[4096 * 4];
+        private float[] _spectrumFloatBuf = new float[4096];
+
         public bool IsConnected => _connected;
         public event Action<MediaSnapshot> SnapshotReceived;
+        public event Action<float[], int, uint> SpectrumReceived;
+        public event Action<float[], int, uint> PcmReceived;
         public event Action Connected;
         public event Action Disconnected;
+        private int _pcmRxLogged;
 
         public void Start()
         {
@@ -65,6 +73,21 @@ namespace FluentMonitor
         }
 
         public void Dispose() => Stop();
+
+        // 診斷計數（避免每幀洗版）
+        private int _spectrumRxLogged;
+        private int _stateRxLogged;
+
+        public void SetSpectrumStreaming(bool enabled)
+        {
+            bool changed = _spectrumRequested != enabled;
+            _spectrumRequested = enabled;
+            if (changed && _connected)
+            {
+                SendCommand("spectrum", enabled ? 1 : 0);
+                Logger.Info($"MusicBeePipeClient 已傳送 spectrum={(enabled ? 1 : 0)}");
+            }
+        }
 
         public void SendCommand(string cmd, long arg = 0)
         {
@@ -113,7 +136,14 @@ namespace FluentMonitor
                     Connected?.Invoke();
 
                     // 連線後立即請求一次完整狀態、內嵌歌詞與播放清單
+                    Interlocked.Exchange(ref _spectrumRxLogged, 0);
+                    Interlocked.Exchange(ref _stateRxLogged, 0);
                     SendCommand("sync");
+                    if (_spectrumRequested)
+                    {
+                        SendCommand("spectrum", 1);
+                        Logger.Info("MusicBeePipeClient 連線後自動傳送 spectrum=1");
+                    }
 
                     while (!ct.IsCancellationRequested && pipe.IsConnected)
                     {
@@ -160,11 +190,33 @@ namespace FluentMonitor
             {
                 using var doc = JsonDocument.Parse(json);
                 var root = doc.RootElement;
-                if (!root.TryGetProperty("type", out var tProp) || tProp.GetString() != "state") return;
+                if (!root.TryGetProperty("type", out var tProp)) return;
+                string msgType = tProp.GetString();
+                if (msgType == "pcm")
+                {
+                    HandlePcmMessage(root);
+                    return;
+                }
+                if (msgType == "spectrum")
+                {
+                    HandleSpectrumMessage(root);
+                    return;
+                }
+                if (msgType == "spectrum_diag")
+                {
+                    Logger.Info($"MusicBee 外掛頻譜診斷 (v{GetStr(root, "ver")}): {GetStr(root, "msg")}");
+                    return;
+                }
+                if (msgType != "state") return;
 
                 bool hasMedia = root.TryGetProperty("hasMedia", out var hm) && hm.ValueKind == JsonValueKind.True;
                 bool isPlaying = root.TryGetProperty("isPlaying", out var ip) && ip.ValueKind == JsonValueKind.True;
                 string title = GetStr(root, "title");
+                if (Interlocked.Exchange(ref _stateRxLogged, 1) == 0)
+                {
+                    string pv = GetStr(root, "pluginVer");
+                    Logger.Info($"MusicBeePipeClient 收到首包狀態：pluginVer={(string.IsNullOrEmpty(pv) ? "(舊版無版本欄)" : pv)} hasMedia={hasMedia} isPlaying={isPlaying} len={json.Length}");
+                }
                 string artist = GetStr(root, "artist");
                 string album = GetStr(root, "album");
                 string filePath = GetStr(root, "filePath");
@@ -269,6 +321,103 @@ namespace FluentMonitor
             {
                 Logger.Warn($"MusicBeePipeClient 解析訊息失敗: {ex.Message}");
             }
+        }
+
+        private void HandlePcmMessage(JsonElement root)
+        {
+            var handler = PcmReceived;
+            if (handler == null) return;
+            string b64 = GetStr(root, "d");
+            if (string.IsNullOrEmpty(b64)) return;
+            int declared = (int)GetLong(root, "n", 0);
+            uint sr = (uint)Math.Clamp(GetLong(root, "sr", 44100), 8000, 384000);
+
+            int maxBytes = (b64.Length * 3) / 4 + 4;
+            if (maxBytes > _spectrumByteBuf.Length)
+                _spectrumByteBuf = new byte[Math.Max(maxBytes, _spectrumByteBuf.Length * 2)];
+
+            if (!Convert.TryFromBase64String(b64, _spectrumByteBuf, out int byteLen) || byteLen < 4)
+                return;
+
+            int count = byteLen / 4;
+            if (declared > 0 && declared < count) count = declared;
+            if (count > _spectrumFloatBuf.Length)
+                _spectrumFloatBuf = new float[Math.Max(count, _spectrumFloatBuf.Length * 2)];
+
+            Buffer.BlockCopy(_spectrumByteBuf, 0, _spectrumFloatBuf, 0, count * 4);
+            if (Interlocked.Exchange(ref _pcmRxLogged, 1) == 0)
+            {
+                float pk = 0f;
+                float sumSq = 0f;
+                for (int i = 0; i < count; i++)
+                {
+                    float v = _spectrumFloatBuf[i];
+                    float a = MathF.Abs(v);
+                    if (a > pk) pk = a;
+                    sumSq += v * v;
+                }
+                float rms = count > 0 ? MathF.Sqrt(sumSq / count) : 0f;
+                Logger.Info($"MusicBeePipeClient 收到首幀 BASS PCM：samples={count} sr={sr} peak={pk:F4} rms={rms:F4}");
+            }
+            handler(_spectrumFloatBuf, count, sr);
+        }
+
+        private void HandleSpectrumMessage(JsonElement root)
+        {
+            var handler = SpectrumReceived;
+            if (handler == null) return;
+            string b64 = GetStr(root, "d");
+            if (string.IsNullOrEmpty(b64)) return;
+            int declaredBins = (int)GetLong(root, "n", 0);
+            uint sr = (uint)Math.Clamp(GetLong(root, "sr", 44100), 8000, 384000);
+
+            int maxBytes = (b64.Length * 3) / 4 + 4;
+            if (maxBytes > _spectrumByteBuf.Length)
+                _spectrumByteBuf = new byte[Math.Max(maxBytes, _spectrumByteBuf.Length * 2)];
+
+            if (!Convert.TryFromBase64String(b64, _spectrumByteBuf, out int byteLen) || byteLen < 4)
+                return;
+
+            int count = byteLen / 4;
+            if (declaredBins > 0 && declaredBins < count) count = declaredBins;
+            if (count > _spectrumFloatBuf.Length)
+                _spectrumFloatBuf = new float[Math.Max(count, _spectrumFloatBuf.Length * 2)];
+
+            Buffer.BlockCopy(_spectrumByteBuf, 0, _spectrumFloatBuf, 0, count * 4);
+            if (_spectrumRxLogged < 2)
+            {
+                float maxMag = 0f;
+                int lastNz = -1;
+                for (int i = 0; i < count; i++)
+                {
+                    float v = _spectrumFloatBuf[i];
+                    if (v > 1e-7f) lastNz = i;
+                    if (v > maxMag) maxMag = v;
+                }
+                if (_spectrumRxLogged == 0)
+                {
+                    _spectrumRxLogged = 1;
+                    Logger.Info($"MusicBeePipeClient 收到首幀頻譜：bins={count} sr={sr} lastNz={lastNz} maxMag={maxMag:F6}");
+                }
+                else if (maxMag >= 0.005f)
+                {
+                    _spectrumRxLogged = 2;
+                    int[] edges = { 0, 16, 64, 128, 256, 512, 1024, 2048, count };
+                    var sb = new StringBuilder(128);
+                    for (int s = 0; s < edges.Length - 1; s++)
+                    {
+                        int a = Math.Min(edges[s], count);
+                        int b = Math.Min(edges[s + 1], count);
+                        if (a >= b) break;
+                        float segMax = 0f;
+                        for (int i = a; i < b; i++)
+                            if (_spectrumFloatBuf[i] > segMax) segMax = _spectrumFloatBuf[i];
+                        sb.Append($" [{a}-{b - 1}]={segMax:F4}");
+                    }
+                    Logger.Info($"MusicBeePipeClient 頻譜分布：bins={count} sr={sr} lastNz={lastNz} maxMag={maxMag:F4}{sb}");
+                }
+            }
+            handler(_spectrumFloatBuf, count, sr);
         }
 
         private static string GetStr(JsonElement el, string name) =>

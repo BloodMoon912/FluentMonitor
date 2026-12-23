@@ -1,3 +1,21 @@
+## v26.12.25
+
+### 新增
+
+ 1. **MusicBee 獨佔模式（WASAPI Exclusive / ASIO）桌面音樂條直連支援（`mb_FluentMonitorBridge.dll` v1.4.0）**：
+    - 新增 `BassAudioTap` 直接從 MusicBee 內部 BASS 混音器擷取原始 32-bit 浮點 PCM（含 WASAPI/ASIO 輸出佇列延遲補償），透過既有 Named Pipe 按需推送至 `AudioCaptureEngine`，匯入與非獨佔 WASAPI Loopback 完全相同的 2048 點 FFT、雙層 AGC 與示波器管線，徹底解決獨佔模式無聲與官方頻譜 API 左右頻段嚴重失衡問題。
+    - 若目標環境無法綁定 BASS 混音器，自動無縫回退 `NowPlaying_GetSpectrumData(float[2048])` 備援路徑。
+
+### 修復
+
+ 1. **修復 .NET 8 CoreCLR `0x80131506`（`ReversePInvokeBadTransition`）閃退**：停用 `CrashTrace` 以託管委派註冊 `AddVectoredExceptionHandler(1, ...)`，避免執行緒在 Cooperative GC 模式下觸發例外時觸發 CoreCLR Reverse P/Invoke 狀態檢查強制終止行程；保留執行緒步驟／訊息軌跡與 `AppDomain.UnhandledException` 託管崩潰回報。
+ 2. **修復 `AudioVizInterop` 共享 RCW 提早釋放風險**：將 `TryActivateAudioClient`、`TryGetSessionPeak`、`ActivationCompletionHandler` 與 `GetDeviceFriendlyName` 統一改用 `Marshal.GetUniqueObjectForIUnknown` 建立獨立 RCW。
+ 3. **修復詳情與媒體浮窗於工作列／Alt+Tab 閃現與系統轉場疊影**：強制設定 `WS_EX_TOOLWINDOW` 與 `DWMWA_TRANSITIONS_FORCEDISABLED`，並微調開始選單風格滑出曲線。
+
+### 最佳化
+
+ 1. **降低桌面音樂條與媒體浮窗常駐記憶體**：桌面音樂條優先採用 WARP D3D11 並於靜音時釋放離屏光暈目標、僅在專輯配色模式時解碼取色；媒體浮窗隱藏時即時釋放高清封面位圖與播放清單節點，並縮減歌詞記憶體快取上限。
+
 ## v26.12.24
 
 ### 新增

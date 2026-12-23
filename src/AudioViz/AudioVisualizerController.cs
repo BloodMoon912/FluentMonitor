@@ -45,6 +45,8 @@ namespace FluentMonitor
             if (_media != null)
             {
                 _media.SnapshotChanged += OnMediaSnapshotChanged;
+                _media.MusicBeeSpectrumReceived += OnMusicBeeSpectrumReceived;
+                _media.MusicBeePcmReceived += OnMusicBeePcmReceived;
             }
         }
 
@@ -67,6 +69,7 @@ namespace FluentMonitor
 
             if (!shouldRun)
             {
+                _media?.SetMusicBeeSpectrumStreaming(false);
                 if (wasActive)
                 {
                     _window.Stop();
@@ -83,13 +86,18 @@ namespace FluentMonitor
             if (!wasActive)
             {
                 Logger.Info($"啟動桌面音樂條（風格={config.Shape}，色彩={config.ColorMode}，過濾={config.FilterMode}，AGC={config.AgcMode}）");
+                _media?.SetMusicBeeSpectrumStreaming(true);
                 _capture.Start();
                 _window.Start(config);
             }
             else
             {
                 _window.UpdateConfig(config);
-                if (!_fullscreenPaused) _capture.Start();
+                if (!_fullscreenPaused)
+                {
+                    _media?.SetMusicBeeSpectrumStreaming(true);
+                    _capture.Start();
+                }
             }
         }
 
@@ -121,7 +129,10 @@ namespace FluentMonitor
             }
             if (_media != null)
             {
+                try { _media.SetMusicBeeSpectrumStreaming(false); } catch { }
                 try { _media.SnapshotChanged -= OnMediaSnapshotChanged; } catch { }
+                try { _media.MusicBeeSpectrumReceived -= OnMusicBeeSpectrumReceived; } catch { }
+                try { _media.MusicBeePcmReceived -= OnMusicBeePcmReceived; } catch { }
             }
             _window.Dispose();
             _capture.Dispose();
@@ -135,8 +146,19 @@ namespace FluentMonitor
                 _fullscreenPaused = paused;
                 shouldCapture = _active && !paused && !_disposed;
             }
+            _media?.SetMusicBeeSpectrumStreaming(shouldCapture);
             if (shouldCapture) _capture.Start();
             else _capture.Stop();
+        }
+
+        private void OnMusicBeeSpectrumReceived(float[] bins, int count, uint sampleRate)
+        {
+            _capture.PushExternalMusicBeeSpectrum(bins, count, sampleRate);
+        }
+
+        private void OnMusicBeePcmReceived(float[] samples, int count, uint sampleRate)
+        {
+            _capture.PushExternalMusicBeePcm(samples, count, sampleRate);
         }
 
         private void OnMediaSnapshotChanged(MediaSnapshot snap)
@@ -150,7 +172,10 @@ namespace FluentMonitor
         private void SyncFromMediaSnapshot(MediaSnapshot snap)
         {
             if (snap == null) return;
-            _albumColors.UpdateFromSnapshot(snap);
+            AudioVizColorMode colorMode;
+            lock (_lock) colorMode = _config.ColorMode;
+            if (colorMode == AudioVizColorMode.AlbumArt || colorMode == AudioVizColorMode.DynamicAlbum)
+                _albumColors.UpdateFromSnapshot(snap);
 
             string proc = ResolveMediaProcessName(snap);
             _capture.UpdateFollowedMediaProcess(proc);

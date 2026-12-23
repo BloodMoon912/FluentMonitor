@@ -62,16 +62,21 @@ namespace FluentMonitor
             _breatheEnv = 0f;
         }
 
-        public void ReleaseDeviceResources()
+        public void ReleaseTransientOffscreenResources()
         {
             ReleaseCom(ref _glowBlurEffect);
             ReleaseCom(ref _glowTargetBitmap);
+            _glowTargetW = 0;
+            _glowTargetH = 0;
+        }
+
+        public void ReleaseDeviceResources()
+        {
+            ReleaseTransientOffscreenResources();
             ReleaseCom(ref _bgBlurEffect);
             ReleaseCom(ref _wallpaperBitmap);
             ReleaseCom(ref _roundStroke);
             ReleaseCom(ref _solidBrush);
-            _glowTargetW = 0;
-            _glowTargetH = 0;
         }
 
         public void Dispose() => ReleaseDeviceResources();

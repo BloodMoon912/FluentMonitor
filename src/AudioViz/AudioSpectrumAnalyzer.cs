@@ -40,6 +40,8 @@ namespace FluentMonitor
         private readonly float[] _bandBinEdges = new float[BandCount + 1];
         private readonly float[] _bandTilt = new float[BandCount];
         private uint _sampleRate = 48000;
+        private int _configuredBinCount = FftSize / 2;
+        private float _synthWavePhase;
 
         // 雙層 AGC 狀態
         private float _globalRef = 0.035f;
@@ -93,19 +95,28 @@ namespace FluentMonitor
             _eqPreset = eqPreset;
         }
 
-        public void ConfigureSampleRate(uint sampleRate)
+        public void ConfigureSampleRate(uint sampleRate) => ConfigureBandMapping(sampleRate, FftSize / 2);
+
+        private void ConfigureBandMapping(uint sampleRate, int binCount)
         {
-            _sampleRate = sampleRate >= 8000 ? sampleRate : 48000;
+            uint sr = sampleRate >= 8000 ? sampleRate : 48000;
+            int bins = Math.Clamp(binCount, 64, 4096);
+            if (_sampleRate == sr && _configuredBinCount == bins && _bandBinEdges[BandCount] > 0f)
+                return;
+            _sampleRate = sr;
+            _configuredBinCount = bins;
+
             const float minFreq = 24f;
             float maxFreq = MathF.Min(16500f, _sampleRate * 0.46f);
             float ratio = maxFreq / minFreq;
+            float fftLen = bins * 2f;
 
             for (int b = 0; b <= BandCount; b++)
             {
                 float frac = b / (float)BandCount;
                 float freq = minFreq * MathF.Pow(ratio, frac);
-                float bin = freq * FftSize / _sampleRate;
-                _bandBinEdges[b] = Math.Clamp(bin, 1f, FftSize / 2f - 2f);
+                float bin = freq * fftLen / _sampleRate;
+                _bandBinEdges[b] = Math.Clamp(bin, 1f, bins - 2f);
             }
         }
 
@@ -153,6 +164,47 @@ namespace FluentMonitor
                 PublishFrame();
         }
 
+        private float[] _extScaledBuf = new float[4096];
+
+        /// <summary>
+        /// 直接輸入外部已計算好的線性 FFT 幅度譜（例如 MusicBee 外掛於 WASAPI Exclusive / ASIO 獨佔模式下透過
+        /// <c>NowPlaying_GetSpectrumData</c> 提供的即時頻譜），完整沿用 32 頻段對數映射、雙層 AGC 與軟膝蓋壓縮。
+        /// </summary>
+        public void PushExternalFftMagnitudes(float[] magnitudes, int binCount, uint sampleRate, float dtSec)
+        {
+            if (magnitudes == null || binCount < 32) return;
+            ConfigureBandMapping(sampleRate, binCount);
+            float frameSec = Math.Clamp(dtSec, 0.005f, 0.08f);
+
+            // MusicBee 的 NowPlaying_GetSpectrumData 回傳幅度可能比本地 FFT 小 1–2 個數量級（實測起播 maxMag≈0.00035），
+            // 若直接套用本地 FFT 寫死的 0.0045f × _bandTilt 下限，低頻（tilt=0.24）與中頻會被壓死，只剩高頻（tilt=0.015）會動。
+            // 先依目前幀的峰值比例映射至本地 AGC 基準尺度，讓全頻段皆能均勻驅動。
+            float rawMax = 0f;
+            for (int i = 1; i < binCount; i++)
+            {
+                float v = magnitudes[i];
+                if (v > rawMax) rawMax = v;
+            }
+
+            bool isAudible;
+            if (rawMax > 1e-6f)
+            {
+                if (_extScaledBuf.Length < binCount)
+                    _extScaledBuf = new float[binCount];
+                float scale = Math.Clamp(0.25f / rawMax, 1f, 400f);
+                for (int i = 0; i < binCount; i++)
+                    _extScaledBuf[i] = magnitudes[i] * scale;
+                isAudible = ProcessMagnitudeBands(_extScaledBuf, binCount, frameSec, hasTimeRms: false, timeRms: 0f);
+            }
+            else
+            {
+                isAudible = ProcessMagnitudeBands(magnitudes, binCount, frameSec, hasTimeRms: false, timeRms: 0f);
+            }
+
+            SynthesizeWaveformFromBands(isAudible, frameSec);
+            PublishFrame();
+        }
+
         /// <summary>當本輪無音訊封包或目標軟體靜音時，以自然重力讓頻譜平滑回落至零。</summary>
         public void DecayOnSilence(float dtSec)
         {
@@ -197,6 +249,7 @@ namespace FluentMonitor
 
         private void AnalyzeNextWindow()
         {
+            ConfigureBandMapping(_sampleRate, FftSize / 2);
             int readStart = (_ringHead - _ringCount + RingCapacity) % RingCapacity;
             float rmsTimeSq = 0f;
             for (int i = 0; i < FftSize; i++)
@@ -214,9 +267,35 @@ namespace FluentMonitor
             for (int k = 0; k < FftSize / 2; k++)
                 _magHalf[k] = MathF.Sqrt(_re[k] * _re[k] + _im[k] * _im[k]) * invNorm;
 
+            // 每幀約 10.67 ms (@48kHz, Hop=512)
+            float frameSec = HopSize / (float)_sampleRate;
+            bool isAudible = ProcessMagnitudeBands(_magHalf, FftSize / 2, frameSec, hasTimeRms: true, timeRms);
+            AudioVizAgcMode mode = _agcMode;
+            float sensMul = ComputeSensitivityMultiplier(_sensitivity, mode);
+
+            // 4. 下採樣時域波形（供示波器風格使用，同樣經過全域 AGC 正規化）
+            float waveGain = mode == AudioVizAgcMode.Off
+                ? sensMul * 1.4f
+                : Math.Clamp(0.65f / MathF.Max(0.03f, _globalRef * 0.5f), 0.6f, 6.5f) * sensMul;
+
+            int stride = FftSize / WaveformPoints;
+            lock (_publishLock)
+            {
+                for (int i = 0; i < WaveformPoints; i++)
+                {
+                    float s = _ring[(readStart + i * stride) % RingCapacity];
+                    float normalized = isAudible ? MathF.Tanh(s * waveGain) : 0f;
+                    _publishedWave[i] = _publishedWave[i] * 0.35f + normalized * 0.65f;
+                }
+            }
+        }
+
+        private bool ProcessMagnitudeBands(float[] magHalf, int binCount, float frameSec, bool hasTimeRms, float timeRms)
+        {
             // 1. 計算 32 頻段原始能量（對低頻窄區間採雙線性插值，對寬區間採 RMS）
             Span<float> rawBand = stackalloc float[BandCount];
-            Span<float> normTiltEnergy = stackalloc float[BandCount];
+            int maxBinLo = Math.Max(1, binCount - 2);
+            int maxBinHi = Math.Max(2, binCount - 1);
             for (int b = 0; b < BandCount; b++)
             {
                 float fStart = _bandBinEdges[b];
@@ -226,19 +305,19 @@ namespace FluentMonitor
                 if (fEnd - fStart < 1.25f)
                 {
                     float mid = (fStart + fEnd) * 0.5f;
-                    int lo = Math.Clamp((int)MathF.Floor(mid), 1, FftSize / 2 - 2);
+                    int lo = Math.Clamp((int)MathF.Floor(mid), 1, maxBinLo);
                     float frac = mid - lo;
-                    energy = _magHalf[lo] * (1f - frac) + _magHalf[lo + 1] * frac;
+                    energy = magHalf[lo] * (1f - frac) + magHalf[lo + 1] * frac;
                 }
                 else
                 {
-                    int k0 = Math.Clamp((int)MathF.Floor(fStart), 1, FftSize / 2 - 2);
-                    int k1 = Math.Clamp((int)MathF.Ceiling(fEnd), k0 + 1, FftSize / 2 - 1);
+                    int k0 = Math.Clamp((int)MathF.Floor(fStart), 1, maxBinLo);
+                    int k1 = Math.Clamp((int)MathF.Ceiling(fEnd), k0 + 1, maxBinHi);
                     float sumSq = 0f;
                     int cnt = 0;
                     for (int k = k0; k < k1; k++)
                     {
-                        float m = _magHalf[k];
+                        float m = magHalf[k];
                         sumSq += m * m;
                         cnt++;
                     }
@@ -246,9 +325,7 @@ namespace FluentMonitor
                 }
 
                 rawBand[b] = energy;
-                float weighted = energy / MathF.Max(0.004f, _bandTilt[b]);
-                normTiltEnergy[b] = weighted;
-                _sortScratch[b] = weighted;
+                _sortScratch[b] = energy / MathF.Max(0.004f, _bandTilt[b]);
             }
 
             // 2. 計算 85 百分位全域正規化響度（避免單一頻率尖峰拉偏整體基準）
@@ -262,9 +339,9 @@ namespace FluentMonitor
             float sensMul = ComputeSensitivityMultiplier(_sensitivity, mode);
             GetEqMultipliers(_eqPreset, out float eqLow, out float eqMid, out float eqHigh);
 
-            // 每幀約 10.67 ms (@48kHz, Hop=512)
-            float frameSec = HopSize / (float)_sampleRate;
-            bool isAudible = timeRms > NoiseGateGlobal || peakBandWeighted > 0.008f;
+            bool isAudible = hasTimeRms
+                ? (timeRms > NoiseGateGlobal || peakBandWeighted > 0.008f)
+                : (peakBandWeighted > 0.0008f);
 
             // 雙層 AGC 追蹤（僅在有聲時動態追蹤，靜音時不盲目壓低參考值）
             if (isAudible)
@@ -302,32 +379,22 @@ namespace FluentMonitor
                     float drive;
                     if (mode == AudioVizAgcMode.Off)
                     {
-                        // 關閉 AGC：依固定粉紅斜率＋使用者靈敏度
                         drive = (e / MathF.Max(0.005f, _bandTilt[b])) * sensMul * eqMul * 0.75f;
                     }
                     else
                     {
-                        // 雙層參考：68% 全域響度基準（保留各頻段真實強弱起伏）＋ 32% 個別頻段峰值平衡
                         float globalBandRef = _globalRef * _bandTilt[b];
                         float refLevel = globalBandRef * (1f - bandBalance) + _bandPeak[b] * bandBalance;
                         refLevel = MathF.Max(refLevel, _bandTilt[b] * 0.0045f);
 
-                        // 基礎歸一化驅動（正常穩定響度落在 ~targetSteady 附近）
                         float normVal = (e / refLevel) * targetSteady * sensMul * eqMul;
-
-                        // 頻譜通量瞬態增強：鼓點／重音突升時額外衝高，營造靈動節奏感
                         float flux = MathF.Max(0f, e - _prevEnergy[b]) / refLevel;
                         float transient = MathF.Min(0.45f, flux * transientBoost * sensMul);
-
-                        // 輕度對數微調讓小細節更鮮活，同時不抬升底噪
                         drive = normVal + transient;
                     }
 
-                    // 軟膝蓋動態壓縮（Soft-Knee Compression）：
-                    // 低於 knee 保持清脆細節，高於 knee 以 tanh 平順壓縮至 ceiling，絕不硬撞滿條
                     float mag = SoftKneeCompress(drive, targetSteady);
 
-                    // 快速上升、頻率相關重力自然回落
                     float fallRate = (2.8f + t * 2.4f) * frameSec;
                     if (mag >= _bandEnv[b])
                     {
@@ -348,7 +415,6 @@ namespace FluentMonitor
             }
             else
             {
-                // 雜訊門檻以下：乾淨衰減歸零，防止靜音時 AGC 放大底噪
                 float fall = MathF.Exp(-frameSec * 12f);
                 for (int b = 0; b < BandCount; b++)
                 {
@@ -358,18 +424,35 @@ namespace FluentMonitor
                 }
             }
 
-            // 4. 下採樣時域波形（供示波器風格使用，同樣經過全域 AGC 正規化）
-            float waveGain = mode == AudioVizAgcMode.Off
-                ? sensMul * 1.4f
-                : Math.Clamp(0.65f / MathF.Max(0.03f, _globalRef * 0.5f), 0.6f, 6.5f) * sensMul;
+            return isAudible;
+        }
 
-            int stride = FftSize / WaveformPoints;
+        /// <summary>外部僅提供 FFT 幅度譜時（如獨佔模式），以 8 組諧波合成流暢時域波形供示波器風格使用。</summary>
+        private void SynthesizeWaveformFromBands(bool isAudible, float frameSec)
+        {
+            _synthWavePhase += frameSec * 14f;
+            if (_synthWavePhase > MathF.PI * 200f) _synthWavePhase -= MathF.PI * 200f;
+
             lock (_publishLock)
             {
+                if (!isAudible)
+                {
+                    float decay = MathF.Exp(-frameSec * 12f);
+                    for (int i = 0; i < WaveformPoints; i++) _publishedWave[i] *= decay;
+                    return;
+                }
+
                 for (int i = 0; i < WaveformPoints; i++)
                 {
-                    float s = _ring[(readStart + i * stride) % RingCapacity];
-                    float normalized = isAudible ? MathF.Tanh(s * waveGain) : 0f;
+                    float x = i / (float)(WaveformPoints - 1);
+                    float sum = 0f;
+                    for (int h = 0; h < 8; h++)
+                    {
+                        float amp = _bandEnv[h * 4 + 1];
+                        float freq = (h + 1) * 1.5f;
+                        sum += amp * MathF.Sin(x * MathF.PI * 2f * freq + _synthWavePhase * (1f + h * 0.35f));
+                    }
+                    float normalized = MathF.Tanh(sum * 0.42f);
                     _publishedWave[i] = _publishedWave[i] * 0.35f + normalized * 0.65f;
                 }
             }

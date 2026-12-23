@@ -27,8 +27,6 @@ namespace MusicBeePlugin
                     CopyMemory(ref this, apiInterfacePtr, 604);
                 else if (MusicBeeVersion == MusicBeeVersion.v2_5)
                     CopyMemory(ref this, apiInterfacePtr, 648);
-                else if (MusicBeeVersion == MusicBeeVersion.v3_0)
-                    CopyMemory(ref this, apiInterfacePtr, 652);
                 else
                     CopyMemory(ref this, apiInterfacePtr, Marshal.SizeOf(this));
             }
@@ -139,6 +137,7 @@ namespace MusicBeePlugin
             public Player_SetReplayGainModeDelegate Player_SetReplayGainMode;
             public Player_QueueRandomTracksDelegate Player_QueueRandomTracks;
             public Setting_GetDataFlowDelegate Setting_GetDataFlow;
+            public NowPlayingList_GetNextIndexDelegate NowPlayingList_GetNextIndex;
             public NowPlaying_GetArtistPictureDelegate NowPlaying_GetArtistPicture;
             public NowPlaying_GetArtworkDelegate NowPlaying_GetDownloadedArtwork;
             public MB_ShowNowPlayingAssistantDelegate MB_ShowNowPlayingAssistant;
@@ -184,7 +183,7 @@ namespace MusicBeePlugin
             public Playlist_QueryFilesExDelegate Playlist_QueryFilesEx;
         }
 
-        [DllImport("kernel32.dll")]
+        [DllImport("kernel32.dll", EntryPoint = "RtlMoveMemory")]
         private static extern void CopyMemory(ref MusicBeeApiInterface hpvDest, IntPtr hpvSource, int cbCopy);
 
         public enum MusicBeeVersion { v2_0 = 0, v2_1 = 1, v2_2 = 2, v2_3 = 3, v2_4 = 4, v2_5 = 5, v3_0 = 6 }
@@ -319,6 +318,7 @@ namespace MusicBeePlugin
         public delegate int NowPlaying_GetSpectrumDataDelegate(float[] fftData);
         public delegate bool NowPlaying_GetSoundGraphDelegate(float[] graphData);
         public delegate int NowPlayingList_GetCurrentIndexDelegate();
+        public delegate int NowPlayingList_GetNextIndexDelegate(int offset);
         public delegate string NowPlayingList_GetFileUrlDelegate(int index);
         public delegate string NowPlayingList_GetFilePropertyDelegate(int index, int type);
         public delegate string NowPlayingList_GetFileTagDelegate(int index, MetaDataType field);

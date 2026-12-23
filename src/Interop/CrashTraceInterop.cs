@@ -195,24 +195,24 @@ namespace FluentMonitor
             }
         }
 
-        /// <summary>Installed from <see cref="CrashReporter.Install"/> (App's static ctor), i.e.
-        /// before Main — a native fault during startup must land here too. Never throws.</summary>
+        /// <summary>Installed from <see cref="CrashReporter.Install"/> (App's static ctor).
+        /// NOTE: Do NOT call <c>AddVectoredExceptionHandler</c> with a managed delegate in CoreCLR (.NET 8):
+        /// whenever any thread in Cooperative GC mode (<c>PreemptiveGCDisabled == true</c>) hits a
+        /// hardware/software exception (such as a caught <c>NullReferenceException</c>, stack guard probe,
+        /// or GC write-watch fault), Windows invokes the first VEH before CoreCLR can switch GC mode,
+        /// causing CoreCLR's Reverse P/Invoke stub to immediately abort the process at
+        /// <c>coreclr!ReversePInvokeBadTransition</c> (<c>0x80131506</c>).
+        /// The per-thread <see cref="NoteMessage"/> / <see cref="NoteStep"/> / <see cref="NoteTrim"/>
+        /// ring buffers remain active for the stall watchdog and managed crash diagnostics.</summary>
         public static void Install()
         {
-            if (_handlerDelegate != null) return;
+            if (_path != null) return;
             try
             {
                 _path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "logs", "native-crash.log");
-                _handlerDelegate = Handler;
-                if (AddVectoredExceptionHandler(1, _handlerDelegate) == IntPtr.Zero)
-                    Logger.Warn("原生崩溃跟踪：AddVectoredExceptionHandler 失败——原生崩溃仍不会留下记录");
-                else
-                    Logger.Info("原生崩溃跟踪已安装（VEH）——原生崩溃将记录到 logs/native-crash.log");
+                Logger.Info("原生崩溃跟踪：已停用托管 VEH 委派（避免 CoreCLR ReversePInvokeBadTransition 0x80131506），保留執行緒步驟與訊息軌跡");
             }
-            catch (Exception ex)
-            {
-                Logger.Warn("原生崩溃跟踪：安装失败（" + ex.Message + "）——原生崩溃仍不会留下记录");
-            }
+            catch { }
         }
 
         // The VEH gets a PVOID to an EXCEPTION_POINTERS = { EXCEPTION_RECORD*; CONTEXT* }.
@@ -357,6 +357,7 @@ namespace FluentMonitor
                 case 0xC0000409:   // fail fast
                 case 0xC0000417:   // invalid CRT parameter
                 case 0xC000041D:   // unhandled exception in a callback (the WndProc case, gotcha §3)
+                case 0x80131506:   // COR_E_EXECUTIONENGINE — CoreCLR fatal internal error
                     return true;
                 default:
                     return false;
