@@ -99,6 +99,18 @@ namespace FluentMonitor
             }
         }
 
+        /// <summary>Re-anchor the SRUM diff baseline without unregistering the live SRUM
+        /// callback (gotchas §15) when the Network detail popup re-opens after idling.</summary>
+        public void ResetRateBaseline()
+        {
+            _hasPrev = false;
+            _prev = null;
+            _lastTicks = 0;
+            _consumedVersion = 0;
+            _lastRates.Clear();
+            _lastActive.Clear();
+        }
+
         /// <summary>Stop this instance's SRUM session. False means native unregistration
         /// failed: the original handle is retained for a bounded retry by SamplingController.</summary>
         public bool Shutdown()

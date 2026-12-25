@@ -184,10 +184,27 @@ namespace FluentMonitor
         // the metric's delta baselines (see Sample).
         private int _lastMask = MaskAll;
 
+        // Currently open / pinned detail popup columns (same MaskCpu..MaskNet bits).
+        // 0 = all detail popups closed → skip heavy detail-only samplers (NTQSI process walk,
+        // PDH wildcard GPU Engine(*), SCM service RPC, ICMP ping, Clash HTTP, LHM SuperIO/SMART).
+        private volatile int _activeDetailMask;
+        private bool _lastNeedProcWalk;
+        private bool _lastNeedNetDetail;
+
         /// <summary>Thread-safe: replace the per-metric sampling mask (<see cref="MaskCpu"/>
         /// …). Applied on the next tick and re-applied whenever SamplingController
         /// has to reconstruct the sampler after a failure.</summary>
         public void SetEnabledMask(int mask) => _enabledMask = mask;
+
+        /// <summary>Thread-safe: report which detail popup columns are currently open or pinned
+        /// (0 = idle taskbar only). Detail-exclusive samplers wake on demand.</summary>
+        public void SetActiveDetailMask(int mask)
+        {
+            _activeDetailMask = mask;
+            bool netActive = (mask & MaskNet) != 0 && (_enabledMask & MaskNet) != 0;
+            _netInfo.SetActive(netActive);
+            _clash.SetActive(netActive);
+        }
 
         // 设置 → 采样项目 → 合并相同程序 — same volatile single-writer contract as
         // _enabledMask (written via TaskbarWindow.SetMergeSamePathProcesses). Read each
@@ -327,6 +344,8 @@ namespace FluentMonitor
             bool released = _procNet.Shutdown();
             bool netStopped = _netInfo.Shutdown();
             bool clashStopped = _clash.Shutdown();
+            _procCpu.Shutdown();
+            _summary.Shutdown();
             _gpu.Shutdown();
             _procGpu.Shutdown();
             _nvmlGpu.Shutdown();
@@ -364,6 +383,7 @@ namespace FluentMonitor
         public SystemSnapshot Sample()
         {
             int mask = _enabledMask;         // one volatile read, consistent for the tick
+            int detailMask = _activeDetailMask & mask;
             bool mergeByPath = _mergeByPath; // same — one read; feeds all three per-process samplers
             int prev = _lastMask;
             _lastMask = mask;
@@ -373,6 +393,13 @@ namespace FluentMonitor
             bool diskOn = (mask & MaskDisk) != 0;
             bool gpuOn = (mask & MaskGpu) != 0;
             bool netOn = (mask & MaskNet) != 0;
+
+            bool cpuDetail = (detailMask & MaskCpu) != 0;
+            bool ramDetail = (detailMask & MaskRam) != 0;
+            bool diskDetail = (detailMask & MaskDisk) != 0;
+            bool gpuDetail = (detailMask & MaskGpu) != 0;
+            bool netDetail = (detailMask & MaskNet) != 0;
+            bool needProcWalk = detailMask != 0;
 
             // A metric that was JUST re-enabled this tick has stale delta baselines (its
             // samplers weren't called while off — a first Sample now would average the
@@ -385,33 +412,37 @@ namespace FluentMonitor
             bool gpuPrime = gpuOn && (prev & MaskGpu) == 0;
             bool netPrime = netOn && (prev & MaskNet) == 0;
 
-            // svchost → 服务 naming: refresh the PID→services map once per tick (one
-            // EnumServicesStatusExW RPC — same one-call-per-tick budget as the process
-            // walk below) whenever at least one metric is on.
-            if (mask != 0) Timed("服务名刷新(EnumServicesStatusExW)", () => _serviceHosts.Refresh());
-
-            // The shared per-process walk feeds the CPU/RAM/磁盘 top lists, the CPU footer
-            // counts, RAM's "(compressed)" and the PID→name map for the net/GPU per-process
-            // samplers — run it unless EVERYTHING is off (it is the most expensive sampler).
-            var proc = mask != 0 ? Timed("进程枚举(NtQuerySystemInformation)", () => _procCpu.Sample(mergeByPath)) : default(ProcessSample);
-            var pidToName = proc.PidToName;
+            // 詳情專屬進程遍歷與 SCM 服務名刷新：無任何詳情浮窗開啟時完全跳過（並釋放 1–2 MiB NTQSI 緩衝區），
+            // 開窗瞬間恢復採樣並由 SamplingController 安排 350ms 快速補幀出速率。
+            ProcessSample proc = default(ProcessSample);
+            Dictionary<int, string> pidToName = null;
+            if (needProcWalk)
+            {
+                Timed("服务名刷新(EnumServicesStatusExW)", () => _serviceHosts.Refresh());
+                proc = Timed("进程枚举(NtQuerySystemInformation)", () => _procCpu.Sample(mergeByPath));
+                pidToName = proc.PidToName;
+            }
+            else if (_lastNeedProcWalk)
+            {
+                _procCpu.ReleaseIdleResources();
+            }
+            _lastNeedProcWalk = needProcWalk;
 
             var snapshot = new SystemSnapshot { NetInfo = NetInfo.Empty };
 
             // Hardware sensors live OUTSIDE the CPU sampling switch: the pack has its own
             // demand window, and a user may want 功耗/風扇/主板溫度 without the per-process
             // CPU list. Tick() costs a few comparisons unless a consumer refreshed it.
-            // A taskbar row showing the temperature is itself a consumer (it has no per-tick
-            // UI refresh to hang a demand on), so it keeps the window alive from here.
+            // 僅工作列顯示 CPU 溫度（無 CPU/磁碟詳情窗）時，只更新 CPU 單節點（跳過 SuperIO 與硬碟 SMART）。
             if (_cpuTempForTaskbar) _sensors.Demand();
-            SensorReading pack = _sensors.Tick();
+            bool fullHardwareDetail = cpuDetail || diskDetail;
+            SensorReading pack = _sensors.Tick(fullHardwareDetail);
             snapshot.CpuTempValid = pack.Valid && !double.IsNaN(pack.CpuCelsius);
             snapshot.CpuTempCelsius = snapshot.CpuTempValid ? pack.CpuCelsius : 0;
             snapshot.CpuTempSource = pack.CpuSource;
 
-            // GPU extras (功耗/频率/风扇) come from NVML, not LHM: sub-microsecond per call and
-            // no 2 s latency. Never allocated while there is no NVIDIA adapter.
-            SensorEntry[] nvml = gpuOn ? _nvmlGpu.Read() : Array.Empty<SensorEntry>();
+            // GPU extras (功耗/频率/风扇) 僅顯示於 GPU 詳情頁，待機無須每 tick 呼叫 NVML
+            SensorEntry[] nvml = (gpuOn && gpuDetail) ? _nvmlGpu.Read() : Array.Empty<SensorEntry>();
             SensorEntry[] packEntries = pack.Entries ?? Array.Empty<SensorEntry>();
             if (packEntries.Length == 0) snapshot.Sensors = nvml;
             else if (nvml.Length == 0) snapshot.Sensors = packEntries;
@@ -426,7 +457,7 @@ namespace FluentMonitor
             if (cpuOn)
             {
                 var cpu = Timed("CPU(PDH)", () => _cpu.Sample());
-                var summary = Timed("系统摘要(注册表/NTQSI)", () => _summary.Sample());
+                var summary = cpuDetail ? Timed("系统摘要(注册表/NTQSI)", () => _summary.Sample()) : default(SystemSummarySample);
                 if (!cpuPrime)
                 {
                     snapshot.CpuPercent = cpu.CpuPercent;
@@ -436,23 +467,23 @@ namespace FluentMonitor
                     snapshot.CpuMhz = cpu.CpuMhz;
                     snapshot.CpuCurrentMhz = summary.CurrentMhz;
                     snapshot.NumLogicalProcessors = cpu.NumLogicalProcessors;
-                    // System summary (clock + uptime from the summary sampler; process/thread/
-                    // handle totals from the per-process enumeration)
                     snapshot.ProcessCount = proc.ProcessCount;
                     snapshot.ThreadCount = proc.ThreadCount;
                     snapshot.HandleCount = proc.HandleCount;
                     snapshot.UptimeMs = summary.UptimeMs;
-                    snapshot.TopProcesses = proc.TopProcesses;
+                    snapshot.TopProcesses = proc.TopProcesses ?? new List<ProcessInfo>();
                 }
             }
 
             if (ramOn)
             {
                 var ram = Timed("内存(GlobalMemoryStatusEx)", () => _ram.Sample());
-                var memDetail = Timed("内存明细(NTQSI class-2/80)", () => _memDetail.Sample());
-                // Compressed bytes come from the "Memory Compression" process found during the
-                // process walk (not from a memory counter) — that is Task Manager's "(compressed)".
-                memDetail.CompressedBytes = proc.CompressedBytes;
+                MemoryDetail memDetail = default(MemoryDetail);
+                if (ramDetail)
+                {
+                    memDetail = Timed("内存明细(NTQSI class-2/80)", () => _memDetail.Sample());
+                    memDetail.CompressedBytes = proc.CompressedBytes;
+                }
                 if (!ramPrime)
                 {
                     snapshot.RamPercent = ram.RamPercent;
@@ -460,34 +491,32 @@ namespace FluentMonitor
                     snapshot.UsedRamGb = ram.UsedRamGb;
                     snapshot.RamHistory = ram.RamHistory;
                     snapshot.MemoryDetail = memDetail;
-                    snapshot.TopMemoryProcesses = proc.TopMemoryProcesses;
+                    snapshot.TopMemoryProcesses = proc.TopMemoryProcesses ?? new List<ProcessInfo>();
                 }
             }
 
             if (netOn)
             {
                 var (netUp, netDown, netAdapter, netUpHist, netDownHist) = Timed("网络速率(GetIfTable2)", () => _net.Sample(_netAdapterId));
-                // Hand the Clash/Mihomo endpoint to the controller poller (cheap volatile
-                // writes; its background thread retargets on change) — the integration off
-                // → null (the poll thread idles); an unset address → the conventional
-                // 127.0.0.1:9090 default — and take its latest per-process proxy rates for
-                // the net sampler to append as standalone "Clash"-tagged rows (no dedup
-                // against the SRUM rows).
                 _clash.SetEndpoint(
                     !_clashEnabled ? null
                     : string.IsNullOrWhiteSpace(_clashApiAddress) ? ClashSampler.DefaultAddress
                     : _clashApiAddress, _clashApiSecret);
-                // The network sampler's SRUM records carry only a PID; hand it the walk's
-                // PID→ImageName map so it can name processes (incl. PPL-protected ones it can't
-                // OpenProcess) without enumerating processes itself.
-                var procNet = Timed("进程网络(SRUM 实时 API)", () => _procNet.Sample(pidToName, mergeByPath, _clash.Latest));
-                // Hand the current adapter to the connection-info sampler — its background
-                // thread does the slow work; Sample() below is just a volatile read.
                 _netInfo.Adapter = _net.CurrentAdapter;
-                // Same hand-off for the 公网 IP lookup switch (cheap volatile write; the
-                // poll thread drops its cached address and stops BOTH the HTTP queries
-                // and the 公网延迟 ICMP probe on off).
                 _netInfo.PublicIpLookupEnabled = _publicIpLookupEnabled;
+
+                // 網路詳情頁關閉時休眠 ICMP Ping 與 Clash HTTP 輪詢，並跳過 SRUM 每 tick 排序整理（保留單次註冊 §15）
+                _netInfo.SetActive(netDetail);
+                _clash.SetActive(netDetail);
+
+                List<ProcessInfo> procNet = null;
+                if (netDetail)
+                {
+                    if (!_lastNeedNetDetail) _procNet.ResetRateBaseline();
+                    procNet = Timed("进程网络(SRUM 实时 API)", () => _procNet.Sample(pidToName, mergeByPath, _clash.Latest));
+                }
+                _lastNeedNetDetail = netDetail;
+
                 if (!netPrime)
                 {
                     snapshot.NetUpBytesPerSec = netUp;
@@ -495,18 +524,16 @@ namespace FluentMonitor
                     snapshot.NetAdapterName = netAdapter;
                     snapshot.NetUpHistory = netUpHist;
                     snapshot.NetDownHistory = netDownHist;
-                    snapshot.NetInfo = _netInfo.Sample();
-                    snapshot.TopNetProcesses = procNet;
+                    snapshot.NetInfo = netDetail ? _netInfo.Sample() : NetInfo.Empty;
+                    snapshot.TopNetProcesses = procNet ?? new List<ProcessInfo>();
                 }
             }
             else
             {
-                // Idle the connection-info poll thread: a null adapter makes its PollOnce
-                // publish NetInfo.Empty and do nothing else (the SRUM callback keeps
-                // accumulating — bounded per-PID; the re-enable prime re-baselines it).
+                _lastNeedNetDetail = false;
+                _netInfo.SetActive(false);
                 _netInfo.Adapter = null;
-                // Same for the Clash/Mihomo poller: no endpoint → its thread sleeps with
-                // zero network activity.
+                _clash.SetActive(false);
                 _clash.SetEndpoint(null, null);
             }
 
@@ -521,20 +548,21 @@ namespace FluentMonitor
                     snapshot.DiskPercent = disk.HeadlinePercent;
                     snapshot.DiskHistory = disk.History;
                     snapshot.Disks = disk.Disks;
-                    snapshot.TopDiskProcesses = proc.TopDiskProcesses;
+                    snapshot.TopDiskProcesses = proc.TopDiskProcesses ?? new List<ProcessInfo>();
                 }
             }
 
             if (gpuOn)
             {
-                // Per-process GPU% (PDH) runs FIRST: when GpuSampler flagged
-                // NeedsPdhEngineData (Win10 — no IDXCoreAdapter1, and drivers like VMware
-                // SVGA 3D report DXCore's engine-running-time state unsupported), the
-                // collect below also publishes the per-(adapter, engine) map that
-                // GpuSampler.Sample then reads as its utilization/name fallback.
-                var procGpu = Timed("进程 GPU(PDH)", () => _procGpu.Sample(pidToName, mergeByPath, _gpu.NeedsPdhEngineData));
+                // Win11 總覽走 DXCore（NeedsPdhEngineData=false）；僅當 GPU 詳情頁開啟或 Win10 需要 PDH fallback 時
+                // 才查詢昂貴的 PDH \GPU Engine(*)\Utilization Percentage 萬用字元計數器。
+                bool needProcGpu = gpuDetail || _gpu.NeedsPdhEngineData;
+                var procGpu = needProcGpu
+                    ? Timed("进程 GPU(PDH)", () => _procGpu.Sample(pidToName, mergeByPath, _gpu.NeedsPdhEngineData))
+                    : new List<ProcessInfo>();
                 var gpu = Timed("GPU(DXCore QueryState)", () => _gpu.Sample(
-                    (MetricDisplayMode)_gpuDisplayMode, _gpuDisplayIndex, _gpuTempIndex, _procGpu.EngineMap));
+                    (MetricDisplayMode)_gpuDisplayMode, _gpuDisplayIndex, _gpuTempIndex,
+                    _gpu.NeedsPdhEngineData ? _procGpu.EngineMap : null));
                 if (!gpuPrime)
                 {
                     snapshot.GpuAvailable = gpu.Available;
@@ -572,14 +600,15 @@ namespace FluentMonitor
             });
 
             // svchost.exe rows → service/group names (ServiceHostMap), applied HERE on the
-            // final lists — after every sampler's merge — because ProcessListMerger exempts
-            // svchost by its "svchost.exe" row name; renaming inside a sampler would let all
-            // same-path svchost instances collapse into one merged row.
-            _serviceHosts.ApplyTo(snapshot.TopProcesses);
-            _serviceHosts.ApplyTo(snapshot.TopMemoryProcesses);
-            _serviceHosts.ApplyTo(snapshot.TopDiskProcesses);
-            _serviceHosts.ApplyTo(snapshot.TopNetProcesses);
-            _serviceHosts.ApplyTo(snapshot.TopGpuProcesses);
+            // final lists — after every sampler's merge — only when detail process lists were built.
+            if (needProcWalk)
+            {
+                _serviceHosts.ApplyTo(snapshot.TopProcesses);
+                _serviceHosts.ApplyTo(snapshot.TopMemoryProcesses);
+                _serviceHosts.ApplyTo(snapshot.TopDiskProcesses);
+                _serviceHosts.ApplyTo(snapshot.TopNetProcesses);
+                _serviceHosts.ApplyTo(snapshot.TopGpuProcesses);
+            }
 
             return snapshot;
         }

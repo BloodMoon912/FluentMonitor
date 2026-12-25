@@ -1,3 +1,23 @@
+## v26.12.26
+
+### 最佳化
+
+ 1. **全面降低常駐 CPU、GPU 與工作管理員「電源用量」（從「非常高」降至「非常低／低」）**：
+    - **桌面音樂條硬體加速＋半解析度光暈**：將 60 FPS 桌面音樂條改回優先使用硬體 D3D11（失敗才回退無執行緒池 WARP），霓虹光暈改為 1/2 解析度離屏目標搭配 `D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED` 與 `D2D1_BORDER_MODE_HARD`（像素工作量降為 1/4、前景維持原生銳利度），並於無圓角 LED 時直接呼叫 `FillRectangle` 與快取筆刷色值；`PacerThreadLoop` 改為事件喚醒消除靜音 20 ms 空轉。
+    - **低頻工作列覆蓋層零 WARP 執行緒池**：`TaskbarWindow` 與 `MediaTaskbarWindow` 建立 WARP 裝置時加入 `D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS`，直接省去 32 條常駐軟體光柵化執行緒，並將低頻計時器改為 `SetCoalescableTimer` 合併喚醒。
+    - **工作列媒體／歌詞跑馬燈離屏快取**：於切歌上傳封面時一次性預烘焙抗鋸齒圓角（移除每幀 `CreateRoundedRectangleGeometry`＋`PushLayer`）；超寬歌名與歌詞採離屏 `ID2D1Bitmap1`（`CachedTextStrip`）快取、常態 30 FPS 整數像素步進與單槽異動重繪（懸停／換句過渡維持 60 FPS、靜止 0 FPS）。
+    - **事件驅動 WASAPI 擷取＋幀對齊 SIMD FFT＋MusicBee 二進位橋接（`mb_FluentMonitorBridge.dll` v1.5.0）**：Device 與 Process Loopback 優先啟用官方 `AUDCLNT_STREAMFLAGS_EVENTCALLBACK`（靜音 0% CPU）；FFT 依目標幀率對齊並以 `Vector<float>` 向量化；MusicBee 僅在獨佔模式（Loopback 連續無聲 ≥ 600 ms）時按需切換零配置二進位 PCM 訊框（`spectrum=2`，完整向下相容 v1.4.0 JSON），非獨佔模式零 Pipe PCM 流量。
+    - **詳情專屬採樣按需閘門＋選擇性 LHM 更新＋執行緒級 EcoQoS**：工作列待機態僅保留總覽指標、60 秒歷史曲線與 24 小時紀錄，跳過 NTQSI 進程遍歷（並釋放 1–2 MiB 複用緩衝）、SCM、PDH `\GPU Engine(*)`、記憶體細節、ICMP Ping、Clash HTTP 與 LHM 主機板 SuperIO／硬碟 SMART（並關閉無用之 `IsMemoryEnabled`）；點開或釘選詳情窗時即時喚醒 Prime 並於 ~350 ms 補齊速率；背景採樣與網路執行緒套用 Windows 11 執行緒級 EcoQoS（`SetThreadInformation(ThreadPowerThrottling)`）。
+
+### 新增
+
+ 1. **桌面音樂條精準矩形遮蔽暫停與鎖屏暫停**：新增「設定 → 桌面音樂條 → 效能與省電 → 視窗遮擋時暫停」（`audioVisualizer.pauseWhenOccluded`，預設開啟），仿 Lively Wallpaper 9 道頂層視窗過濾管線（含 `DWMWA_CLOAKED` 排除其他虛擬桌面、`DWMWA_EXTENDED_FRAME_BOUNDS` 扣除陰影與 64-bit 16×4 網格並集覆蓋）搭配 `SessionSwitch` 鎖屏事件，桌面音樂條被不透明視窗完全覆蓋時自動同步暫停渲染、WASAPI 擷取與 MusicBee 推流，露出後即時恢復（含三語本地化字串）。
+
+### 修復
+
+ 1. **修復按需採樣下詳情浮窗（尤以 GPU／網路頁）高佔用程序列遭裁切的問題**：將 `DetailWindowUi.FitToContent` 由一次性 `_fitChecked` 改為動態自適應——內容增高永遠即時展開、縮矮需待開窗後收到新快照滿 1.2 秒並連續 2 tick 確認（保護短螢幕分節模式不被誤縮），並為 `DetailWindowHost` 新增 `ResizeInPlace` 使釘選浮窗原位調整高度不跳回工作列。
+ 2. **修復 `SystemSummarySampler` 關閉時未釋放 PDH Query 句柄之洩漏**。
+
 ## v26.12.25
 
 ### 新增

@@ -57,6 +57,16 @@ namespace FluentMonitor
             }
         }
 
+        public void Shutdown()
+        {
+            if (_pdhQuery != IntPtr.Zero)
+            {
+                try { SystemInfo.PdhCloseQuery(_pdhQuery); } catch { }
+                _pdhQuery = IntPtr.Zero;
+            }
+            _perfCounter = IntPtr.Zero;
+        }
+
         public SystemSummarySample Sample()
         {
             return new SystemSummarySample

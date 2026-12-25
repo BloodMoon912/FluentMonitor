@@ -1785,7 +1785,7 @@ namespace FluentMonitor
             // nothing (the per-tick silence rule does not apply here).
             step("嵌入/显示");
 
-            WindowInterop.SetTimer(hwnd, (IntPtr)TIMER_ID, (uint)_sampleIntervalMs, IntPtr.Zero);
+            PowerInterop.SetCoalescableTimerOrFallback(hwnd, (IntPtr)TIMER_ID, (uint)_sampleIntervalMs, 50);
             // Classical only: the 100ms band re-dock poll (explorer re-expands the band
             // as windows open/close — see TIMER_ID_POS).
             if (classical)
@@ -2816,10 +2816,14 @@ namespace FluentMonitor
                 IComObject<ID3D11DeviceContext> deviceContext = null;
                 try
                 {
+                    // 1 Hz 純文字覆蓋層加上 PREVENT_INTERNAL_THREADING_OPTIMIZATIONS，
+                    // 禁止 WARP 建立 16 條背景光柵化執行緒（Microsoft Learn 官方旗標），
+                    // 在呼叫 STA 上同步繪製 <0.3ms，大幅壓低進程執行緒數與背景喚醒。
                     s.D3dDevice = D3D11Functions.D3D11CreateDevice(
                         null,
                         D3D_DRIVER_TYPE.D3D_DRIVER_TYPE_WARP,
-                        D3D11_CREATE_DEVICE_FLAG.D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        D3D11_CREATE_DEVICE_FLAG.D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                            | D3D11_CREATE_DEVICE_FLAG.D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
                         out deviceContext);
                 }
                 catch (Exception warpEx)
@@ -5613,7 +5617,7 @@ namespace FluentMonitor
                     if (s != null && s.Owner != null)
                     {
                         WindowInterop.KillTimer(hwnd, (IntPtr)TIMER_ID);
-                        WindowInterop.SetTimer(hwnd, (IntPtr)TIMER_ID, (uint)s.Owner._sampleIntervalMs, IntPtr.Zero);
+                        PowerInterop.SetCoalescableTimerOrFallback(hwnd, (IntPtr)TIMER_ID, (uint)s.Owner._sampleIntervalMs, 50);
                     }
                     return IntPtr.Zero;
                 }

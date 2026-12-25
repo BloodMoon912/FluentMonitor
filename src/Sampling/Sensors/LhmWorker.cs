@@ -32,8 +32,8 @@ namespace FluentMonitor
             {
                 IsCpuEnabled = true,
                 IsMotherboardEnabled = true,
-                IsMemoryEnabled = true,
-                IsStorageEnabled = true,      // 磁盘温度 (needs elevation; the app always runs elevated)
+                IsMemoryEnabled = false,      // GroupOf() 不發布 Memory 節點，關閉以省去每 2s 白做工的 Update()
+                IsStorageEnabled = true,      // 磁盘温度 (僅詳情頁開啟時選擇性 Update，避免待機輪詢 SMART)
                 IsControllerEnabled = false,  // fan controllers are the most fragile part of LHM
                 IsGpuEnabled = false,         // see the class comment
                 IsNetworkEnabled = false,
@@ -50,9 +50,39 @@ namespace FluentMonitor
             return _units.Count > 0;
         }
 
-        public SensorReading Read()
+        public SensorReading Read(bool cpuOnly = false)
         {
             if (_units.Count == 0) return default(SensorReading);
+
+            // 待機僅工作列顯示 CPU 溫度時：只更新 _cpu 單一節點（微秒級 MSR/SMU 讀取），
+            // 完全跳過主機板 SuperIO Port I/O 與所有實體硬碟 SMART IOCTL。
+            if (cpuOnly)
+            {
+                if (_cpu == null) return default(SensorReading);
+                _cpu.Update();
+                double pkg = double.NaN;
+                double hot = double.NaN;
+                foreach (ISensor s in _cpu.Sensors)
+                {
+                    if (!s.Value.HasValue || s.SensorType != SensorType.Temperature) continue;
+                    double v = s.Value.Value;
+                    bool isPkg = s.Name.IndexOf("Tctl", StringComparison.OrdinalIgnoreCase) >= 0
+                              || s.Name.IndexOf("Tdie", StringComparison.OrdinalIgnoreCase) >= 0
+                              || s.Name.IndexOf("Package", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (isPkg && (double.IsNaN(pkg) || v > pkg)) pkg = v;
+                    if (double.IsNaN(hot) || v > hot) hot = v;
+                }
+                double temp = !double.IsNaN(pkg) ? pkg : hot;
+                if (!double.IsNaN(temp) && (temp < 5 || temp > 125)) temp = double.NaN;
+                if (double.IsNaN(temp)) return default(SensorReading);
+                return new SensorReading
+                {
+                    Valid = true,
+                    CpuCelsius = temp,
+                    CpuSource = !double.IsNaN(pkg) ? "LHM(Tctl/Tdie)" : "LHM(max core)",
+                    Entries = Array.Empty<SensorEntry>(),
+                };
+            }
 
             for (int i = 0; i < _units.Count; i++) _units[i].Update();
 

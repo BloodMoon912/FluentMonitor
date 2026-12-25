@@ -370,6 +370,59 @@ namespace FluentMonitor.UI.SystemUi
         }
 
         /// <summary>
+        /// Resizes a visible (typically pinned) window in place without re-anchoring it to the
+        /// taskbar. Keeps the client top-left stationary and clamps only if growing would push the
+        /// window past the current monitor's work area.
+        /// </summary>
+        internal void ResizeInPlace(int widthPx, int heightPx)
+        {
+            if (_disposed || _window == null || _hwnd == IntPtr.Zero || !_visible)
+            {
+                return;
+            }
+
+            try
+            {
+                int w = Math.Max(1, widthPx);
+                int h = Math.Max(1, heightPx);
+                var origin = new WindowInterop.POINT { x = 0, y = 0 };
+                bool haveOrigin = WindowInterop.ClientToScreen(_hwnd, ref origin);
+
+                ResizeClient(new SizeInt32(w, h));
+
+                if (!haveOrigin)
+                {
+                    return;
+                }
+
+                IntPtr monitor = WindowInterop.MonitorFromWindow(_hwnd, WindowInterop.MONITOR_DEFAULTTONEAREST);
+                if (monitor != IntPtr.Zero)
+                {
+                    var info = new WindowInterop.MONITORINFO
+                    {
+                        cbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(WindowInterop.MONITORINFO)),
+                    };
+                    if (WindowInterop.GetMonitorInfoW(monitor, ref info))
+                    {
+                        WindowInterop.RECT work = info.rcWork;
+                        int left = origin.x;
+                        int top = origin.y;
+                        if (left + w > work.right) left = Math.Max(work.left, work.right - w);
+                        if (top + h > work.bottom) top = Math.Max(work.top, work.bottom - h);
+                        if (left != origin.x || top != origin.y)
+                        {
+                            PlaceClient(left, top);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.WarnOnce("detail-resize-inplace", "原位调整详情浮窗尺寸失败", ex);
+            }
+        }
+
+        /// <summary>
         /// Moves the window so its CLIENT area (not its frame) starts at the given screen point. The
         /// frame offsets come from the window itself instead of a guessed border width, so this keeps
         /// working across DPI scales and themes.

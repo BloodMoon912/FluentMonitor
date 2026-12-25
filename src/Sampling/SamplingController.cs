@@ -13,6 +13,7 @@ namespace FluentMonitor
     internal sealed class SamplingController
     {
         private const int DefaultSampleIntervalMs = 1000;
+        private const int DetailPrimeFollowUpMs = 350;
         private const int MinSampleIntervalMs = 250;
         private const int MaxSampleIntervalMs = 10000;
         private const int InitialRebuildDelayMs = 1000;
@@ -25,11 +26,13 @@ namespace FluentMonitor
         private Thread _thread;
         private volatile bool _stopping;
         private volatile bool _sampleRequested;
+        private volatile bool _detailFollowUpPending;
         private volatile SystemSampler _sampler;
         private volatile SystemSnapshot _latestSnapshot;
 
         private volatile int _sampleIntervalMs = DefaultSampleIntervalMs;
         private volatile int _enabledMask = SystemSampler.MaskAll;
+        private volatile int _activeDetailMask;
         private volatile bool _mergeByPath;
         private volatile int _diskDisplayMode;
         private volatile int _diskDisplayIndex;
@@ -111,6 +114,25 @@ namespace FluentMonitor
                 _sampler?.SetEnabledMask(mask);
             }
             RequestImmediateSample();
+        }
+
+        /// <summary>Update which detail popup columns are open/pinned (0 = all closed).
+        /// Newly opened columns immediately prime baselines and schedule one fast (~350ms)
+        /// follow-up tick so rate-based process lists populate without waiting a full interval.</summary>
+        public void SetActiveDetailMask(int detailMask)
+        {
+            bool newlyOpened;
+            lock (_samplerSync)
+            {
+                newlyOpened = (detailMask & ~_activeDetailMask) != 0;
+                _activeDetailMask = detailMask;
+                _sampler?.SetActiveDetailMask(detailMask);
+            }
+            if (newlyOpened)
+            {
+                _detailFollowUpPending = true;
+                RequestImmediateSample();
+            }
         }
 
         public void SetMergeByPath(bool on)
@@ -231,9 +253,10 @@ namespace FluentMonitor
 
         private void SamplingLoop()
         {
+            PowerInterop.SetCurrentThreadEcoQoS(true);
             NativeThreadId = (int)CrashTrace.CurrentNativeThreadId();
             LastTickTickCount = (long)SystemInfo.GetTickCount64();
-            Logger.Info("采样线程已启动（STA）");
+            Logger.Info("采样线程已启动（STA，EcoQoS）");
 
             int failures = 0;
             try
@@ -289,6 +312,7 @@ namespace FluentMonitor
         private void ApplyConfiguration(SystemSampler sampler)
         {
             sampler.SetEnabledMask(_enabledMask);
+            sampler.SetActiveDetailMask(_activeDetailMask);
             sampler.SetMergeByPath(_mergeByPath);
             sampler.SetDiskDisplay(_diskDisplayMode, _diskDisplayIndex);
             sampler.SetGpuDisplay(_gpuDisplayMode, _gpuDisplayIndex);
@@ -327,10 +351,17 @@ namespace FluentMonitor
 
         private void WaitForNextSample()
         {
+            int targetInterval = _sampleIntervalMs;
+            if (_detailFollowUpPending)
+            {
+                _detailFollowUpPending = false;
+                targetInterval = Math.Min(targetInterval, DetailPrimeFollowUpMs);
+            }
+
             long start = Stopwatch.GetTimestamp();
             while (!_stopping && !_sampleRequested)
             {
-                int interval = _sampleIntervalMs;
+                int interval = Math.Min(targetInterval, _sampleIntervalMs);
                 long elapsed = ElapsedMilliseconds(start);
                 if (elapsed >= interval) return;
 

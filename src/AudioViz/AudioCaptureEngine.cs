@@ -25,10 +25,13 @@ namespace FluentMonitor
         private const int ReconcileEmptyIntervalMs = 1000;
         private const long ExternalFftStaleMs = 260;
         private const long WasapiGraceMs = 220;
+        private const long ExclusiveFallbackDelayMs = 600;
 
         private readonly AudioSpectrumAnalyzer _analyzer;
         private readonly object _stateLock = new object();
         private readonly object _extFftLock = new object();
+        private readonly ManualResetEvent _stopEvent = new ManualResetEvent(false);
+        private readonly AutoResetEvent _wakeEvent = new AutoResetEvent(false);
 
         private Thread _thread;
         private volatile bool _running;
@@ -38,6 +41,11 @@ namespace FluentMonitor
 
         private AudioVizConfig _config = new AudioVizConfig();
         private volatile string _followedMediaApp = "";
+        private volatile bool _followedMediaPlaying;
+        private volatile bool _extMusicBeeDemanded;
+
+        /// <summary>僅於 MusicBee 正在播放但 WASAPI Loopback 無聲（獨佔模式／ASIO）時通知控制器開啟橋接 PCM 推流。</summary>
+        public event Action<bool> ExternalMusicBeeStreamRequested;
 
         // MusicBee 獨佔模式（WASAPI Exclusive / ASIO）即時 FFT 後備緩衝
         private float[] _extFftBuf = new float[1024];
@@ -74,18 +82,29 @@ namespace FluentMonitor
                 _config = config;
             }
             _analyzer.UpdateParams(config.AgcMode, config.AgcTargetLevel, config.Sensitivity, config.EqPreset);
-            if (captureChanged) _configChanged = true;
+            _analyzer.SetTargetFps(config.TargetFps);
+            if (captureChanged)
+            {
+                _configChanged = true;
+                _wakeEvent.Set();
+            }
         }
 
-        public void UpdateFollowedMediaProcess(string processName)
+        public void UpdateFollowedMediaProcess(string processName, bool isPlaying = false)
         {
             string norm = AudioVizConfig.NormalizeProcessName(processName);
-            if (!string.Equals(_followedMediaApp, norm, StringComparison.OrdinalIgnoreCase))
+            bool procChanged = !string.Equals(_followedMediaApp, norm, StringComparison.OrdinalIgnoreCase);
+            bool playChanged = _followedMediaPlaying != isPlaying;
+            if (procChanged)
             {
                 _followedMediaApp = norm;
                 _configChanged = true;
                 Logger.Info($"AudioCaptureEngine 跟隨目標變更：{(string.IsNullOrEmpty(norm) ? "(無)" : norm)}");
             }
+            if (playChanged)
+                _followedMediaPlaying = isPlaying;
+            if (procChanged || playChanged)
+                _wakeEvent.Set();
         }
 
         /// <summary>接收來自 MusicBee 橋接外掛的直接 BASS 單聲道浮點 PCM 取樣（WASAPI 獨佔／ASIO 優先路徑）。</summary>
@@ -121,6 +140,7 @@ namespace FluentMonitor
                 }
                 _extPcmReceivedMs = Environment.TickCount64;
             }
+            _wakeEvent.Set();
         }
 
         /// <summary>接收來自 MusicBee 橋接外掛的即時 FFT 幅度譜（備援路徑）。</summary>
@@ -137,12 +157,15 @@ namespace FluentMonitor
                 _extFftReceivedMs = Environment.TickCount64;
                 _extFftSeq++;
             }
+            _wakeEvent.Set();
         }
 
         public void Start()
         {
             if (_running) return;
             _running = true;
+            _stopEvent.Reset();
+            _wakeEvent.Set();
             _thread = new Thread(CaptureThreadMain)
             {
                 IsBackground = true,
@@ -155,12 +178,15 @@ namespace FluentMonitor
         public void Stop()
         {
             _running = false;
+            _stopEvent.Set();
+            _wakeEvent.Set();
             var t = _thread;
             _thread = null;
             if (t != null && t.IsAlive && Thread.CurrentThread != t)
             {
                 t.Join(2000);
             }
+            SetExternalMusicBeeDemand(false);
             lock (_extFftLock)
             {
                 _extFftCount = 0;
@@ -389,6 +415,7 @@ namespace FluentMonitor
             public bool IsProcessLoopback;
             public AudioVizInterop.IAudioClientRaw Client;
             public IAudioCaptureClient Capture;
+            public AutoResetEvent DataReadyEvent;
             public uint SampleRate = 48000;
             public uint Channels = 2;
             public bool IsFloat = true;
@@ -402,6 +429,8 @@ namespace FluentMonitor
                 ReleaseCom(Client);
                 Capture = null;
                 Client = null;
+                try { DataReadyEvent?.Dispose(); } catch { }
+                DataReadyEvent = null;
             }
         }
 
@@ -414,17 +443,27 @@ namespace FluentMonitor
             public HRESULT OnDefaultDeviceChanged(__MIDL___MIDL_itf_mmdeviceapi_0000_0000_0001 flow, __MIDL___MIDL_itf_mmdeviceapi_0000_0000_0002 role, string pwstrDefaultDeviceId)
             {
                 if (flow == __MIDL___MIDL_itf_mmdeviceapi_0000_0000_0001.eRender)
+                {
                     _owner._deviceChanged = true;
+                    _owner._wakeEvent.Set();
+                }
                 return HRESULTS.S_OK;
             }
 
-            public HRESULT OnDeviceAdded(string pwstrDeviceId) { _owner._deviceChanged = true; return HRESULTS.S_OK; }
-            public HRESULT OnDeviceRemoved(string pwstrDeviceId) { _owner._deviceChanged = true; return HRESULTS.S_OK; }
-            public HRESULT OnDeviceStateChanged(string pwstrDeviceId, uint dwNewState) { _owner._deviceChanged = true; return HRESULTS.S_OK; }
+            public HRESULT OnDeviceAdded(string pwstrDeviceId) { _owner._deviceChanged = true; _owner._wakeEvent.Set(); return HRESULTS.S_OK; }
+            public HRESULT OnDeviceRemoved(string pwstrDeviceId) { _owner._deviceChanged = true; _owner._wakeEvent.Set(); return HRESULTS.S_OK; }
+            public HRESULT OnDeviceStateChanged(string pwstrDeviceId, uint dwNewState) { _owner._deviceChanged = true; _owner._wakeEvent.Set(); return HRESULTS.S_OK; }
             public HRESULT OnPropertyValueChanged(string pwstrDeviceId, PROPERTYKEY key) => HRESULTS.S_OK;
         }
 
-        // ==================== 擷取主迴圈 ====================
+        private void SetExternalMusicBeeDemand(bool need)
+        {
+            if (_extMusicBeeDemanded == need) return;
+            _extMusicBeeDemanded = need;
+            try { ExternalMusicBeeStreamRequested?.Invoke(need); } catch { }
+        }
+
+        // ==================== 擷取主迴圈（事件驅動 WASAPI + 獨佔模式按需 MusicBee 接手） ====================
 
         private void CaptureThreadMain()
         {
@@ -437,8 +476,10 @@ namespace FluentMonitor
             long lastReconcileMs = 0;
             long lastSampleTickMs = Environment.TickCount64;
             long lastWasapiAudibleMs = 0;
+            long musicBeePlayingNoWasapiSinceMs = 0;
             float[] mixBuf = new float[8192];
             float[] streamTmp = new float[8192];
+            WaitHandle[] waitHandles = new WaitHandle[] { _stopEvent, _wakeEvent };
 
             try
             {
@@ -481,21 +522,13 @@ namespace FluentMonitor
                         ReconcileStreams(enumerator, cfg, streams, forceReconcile, ref usingSessionGateFallback);
                         if (streams.Count > 0)
                             _analyzer.ConfigureSampleRate(streams[0].SampleRate);
-                    }
 
-                    if (streams.Count == 0)
-                    {
-                        float dt = Math.Clamp((nowMs - lastSampleTickMs) / 1000f, 0.005f, 0.1f);
-                        lastSampleTickMs = nowMs;
-                        if (!TryConsumeExternalMusicBeeFft(cfg, nowMs, dt))
-                            _analyzer.DecayOnSilence(dt);
-                        Thread.Sleep(12);
-                        continue;
+                        waitHandles = BuildWaitHandles(streams);
                     }
 
                     // 降級模式：檢查白/黑名單軟體的音訊會話即時峰值門控
                     bool gateOpen = true;
-                    if (usingSessionGateFallback && cfg.FilterMode != AudioVizFilterMode.All)
+                    if (streams.Count > 0 && usingSessionGateFallback && cfg.FilterMode != AudioVizFilterMode.All)
                     {
                         gateOpen = EvaluateSessionGate(enumerator, cfg);
                     }
@@ -541,9 +574,27 @@ namespace FluentMonitor
                     }
 
                     bool wasapiActive = wasapiAudible || (lastWasapiAudibleMs > 0 && (afterMs - lastWasapiAudibleMs) < WasapiGraceMs);
+
+                    // 獨佔模式（WASAPI Exclusive / ASIO）自動判斷：
+                    // 僅當 MusicBee 正在播放且原生 WASAPI Loopback 連續無聲 ≥ 600ms 時才開啟外掛推流；
+                    // 非獨佔模式下原生 Process Loopback 已正常有聲，絕不重複推流浪費 MusicBee CPU 與 Pipe I/O。
+                    bool mbCanFallback = IsMusicBeeAllowedByFilter(cfg) && _followedMediaPlaying;
+                    if (!mbCanFallback || wasapiActive)
+                    {
+                        musicBeePlayingNoWasapiSinceMs = 0;
+                        SetExternalMusicBeeDemand(false);
+                    }
+                    else
+                    {
+                        if (musicBeePlayingNoWasapiSinceMs == 0)
+                            musicBeePlayingNoWasapiSinceMs = afterMs;
+                        if (afterMs - musicBeePlayingNoWasapiSinceMs >= ExclusiveFallbackDelayMs)
+                            SetExternalMusicBeeDemand(true);
+                    }
+
+                    bool consumedExternal = false;
                     if (maxFramesRead > 0 && gateOpen && wasapiActive)
                     {
-                        // 多串流混音防過載微縮放
                         if (streams.Count > 1)
                         {
                             for (int i = 0; i < maxFramesRead; i++)
@@ -551,12 +602,19 @@ namespace FluentMonitor
                         }
                         _analyzer.PushMonoSamples(mixBuf, maxFramesRead);
                     }
-                    else if (!TryConsumeExternalMusicBeeFft(cfg, afterMs, dtSec))
+                    else if (TryConsumeExternalMusicBeeFft(cfg, afterMs, dtSec))
+                    {
+                        consumedExternal = true;
+                    }
+                    else
                     {
                         _analyzer.DecayOnSilence(dtSec);
                     }
 
-                    Thread.Sleep(8);
+                    // 決定下一次等待模式：全串流皆為事件驅動時被動等 OS 通知（靜音 0% CPU），
+                    // 外部 MusicBee PCM 也透過 _wakeEvent 即時喚醒，徹底淘汰 Thread.Sleep(8) 125 Hz 空轉。
+                    int waitMs = ComputeWaitTimeoutMs(cfg, streams, lastReconcileMs, afterMs, wasapiActive, consumedExternal, mbCanFallback);
+                    WaitHandle.WaitAny(waitHandles, waitMs);
                 }
             }
             catch (Exception ex)
@@ -565,6 +623,7 @@ namespace FluentMonitor
             }
             finally
             {
+                SetExternalMusicBeeDemand(false);
                 ClearStreams(streams);
                 if (notifyRegistered && enumerator != null && notifyClient != null)
                 {
@@ -572,6 +631,70 @@ namespace FluentMonitor
                 }
                 ReleaseCom(enumerator);
             }
+        }
+
+        private WaitHandle[] BuildWaitHandles(List<LoopbackStream> streams)
+        {
+            var list = new List<WaitHandle>(2 + streams.Count) { _stopEvent, _wakeEvent };
+            for (int i = 0; i < streams.Count; i++)
+            {
+                if (streams[i].DataReadyEvent != null)
+                    list.Add(streams[i].DataReadyEvent);
+            }
+            return list.ToArray();
+        }
+
+        private int ComputeWaitTimeoutMs(
+            AudioVizConfig cfg,
+            List<LoopbackStream> streams,
+            long lastReconcileMs,
+            long nowMs,
+            bool wasapiActive,
+            bool consumedExternal,
+            bool mbCanFallback)
+        {
+            _analyzer.CopySnapshot(null, null, out float peak, out _);
+            bool stillDecaying = peak > 0.0008f;
+
+            bool allEventDriven = streams.Count > 0;
+            for (int i = 0; i < streams.Count; i++)
+            {
+                if (streams[i].DataReadyEvent == null) { allEventDriven = false; break; }
+            }
+
+            if (consumedExternal)
+            {
+                // 外部 MusicBee PCM 由 PushExternalMusicBeePcm 觸發 _wakeEvent 即時喚醒；35ms 逾時用於停播衰減
+                return 35;
+            }
+
+            if (streams.Count == 0)
+            {
+                if (stillDecaying) return 25;
+                if (mbCanFallback && !_extMusicBeeDemanded) return 150;
+                int gap = ReconcileEmptyIntervalMs - (int)Math.Max(0, nowMs - lastReconcileMs);
+                return Math.Clamp(gap, 50, ReconcileEmptyIntervalMs);
+            }
+
+            if (!allEventDriven)
+            {
+                // 舊驅動不支援 EVENTCALLBACK 的相容回退：活躍 12ms、靜止 80ms
+                return (wasapiActive || stillDecaying) ? 12 : 80;
+            }
+
+            // 事件驅動模式：活躍或餘韻衰減中給 25ms 逾時處理靜音衰減（有音訊時 OS 會在 ~10ms 內立刻喚醒）
+            if (wasapiActive || stillDecaying)
+                return 25;
+
+            if (mbCanFallback && !_extMusicBeeDemanded)
+                return 150;
+
+            // 完全靜音且已歸零：FilterMode.All 下可無限等待 OS 音訊事件（真正 0% CPU、0 喚醒）
+            if (cfg.FilterMode == AudioVizFilterMode.All)
+                return Timeout.Infinite;
+
+            int untilReconcile = ReconcileIntervalMs - (int)Math.Max(0, nowMs - lastReconcileMs);
+            return Math.Clamp(untilReconcile, 100, ReconcileIntervalMs);
         }
 
         private bool IsMusicBeeAllowedByFilter(AudioVizConfig cfg)
@@ -978,27 +1101,56 @@ namespace FluentMonitor
 
                 AudioVizInterop.ParseWaveFormat(pwfx, out uint sr, out uint ch, out bool isFloat, out ushort bps);
 
+                // 優先啟用官方 EVENTCALLBACK 事件驅動（Win10 1703+/Win11 支援，靜音 0% CPU），失敗自動退回輪詢
+                AutoResetEvent dataEvent = null;
                 int hr = client.Initialize(
                     0, // AUDCLNT_SHAREMODE_SHARED
-                    AudioVizInterop.AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    AudioVizInterop.AUDCLNT_STREAMFLAGS_LOOPBACK | AudioVizInterop.AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                     200_000, // 20 ms
                     0,
                     pwfx,
                     IntPtr.Zero);
+                if (hr >= 0)
+                {
+                    dataEvent = new AutoResetEvent(false);
+                    if (client.SetEventHandle(dataEvent.SafeWaitHandle.DangerousGetHandle()) < 0)
+                    {
+                        dataEvent.Dispose();
+                        dataEvent = null;
+                        ReleaseCom(client);
+                        client = null;
+                        if (!AudioVizInterop.TryActivateAudioClient(dev, out client) || client == null)
+                            return null;
+                        hr = client.Initialize(0, AudioVizInterop.AUDCLNT_STREAMFLAGS_LOOPBACK, 200_000, 0, pwfx, IntPtr.Zero);
+                    }
+                }
+                else
+                {
+                    hr = client.Initialize(
+                        0, // AUDCLNT_SHAREMODE_SHARED
+                        AudioVizInterop.AUDCLNT_STREAMFLAGS_LOOPBACK,
+                        200_000, // 20 ms
+                        0,
+                        pwfx,
+                        IntPtr.Zero);
+                }
                 if (hr < 0)
                 {
+                    dataEvent?.Dispose();
                     ReleaseCom(client);
                     return null;
                 }
 
                 if (client.GetService(AudioVizInterop.IidIAudioCaptureClient, out object capObj) < 0 || capObj is not IAudioCaptureClient cap)
                 {
+                    dataEvent?.Dispose();
                     ReleaseCom(client);
                     return null;
                 }
 
                 if (client.Start() < 0)
                 {
+                    dataEvent?.Dispose();
                     ReleaseCom(cap);
                     ReleaseCom(client);
                     return null;
@@ -1009,6 +1161,7 @@ namespace FluentMonitor
                     IsProcessLoopback = false,
                     Client = client,
                     Capture = cap,
+                    DataReadyEvent = dataEvent,
                     SampleRate = sr,
                     Channels = ch,
                     IsFloat = isFloat,
@@ -1050,26 +1203,28 @@ namespace FluentMonitor
             };
 
             IntPtr pwfx = Marshal.AllocHGlobal(Marshal.SizeOf<AudioVizInterop.RawWaveFormatEx>());
+            AutoResetEvent dataEvent = null;
             try
             {
                 Marshal.StructureToPtr(wfx, pwfx, false);
-                int hr = client.Initialize(
-                    0, // AUDCLNT_SHAREMODE_SHARED
-                    AudioVizInterop.AUDCLNT_STREAMFLAGS_LOOPBACK | AudioVizInterop.AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AudioVizInterop.AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                    200_000,
-                    0,
-                    pwfx,
-                    IntPtr.Zero);
-                if (hr < 0)
+                // 官方 ApplicationLoopback 標準：優先帶 EVENTCALLBACK（靜音 0% CPU），依序回退
+                uint[] flagAttempts =
                 {
-                    // 部分組建不接受 AUTOCONVERTPCM 與 Process Loopback 混用，重試純 LOOPBACK
-                    hr = client.Initialize(
-                        0,
-                        AudioVizInterop.AUDCLNT_STREAMFLAGS_LOOPBACK,
-                        200_000,
-                        0,
-                        pwfx,
-                        IntPtr.Zero);
+                    AudioVizInterop.AUDCLNT_STREAMFLAGS_LOOPBACK | AudioVizInterop.AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AudioVizInterop.AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AudioVizInterop.AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                    AudioVizInterop.AUDCLNT_STREAMFLAGS_LOOPBACK | AudioVizInterop.AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    AudioVizInterop.AUDCLNT_STREAMFLAGS_LOOPBACK | AudioVizInterop.AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AudioVizInterop.AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                    AudioVizInterop.AUDCLNT_STREAMFLAGS_LOOPBACK,
+                };
+                int hr = unchecked((int)0x80004005);
+                bool usedEvent = false;
+                for (int a = 0; a < flagAttempts.Length; a++)
+                {
+                    hr = client.Initialize(0, flagAttempts[a], 200_000, 0, pwfx, IntPtr.Zero);
+                    if (hr >= 0)
+                    {
+                        usedEvent = (flagAttempts[a] & AudioVizInterop.AUDCLNT_STREAMFLAGS_EVENTCALLBACK) != 0;
+                        break;
+                    }
                 }
                 if (hr < 0)
                 {
@@ -1078,9 +1233,20 @@ namespace FluentMonitor
                     return null;
                 }
 
+                if (usedEvent)
+                {
+                    dataEvent = new AutoResetEvent(false);
+                    if (client.SetEventHandle(dataEvent.SafeWaitHandle.DangerousGetHandle()) < 0)
+                    {
+                        dataEvent.Dispose();
+                        dataEvent = null;
+                    }
+                }
+
                 hr = client.GetService(AudioVizInterop.IidIAudioCaptureClient, out object capObj);
                 if (hr < 0 || capObj is not IAudioCaptureClient cap)
                 {
+                    dataEvent?.Dispose();
                     hrOut = hr;
                     ReleaseCom(client);
                     return null;
@@ -1089,6 +1255,7 @@ namespace FluentMonitor
                 hr = client.Start();
                 if (hr < 0)
                 {
+                    dataEvent?.Dispose();
                     hrOut = hr;
                     ReleaseCom(cap);
                     ReleaseCom(client);
@@ -1102,6 +1269,7 @@ namespace FluentMonitor
                     IsProcessLoopback = true,
                     Client = client,
                     Capture = cap,
+                    DataReadyEvent = dataEvent,
                     SampleRate = sr,
                     Channels = ch,
                     IsFloat = true,
@@ -1110,6 +1278,7 @@ namespace FluentMonitor
             }
             catch (Exception ex)
             {
+                dataEvent?.Dispose();
                 hrOut = ex.HResult;
                 ReleaseCom(client);
                 return null;

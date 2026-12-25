@@ -1,12 +1,13 @@
 using System;
 using System.Diagnostics;
+using System.Numerics;
 
 namespace FluentMonitor
 {
     /// <summary>
     /// 即時音訊頻譜分析器：
     /// <list type="bullet">
-    /// <item>2048 點 Radix-2 FFT（512 取樣步進 / 75% 重疊，48 kHz 下每秒 ~93.75 幀頻譜解析）＋ Hann 窗。</item>
+    /// <item>2048 點 Radix-2 FFT（渲染幀對齊觸發，預設最高 60 Hz，避免 93.75 Hz 計算未呈現之冗餘幀）＋ Hann 窗（<see cref="Vector{T}"/> 向量化）。</item>
     /// <item>32 個人耳對數頻段（20 Hz – 16 kHz），附低頻連續插值避免相鄰條柱僵硬重複。</item>
     /// <item><b>雙層動態自動增減益（Dual-Layer AGC）＋軟膝蓋壓縮（Soft-Knee Headroom）＋頻譜通量瞬態增強</b>：
     /// 即使播放磚牆壓縮的大音量音樂，一般段落也靈動跳動在目標區間（預設 65%–82%），僅鼓點與重音瞬態衝至 92%–100%，絕不卡死滿條；
@@ -29,8 +30,15 @@ namespace FluentMonitor
         private readonly float[] _twiddleIm = new float[FftSize / 2];
 
         private readonly float[] _ring = new float[RingCapacity];
+        private readonly float[] _windowLinear = new float[FftSize];
         private int _ringHead;
         private int _ringCount;
+        private int _samplesSinceFft;
+        private volatile int _targetFps = 60;
+        private long _lastActivityNotifyMs;
+
+        /// <summary>有新音訊能量進入時觸發（已節流），供零喚醒渲染節拍器由靜音休眠即刻醒來。</summary>
+        public event Action AudioActivity;
 
         private readonly float[] _re = new float[FftSize];
         private readonly float[] _im = new float[FftSize];
@@ -95,6 +103,9 @@ namespace FluentMonitor
             _eqPreset = eqPreset;
         }
 
+        /// <summary>同步視覺目標幀率，讓 FFT 步進與實際呈現幀率對齊（省去未呈現之多餘 FFT）。</summary>
+        public void SetTargetFps(int fps) => _targetFps = Math.Clamp(fps, 15, 144);
+
         public void ConfigureSampleRate(uint sampleRate) => ConfigureBandMapping(sampleRate, FftSize / 2);
 
         private void ConfigureBandMapping(uint sampleRate, int binCount)
@@ -124,6 +135,7 @@ namespace FluentMonitor
         {
             _ringHead = 0;
             _ringCount = 0;
+            _samplesSinceFft = 0;
             Array.Clear(_ring, 0, _ring.Length);
             _globalRef = 0.035f;
             for (int b = 0; b < BandCount; b++)
@@ -141,27 +153,38 @@ namespace FluentMonitor
             }
         }
 
-        /// <summary>將一批單聲道浮點取樣（範圍 [-1, 1]）送入環形緩衝區並推進 FFT／AGC 分析。</summary>
+        /// <summary>將一批單聲道浮點取樣（範圍 [-1, 1]）寫入環形緩衝區，並依視覺目標幀率對齊推進最新一次 FFT／AGC 分析。</summary>
         public void PushMonoSamples(float[] samples, int count)
         {
             if (samples == null || count <= 0) return;
-            for (int i = 0; i < count; i++)
-            {
-                _ring[_ringHead] = samples[i];
-                _ringHead = (_ringHead + 1) % RingCapacity;
-                if (_ringCount < RingCapacity) _ringCount++;
-            }
 
-            bool processed = false;
-            while (_ringCount >= FftSize)
+            // 分最多兩段區塊複製進環形緩衝（取代逐元素取模迴圈）
+            int offset = 0;
+            if (count >= RingCapacity)
             {
-                AnalyzeNextWindow();
-                _ringCount -= HopSize;
-                processed = true;
+                offset = count - RingCapacity;
+                count = RingCapacity;
             }
+            int first = Math.Min(count, RingCapacity - _ringHead);
+            Array.Copy(samples, offset, _ring, _ringHead, first);
+            int second = count - first;
+            if (second > 0)
+                Array.Copy(samples, offset + first, _ring, 0, second);
+            _ringHead = (_ringHead + count) % RingCapacity;
+            _ringCount = Math.Min(RingCapacity, _ringCount + count);
+            _samplesSinceFft += count;
 
-            if (processed)
+            // 依目標 FPS 對齊步進（例如 48 kHz @ 60 FPS → 800 取樣一次；每批最多只分析最新視窗一次，
+            // 絕不連續重算即將被覆蓋的中間幀）
+            int fps = Math.Clamp(_targetFps, 15, 90);
+            int minHop = Math.Clamp((int)(_sampleRate / (uint)fps), HopSize, FftSize);
+            if (_ringCount >= FftSize && _samplesSinceFft >= minHop)
+            {
+                float frameSec = Math.Clamp(_samplesSinceFft / (float)_sampleRate, 0.006f, 0.08f);
+                _samplesSinceFft = 0;
+                AnalyzeLatestWindow(frameSec);
                 PublishFrame();
+            }
         }
 
         private float[] _extScaledBuf = new float[4096];
@@ -247,18 +270,39 @@ namespace FluentMonitor
             }
         }
 
-        private void AnalyzeNextWindow()
+        private void AnalyzeLatestWindow(float frameSec)
         {
             ConfigureBandMapping(_sampleRate, FftSize / 2);
-            int readStart = (_ringHead - _ringCount + RingCapacity) % RingCapacity;
+            // 取環形緩衝尾端最新 FftSize 個連續取樣（最多 2 段 Array.Copy，消除內層迴圈取模）
+            int readStart = (_ringHead - FftSize + RingCapacity) % RingCapacity;
+            int tail = Math.Min(FftSize, RingCapacity - readStart);
+            Array.Copy(_ring, readStart, _windowLinear, 0, tail);
+            if (tail < FftSize)
+                Array.Copy(_ring, 0, _windowLinear, tail, FftSize - tail);
+
+            // SIMD 向量化計算 RMS 能量與 Hann 加窗
             float rmsTimeSq = 0f;
-            for (int i = 0; i < FftSize; i++)
+            int vecLen = Vector<float>.Count;
+            int i = 0;
+            if (Vector.IsHardwareAccelerated && FftSize >= vecLen)
             {
-                float s = _ring[(readStart + i) % RingCapacity];
+                var vSum = Vector<float>.Zero;
+                for (; i <= FftSize - vecLen; i += vecLen)
+                {
+                    var vs = new Vector<float>(_windowLinear, i);
+                    var vh = new Vector<float>(_hann, i);
+                    vSum += vs * vs;
+                    (vs * vh).CopyTo(_re, i);
+                }
+                for (int lane = 0; lane < vecLen; lane++) rmsTimeSq += vSum[lane];
+            }
+            for (; i < FftSize; i++)
+            {
+                float s = _windowLinear[i];
                 rmsTimeSq += s * s;
                 _re[i] = s * _hann[i];
-                _im[i] = 0f;
             }
+            Array.Clear(_im, 0, FftSize);
             float timeRms = MathF.Sqrt(rmsTimeSq / FftSize);
 
             RunRadix2Fft();
@@ -267,8 +311,6 @@ namespace FluentMonitor
             for (int k = 0; k < FftSize / 2; k++)
                 _magHalf[k] = MathF.Sqrt(_re[k] * _re[k] + _im[k] * _im[k]) * invNorm;
 
-            // 每幀約 10.67 ms (@48kHz, Hop=512)
-            float frameSec = HopSize / (float)_sampleRate;
             bool isAudible = ProcessMagnitudeBands(_magHalf, FftSize / 2, frameSec, hasTimeRms: true, timeRms);
             AudioVizAgcMode mode = _agcMode;
             float sensMul = ComputeSensitivityMultiplier(_sensitivity, mode);
@@ -281,11 +323,11 @@ namespace FluentMonitor
             int stride = FftSize / WaveformPoints;
             lock (_publishLock)
             {
-                for (int i = 0; i < WaveformPoints; i++)
+                for (int w = 0; w < WaveformPoints; w++)
                 {
-                    float s = _ring[(readStart + i * stride) % RingCapacity];
+                    float s = _windowLinear[w * stride];
                     float normalized = isAudible ? MathF.Tanh(s * waveGain) : 0f;
-                    _publishedWave[i] = _publishedWave[i] * 0.35f + normalized * 0.65f;
+                    _publishedWave[w] = _publishedWave[w] * 0.35f + normalized * 0.65f;
                 }
             }
         }
@@ -470,6 +512,16 @@ namespace FluentMonitor
             {
                 Array.Copy(_bandEnv, _publishedBands, BandCount);
                 _publishedMasterPeak = maxBand;
+            }
+
+            if (maxBand > 0.01f)
+            {
+                long nowMs = Environment.TickCount64;
+                if (nowMs - _lastActivityNotifyMs >= 150)
+                {
+                    _lastActivityNotifyMs = nowMs;
+                    AudioActivity?.Invoke();
+                }
             }
         }
 

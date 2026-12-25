@@ -87,6 +87,8 @@ namespace FluentMonitor
         public const uint WS_EX_TOOLWINDOW = 0x00000080;
         public const uint WS_EX_NOACTIVATE = 0x08000000;   // never become foreground on click/show
         public const uint WS_EX_LAYERED = 0x00080000;
+        public const uint WS_EX_TRANSPARENT = 0x00000020;
+        public const uint WS_EX_APPWINDOW = 0x00040000;
         public const uint WS_EX_COMPOSITE_EX = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
 
         public static readonly IntPtr HWND_TOP = IntPtr.Zero;
@@ -445,6 +447,12 @@ namespace FluentMonitor
 
         [DllImport("user32.dll")]
         public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetWindowTextLengthW(IntPtr hWnd);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        public static extern bool GetLayeredWindowAttributes(IntPtr hwnd, out uint pcrKey, out byte pbAlpha, out uint pdwFlags);
 
         // Window enumeration — the flyout's own popup HWND is handed to nobody, so the menu finds
         // it by diffing this process's top-level windows across the ShowAt call (TFMP reaches the

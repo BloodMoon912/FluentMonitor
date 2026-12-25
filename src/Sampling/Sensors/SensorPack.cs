@@ -29,7 +29,7 @@ namespace FluentMonitor
     internal interface ISensorWorker : IDisposable
     {
         bool Open();
-        SensorReading Read();
+        SensorReading Read(bool cpuOnly = false);
     }
 
     /// <summary>
@@ -60,6 +60,7 @@ namespace FluentMonitor
         private long _lastReadTick;
         private long _retryOpenAfterTick;
         private SensorReading _reading;
+        private bool _lastReadWasCpuOnly;
         // int, not long: a 32-bit field cannot tear under a racy read on any platform, and
         // the ~24.9-day TickCount wrap only ever ends a demand window early (harmless).
         private int _demandUntilTick;
@@ -78,8 +79,10 @@ namespace FluentMonitor
         public bool IsActive => _worker != null;
 
         /// <summary>Called once per sampling tick. Returns the latest reading (possibly stale
-        /// up to <see cref="ReadIntervalMs"/>) and handles open/close/backoff.</summary>
-        public SensorReading Tick()
+        /// up to <see cref="ReadIntervalMs"/>) and handles open/close/backoff. When
+        /// <paramref name="fullDetailNeeded"/> is false (only taskbar CPU temp active), updates
+        /// only the CPU node to avoid periodic SuperIO port I/O and SSD SMART IOCTLs.</summary>
+        public SensorReading Tick(bool fullDetailNeeded = true)
         {
             if (!Enabled)
             {
@@ -109,12 +112,15 @@ namespace FluentMonitor
                 return default(SensorReading);
             }
 
-            if (now - _lastReadTick < ReadIntervalMs && _reading.Valid) return _reading;
+            bool cpuOnly = !fullDetailNeeded;
+            bool upgradingToFull = fullDetailNeeded && _lastReadWasCpuOnly;
+            if (!upgradingToFull && now - _lastReadTick < ReadIntervalMs && _reading.Valid) return _reading;
 
             _lastReadTick = now;
+            _lastReadWasCpuOnly = cpuOnly;
             try
             {
-                _reading = _worker.Read();
+                _reading = _worker.Read(cpuOnly);
             }
             catch (Exception ex)
             {

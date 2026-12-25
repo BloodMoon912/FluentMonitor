@@ -84,6 +84,7 @@ namespace FluentMonitor
 
         public int? TargetFps { get; set; }
         public bool? PauseOnFullscreen { get; set; }
+        public bool? PauseWhenOccluded { get; set; }
         public AudioVizSilentBehavior? SilentBehavior { get; set; }
         public int? PauseWhenSilentSeconds { get; set; }
     }

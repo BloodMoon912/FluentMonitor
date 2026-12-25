@@ -287,16 +287,20 @@ namespace FluentMonitor.UI.SystemUi
                 SystemSnapshot snapshot = _sampling.LatestSnapshot;
                 if (snapshot != null)
                 {
+                    if (!ReferenceEquals(snapshot, _openedSnapshot))
+                    {
+                        _hasFreshSnapshot = true;
+                    }
+
                     _page.Update(snapshot);
                     UpdateFooterStatus(snapshot.SampleIntervalMs);
 
-                    // First update after a page is built: what is on screen now is the truth, so the
-                    // window gets one chance to grow/shrink to it.
-                    if (!_fitChecked)
-                    {
-                        _fitChecked = true;
-                        FitToContent();
-                    }
+                    // 詳情專屬採樣（GPU/網路進程、NetInfo、感測器）為按需喚醒：開窗當下舊快照的進程列表可能為空，
+                    // 約 350ms 後首筆新快照才填入 8 列。若像舊版只跑一次 _fitChecked，會把窗高鎖死在 0 列高度導致截斷。
+                    // 因此改為：增高永遠立即生效（永不截斷）；縮矮須等開窗後收到新快照且過渡滿 1.2s 並連續 2 tick 確認。
+                    bool allowShrink = _hasFreshSnapshot
+                        && (Environment.TickCount64 - _pageBuiltTickMs) >= ShrinkGraceMs;
+                    FitToContent(allowShrink);
                 }
             }
             catch (Exception ex)
@@ -458,7 +462,9 @@ namespace FluentMonitor.UI.SystemUi
             {
                 StopTimer();
                 _dismissed = false;
-                _fitChecked = false;
+                _openedSnapshot = null;
+                _hasFreshSnapshot = false;
+                _shrinkHoldTicks = 0;
                 _parked = true;
 
                 // 先讓整個浮窗帶著內容平滑向下收起，收起隱藏後再清空頁面樹與圖示快取
@@ -582,8 +588,14 @@ namespace FluentMonitor.UI.SystemUi
         /// <summary>Client height for the page on screen — the old <c>SizeToContent="Height"</c>.</summary>
         private double _contentHeightDip;
 
-        /// <summary>Whether the freshly built page has been re-measured against real data.</summary>
-        private bool _fitChecked;
+        /// <summary>Snapshot present when the current page was built; shrinking waits until a fresh
+        /// post-open on-demand sample arrives and settles, while growing always applies immediately.</summary>
+        private SystemSnapshot _openedSnapshot;
+        private bool _hasFreshSnapshot;
+        private long _pageBuiltTickMs;
+        private int _shrinkHoldTicks;
+        private const long ShrinkGraceMs = 1200;
+        private const int ShrinkHysteresisTicks = 2;
 
         /// <summary>
         /// Builds the popup's surface: a real borderless WinUI 3 window carrying a
@@ -1146,7 +1158,10 @@ namespace FluentMonitor.UI.SystemUi
             }
 
             DetailKit.Page page = BuildPageFor(_column);
-            _fitChecked = false;
+            _openedSnapshot = _sampling.LatestSnapshot;
+            _hasFreshSnapshot = false;
+            _pageBuiltTickMs = Environment.TickCount64;
+            _shrinkHoldTicks = 0;
             _sectionsPaged = false;
             _sectionPage = 0;
             _sectionPageCount = 1;
@@ -1538,12 +1553,22 @@ namespace FluentMonitor.UI.SystemUi
         }
 
         /// <summary>
-        /// Real data unhides rows a measured tree had collapsed (公網 IPv6, 標準 / 頻段), so the first
-        /// update of a freshly built page re-measures what is actually on screen and resizes to it.
+        /// Real data unhides rows a measured tree had collapsed (進程清單、公網 IPv6、標準 / 頻段),
+        /// and on-demand detail sampling populates rows asynchronously (~350ms) after open.
+        /// Growth always applies immediately so rows are never clipped; shrinking waits until a fresh
+        /// post-open snapshot settles and holds for <see cref="ShrinkHysteresisTicks"/> ticks so live
+        /// process-count churn never causes vertical bounce.
         /// </summary>
-        private void FitToContent()
+        private void FitToContent(bool allowShrink, bool forceFit = false)
         {
             if (_page?.Root == null || _host == null)
+            {
+                return;
+            }
+
+            // Once a very short screen activated section paging, parts of _page.Root are intentionally
+            // collapsed for the inactive section pages — do not shrink against the paged subset.
+            if (_sectionsPaged && !forceFit)
             {
                 return;
             }
@@ -1566,14 +1591,20 @@ namespace FluentMonitor.UI.SystemUi
                     + FluentStyle.FlyoutFooterHeight + HeightSlackDip;
                 if (natural > limit && DetailDensity.Escalate())
                 {
-                    // Real data pushed the page past the work area: make it denser and rebuild once
-                    // (the next Refresh re-measures), instead of clamping the content away.
+                    // Real data pushed the page past the work area: make it denser and rebuild once,
+                    // then immediately re-apply the latest snapshot and fit to the tighter tier.
                     Logger.Info(string.Format(
                         System.Globalization.CultureInfo.InvariantCulture,
                         "详情窗口密度：页 {0} 数据后超高（需要 {1:F1} DIP，上限 {2:F1} DIP），降到 {3} 后重建",
                         _column, natural, limit, DetailDensity.Name));
                     BuildPage();
-                    Refresh();
+                    SystemSnapshot snap = _sampling.LatestSnapshot;
+                    if (snap != null && _page != null)
+                    {
+                        _hasFreshSnapshot = true;
+                        _page.Update(snap);
+                    }
+                    FitToContent(allowShrink: true, forceFit: true);
                     return;
                 }
 
@@ -1582,17 +1613,43 @@ namespace FluentMonitor.UI.SystemUi
                 double wanted = natural <= limit
                     ? Math.Max(ClientMinHeightDip, natural)
                     : MeasureContentHeight();
-                if (Math.Abs(wanted - _contentHeightDip) > 1.0)
+                double delta = wanted - _contentHeightDip;
+                if (Math.Abs(delta) <= 1.0)
                 {
-                    Logger.Info(string.Format(
-                        System.Globalization.CultureInfo.InvariantCulture,
-                        "详情窗口高度：页 {0} 实测需要 {1:F1} DIP，{2:F1} → {3:F1}",
-                        _column, wanted, _contentHeightDip, wanted));
-                    _contentHeightDip = wanted;
-                    ResizeClient();
+                    _shrinkHoldTicks = 0;
+                    return;
+                }
 
-                    // The anchor is the top edge, so a resize has to re-place: growing would push
-                    // the bottom into the taskbar, and shrinking would leave the card floating high.
+                if (delta < 0 && !forceFit)
+                {
+                    if (!allowShrink)
+                    {
+                        return;
+                    }
+
+                    if (++_shrinkHoldTicks < ShrinkHysteresisTicks)
+                    {
+                        return;
+                    }
+                }
+
+                _shrinkHoldTicks = 0;
+                Logger.Info(string.Format(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    "详情窗口高度：页 {0} 实测需要 {1:F1} DIP，{2:F1} → {3:F1}",
+                    _column, wanted, _contentHeightDip, wanted));
+                _contentHeightDip = wanted;
+                ResizeClient();
+
+                // Pinned windows keep their user-dragged position and resize in place; unpinned
+                // flyouts re-anchor to the taskbar so growing pushes upward instead of over the bar.
+                if (_pinned)
+                {
+                    _host.ResizeInPlace(ScaleDip(ClientWidthDip), ScaleDip(_contentHeightDip));
+                    BoundsChanged?.Invoke();
+                }
+                else
+                {
                     PlaceNearOverlay();
                 }
             }

@@ -131,9 +131,9 @@ statement is a comment at the code site named there. Companions:
 6. **The overlay must never steal focus** — full no-activate set, incl. `SWP_NOACTIVATE` on every `SetWindowPos`; sole exception: 悬浮模式 with 置顶显示 OFF (§36).
 7. **`SetWindowPos(HWND_TOPMOST)` no-ops when not foreground** — activate first; `EnsureTopmost` verifies the exstyle bit.
 8. **Acrylic** — FluentWpfCore `UseWindowComposition=True` on every WPF window, never hand-rolled Accent P/Invoke (carve-out: DetailWindow on Win10, §40); the native floating overlay has NO material (§36); the menu host needs `WS_EX_TOOLWINDOW`.
-44. **竖直任务栏与任务栏族无关** — orientation comes ONLY from the target rect's aspect, never `classical`; always use the column grid + tray/top anchor. Thickness selects two-line strip / one-line column / multi-column (`ComputeVerticalLayout` against BAND width, never the rounded window).
+44. **竖直任务栏与任务栏族无关** — orientation from rect aspect only; column grid + tray/top anchor; thickness selects strip/column/multi-col (`ComputeVerticalLayout` vs BAND width).
 45. **`SetParent` 嵌入任务栏偶发 err=87（跨线程瞬态）** — retry in place (5×250ms), judge by `GetAncestor(GA_PARENT)`; a failed embed DESTROYS the round (never fall through top-level in parent coords → 屏幕左上角滞留); drain the teardown's WM_QUIT; the tick holds the embed invariant.
-46. **多显示器 = one SamplingController + N overlays** — persist monitor interface IDs, never indices/HWNDs; each target has its own STA/RenderState/taskbar + cancellable lifecycle, never its own sampler. DWrite = per-HWND ISOLATED factory in RenderState; failed Start aborts cleanly. Detail data from controller, placement from CLICKED overlay; floating singleton.
+46. **多显示器 = 1 SamplingController + N overlays** — persist monitor IDs; per-target STA/RenderState/taskbar + isolated DWrite factory; detail data from controller, placement from clicked overlay; floating singleton.
 47. **Native overlay STAs are PerMonitorV2; resize must reach the HWND** — compare X/Y + width/height; floating derives DPI/height independently of the primary band; docked hide/peek keeps home DPI (real drag/undock follows live); update region in the same pass. Back-buffer-only resize clips the card.
 
 **Samplers / metrics**
@@ -165,10 +165,11 @@ statement is a comment at the code site named there. Companions:
 61. **选单 light-dismiss 看 `PopupWindowSiteBridge` HWND**，`ShowAt` 按 `IsOpen` 重试 40ms×8（§59）；悬浮坐标用 `MonitorFromPoint(DEFAULTTONULL)` 校验（§60）。
 62. **`dotnet build` 会假成功** — 一律 `-t:Rebuild` 且先停 app，再核 dll mtime/内含字符串；runas 不继承环境变量；WinUI 全黑先杀 `dwm`（§62–63、§61）。
 71. **详情窗停泊復用、隐藏释材质；图示有上限**（§20、§71）。
-72. **低常駐設計** — 覆蓋層用 WARP D3D11（`Marshal.Release` DComp、`Dispose` context）；WPF `SoftwareOnly`＋`WpfThemeLoader` 按需載入；WinUI 3 按需啟動；釋放 `MicaSurface`/`AcrylicSurface` 必清 `ThemeSource=null`（§72）。
+72. **低常駐與低功耗** — 低頻覆蓋層用無池 WARP（`PREVENT_INTERNAL_THREADING_OPTIMIZATIONS`，§72/§79）；WPF `SoftwareOnly`＋WinUI 3 按需啟動；釋放材質清 `ThemeSource=null`（§72）。
 73. **应用内更新** — 临时 `HttpClient` 查 Releases + 强制 `.zip.sha256`；`--apply-update` 在 `Logger.Init`/提权前接管，保留 `settings.yaml`/`logs/`/`history/`（§73）。
-77. **桌面音樂條（預設關閉零常駐）** — `IAudioClientRaw` 傳 `IntPtr` 防截斷；Process Loopback 用 `IAgileObject`＋行程樹去重；`WorkerW` 用 `WS_EX_NOREDIRECTIONBITMAP`＋`SetParent` 防調整設定黑底，異常僅單獨重啟覆蓋層（§77）。
-78. **工作列時鐘＆分隔線（統一 TAP v7，預設關閉）** — 共用 `TaskbarTap.dll`（WRL/WinRT 分檔）；時鐘純本機＋重入還原；分隔線核驗 `.FMSEP8F3.`，退出保留、關閉總開關才取消釘選清檔（§78）。
+77. **桌面音樂條（預設關閉零常駐）** — `IAudioClientRaw` 傳 `IntPtr`；Process Loopback 用 `IAgileObject`＋去重＋`EVENTCALLBACK`；`WorkerW` 用 `WS_EX_NOREDIRECTIONBITMAP`＋`SetParent`；硬體 D3D11＋半解析度光暈＋遮蔽暫停（§77、§79）。
+78. **工作列時鐘＆分隔線（TAP v7，預設關閉）** — 共用 `TaskbarTap.dll`；時鐘純本機＋重入還原；分隔線核驗 `.FMSEP8F3.`，退出保留、關總開關才清檔（§78）。
+79. **低電源用量** — 60 FPS 光暈禁走 WARP；詳情採樣（NTQSI/PDH GPU/SCM/ICMP/Clash/LHM 主板硬碟）依 `activeDetailMask` 按需喚醒；背景執行緒套 EcoQoS＋合併計時器（§79）。
 
 **UI / theme / settings**
 

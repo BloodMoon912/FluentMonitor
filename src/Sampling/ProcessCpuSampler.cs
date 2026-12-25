@@ -114,6 +114,32 @@ namespace FluentMonitor
         // A null value is cached too (protected process we can't open) so we don't retry it.
         private readonly Dictionary<int, string> _exeByPid = new Dictionary<int, string>();
         private int _pruneTicks;
+        // Reusable unmanaged buffer for NtQuerySystemInformation (avoids allocating/freeing
+        // 1–2 MiB every active tick; freed immediately via ReleaseIdleResources when no detail popup is open).
+        private IntPtr _ntqsiBuf = IntPtr.Zero;
+        private int _ntqsiBufSize;
+
+        /// <summary>Clear stale cycle/IO baselines when detail popups close and free the
+        /// unmanaged NTQSI walk buffer back to the OS.</summary>
+        public void ReleaseIdleResources()
+        {
+            _prevCycles.Clear();
+            _prevIoRead.Clear();
+            _prevIoWrite.Clear();
+            _prevIoTickMs = 0;
+            if (_ntqsiBuf != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(_ntqsiBuf);
+                _ntqsiBuf = IntPtr.Zero;
+                _ntqsiBufSize = 0;
+            }
+        }
+
+        public void Shutdown()
+        {
+            ReleaseIdleResources();
+            _exeByPid.Clear();
+        }
 
         // mergeByPath (设置 → 采样项目 → 合并相同程序): build the FULL lists (no early TopN
         // break) and merge same-exe-path rows before the cut — merging after would
@@ -310,42 +336,40 @@ namespace FluentMonitor
         private bool Enumerate(out List<RawEntry> entries)
         {
             entries = null;
-            int size = 1 << 20; // 1 MiB is plenty for ~hundreds of processes + their threads
-            IntPtr buf = IntPtr.Zero;
+            int size = _ntqsiBufSize > 0 ? _ntqsiBufSize : (1 << 20);
             int status;
             try
             {
                 for (int attempt = 0; attempt < 6; attempt++)
                 {
-                    buf = Marshal.AllocHGlobal(size);
+                    if (_ntqsiBuf == IntPtr.Zero || _ntqsiBufSize < size)
+                    {
+                        if (_ntqsiBuf != IntPtr.Zero) Marshal.FreeHGlobal(_ntqsiBuf);
+                        _ntqsiBuf = Marshal.AllocHGlobal(size);
+                        _ntqsiBufSize = size;
+                    }
                     status = SystemInfo.NtQuerySystemInformation(
-                        SystemInfo.SYSTEM_PROCESS_INFORMATION_CLASS, buf, (uint)size, out uint returned);
+                        SystemInfo.SYSTEM_PROCESS_INFORMATION_CLASS, _ntqsiBuf, (uint)_ntqsiBufSize, out uint returned);
 
                     if (status == SystemInfo.STATUS_SUCCESS)
                     {
-                        entries = Parse(buf, (int)returned > 0 ? (int)returned : size);
+                        entries = Parse(_ntqsiBuf, (int)returned > 0 ? (int)returned : _ntqsiBufSize);
                         return true;
                     }
 
-                    Marshal.FreeHGlobal(buf);
-                    buf = IntPtr.Zero;
                     if (status != SystemInfo.STATUS_INFO_LENGTH_MISMATCH)
                     {
                         Logger.WarnOnce("ntqsi-walk",
                             $"NtQuerySystemInformation(SystemProcessInformation) 硬失败 status=0x{status:X8}——按进程 CPU/内存/磁盘列表本 tick 为空");
                         return false; // anything other than "buffer too small" is a hard failure
                     }
-                    size <<= 1; // grow and retry
+                    size = Math.Max(size << 1, (int)returned + 65536); // grow and retry
                 }
             }
             catch (Exception ex)
             {
                 // Swallow — best-effort. Caller gets an empty list for this tick.
                 Logger.WarnOnce("ntqsi-walk-ex", "NtQuerySystemInformation 进程遍历抛异常——按进程 CPU/内存/磁盘列表本 tick 为空", ex);
-            }
-            finally
-            {
-                if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
             }
             return false;
         }

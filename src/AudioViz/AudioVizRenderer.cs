@@ -40,6 +40,9 @@ namespace FluentMonitor
         private IComObject<ID2D1Effect> _glowBlurEffect;
         private int _glowTargetW;
         private int _glowTargetH;
+        private int _glowSourceW;
+        private int _glowSourceH;
+        private float _lastBrushR = -1f, _lastBrushG = -1f, _lastBrushB = -1f, _lastBrushA = -1f;
 
         public AudioVizRenderer()
         {
@@ -68,6 +71,8 @@ namespace FluentMonitor
             ReleaseCom(ref _glowTargetBitmap);
             _glowTargetW = 0;
             _glowTargetH = 0;
+            _glowSourceW = 0;
+            _glowSourceH = 0;
         }
 
         public void ReleaseDeviceResources()
@@ -77,6 +82,7 @@ namespace FluentMonitor
             ReleaseCom(ref _wallpaperBitmap);
             ReleaseCom(ref _roundStroke);
             ReleaseCom(ref _solidBrush);
+            _lastBrushR = _lastBrushG = _lastBrushB = _lastBrushA = -1f;
         }
 
         public void Dispose() => ReleaseDeviceResources();
@@ -157,10 +163,7 @@ namespace FluentMonitor
             }
             else if (_glowTargetBitmap != null || _glowBlurEffect != null)
             {
-                ReleaseCom(ref _glowBlurEffect);
-                ReleaseCom(ref _glowTargetBitmap);
-                _glowTargetW = 0;
-                _glowTargetH = 0;
+                ReleaseTransientOffscreenResources();
             }
         }
 
@@ -214,21 +217,29 @@ namespace FluentMonitor
                 DrawBackgroundPanel(factory, dc, contentLeft, contentTop, contentWidth, contentHeight, dpiScale, globalAlpha, cfg);
             }
 
-            // 4. 決定是否走霓虹外發光離屏管線（資源已在 BeginDraw 前由 PrepareFrameResources 就緒）
+            // 4. 決定是否走霓虹外發光離屏管線（1/2 解析度降採樣＋SPEED 最佳化＋HARD 邊界，像素量降為 1/4）
             bool useGlow = cfg.GlowEnabled && cfg.GlowIntensity > 0
                 && _glowTargetBitmap != null && _glowBlurEffect != null
-                && _glowTargetW == surfaceW && _glowTargetH == surfaceH;
+                && _glowSourceW == surfaceW && _glowSourceH == surfaceH;
             if (useGlow)
             {
-                SetEffectFloat(_glowBlurEffect.Object, (uint)D2D1_GAUSSIANBLUR_PROP.D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, MathF.Max(1f, cfg.GlowIntensity * dpiScale));
+                float sx = _glowTargetW / (float)Math.Max(1, surfaceW);
+                float sy = _glowTargetH / (float)Math.Max(1, surfaceH);
+                float invSx = 1f / sx;
+                float invSy = 1f / sy;
+                float scaledStdDev = MathF.Max(0.8f, cfg.GlowIntensity * dpiScale * ((sx + sy) * 0.5f));
+                SetEffectFloat(_glowBlurEffect.Object, (uint)D2D1_GAUSSIANBLUR_PROP.D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, scaledStdDev);
+
                 dc.SetTarget(_glowTargetBitmap.Object);
                 dc.Clear(ColorF(0f, 0f, 0f, 0f));
-
+                var downMat = new D2D_MATRIX_3X2_F { _11 = sx, _22 = sy };
+                dc.SetTransform(ref downMat);
                 DrawActiveStyle(factory, dc, contentLeft, contentTop, contentWidth, contentHeight, dpiScale, timeSec, globalAlpha, cfg, barCount, accentArgb);
 
                 dc.SetTarget(backBufferTarget);
                 _glowBlurEffect.Object.SetInput(0, _glowTargetBitmap.Object, true);
-                SetEffectFloat(_glowBlurEffect.Object, (uint)D2D1_GAUSSIANBLUR_PROP.D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, cfg.GlowIntensity * dpiScale);
+                var upMat = new D2D_MATRIX_3X2_F { _11 = invSx, _22 = invSy };
+                dc.SetTransform(ref upMat);
 
                 _glowBlurEffect.Object.GetOutput(out ID2D1Image glowImg);
                 if (glowImg != null)
@@ -242,9 +253,10 @@ namespace FluentMonitor
                     finally { Marshal.ReleaseComObject(glowImg); }
                 }
 
-                // 疊上銳利前景
-                dc.DrawBitmap(_glowTargetBitmap.Object, IntPtr.Zero, 1f,
-                    D2D1_BITMAP_INTERPOLATION_MODE.D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, IntPtr.Zero);
+                // 還原 1:1 變換後直接於原生解析度繪製銳利前景，兼顧 1/4 光暈開銷與清晰邊緣
+                var ident = IdentityMatrix();
+                dc.SetTransform(ref ident);
+                DrawActiveStyle(factory, dc, contentLeft, contentTop, contentWidth, contentHeight, dpiScale, timeSec, globalAlpha, cfg, barCount, accentArgb);
             }
             else
             {
@@ -817,6 +829,7 @@ namespace FluentMonitor
             float offsetAlongBars, float barW, int segIdx, float segStep, float segThick, float rad,
             bool horizontal, AudioVizAnchor anchor)
         {
+            bool flat = rad < 0.3f;
             if (horizontal)
             {
                 float x = bx + offsetAlongBars;
@@ -824,18 +837,17 @@ namespace FluentMonitor
                 {
                     float mid = by + maxSize * 0.5f;
                     float d = segIdx * segStep * 0.5f;
-                    var u = new D2D1_ROUNDED_RECT { rect = new D2D_RECT_F(x, mid - d - segThick, x + barW, mid - d), radiusX = rad, radiusY = rad };
-                    var l = new D2D1_ROUNDED_RECT { rect = new D2D_RECT_F(x, mid + d, x + barW, mid + d + segThick), radiusX = rad, radiusY = rad };
-                    if (u.rect.top >= by - 1f) dc.FillRoundedRectangle(ref u, _solidBrush.Object);
-                    if (l.rect.bottom <= by + maxSize + 1f) dc.FillRoundedRectangle(ref l, _solidBrush.Object);
+                    var ru = new D2D_RECT_F(x, mid - d - segThick, x + barW, mid - d);
+                    var rl = new D2D_RECT_F(x, mid + d, x + barW, mid + d + segThick);
+                    if (ru.top >= by - 1f) FillLedRect(dc, ru, rad, flat);
+                    if (rl.bottom <= by + maxSize + 1f) FillLedRect(dc, rl, rad, flat);
                 }
                 else
                 {
                     float y = anchor == AudioVizAnchor.Top
                         ? by + segIdx * segStep
                         : by + maxSize - (segIdx + 1) * segStep + (segStep - segThick);
-                    var rr = new D2D1_ROUNDED_RECT { rect = new D2D_RECT_F(x, y, x + barW, y + segThick), radiusX = rad, radiusY = rad };
-                    dc.FillRoundedRectangle(ref rr, _solidBrush.Object);
+                    FillLedRect(dc, new D2D_RECT_F(x, y, x + barW, y + segThick), rad, flat);
                 }
             }
             else
@@ -845,19 +857,31 @@ namespace FluentMonitor
                 {
                     float mid = bx + maxSize * 0.5f;
                     float d = segIdx * segStep * 0.5f;
-                    var l = new D2D1_ROUNDED_RECT { rect = new D2D_RECT_F(mid - d - segThick, y, mid - d, y + barW), radiusX = rad, radiusY = rad };
-                    var r = new D2D1_ROUNDED_RECT { rect = new D2D_RECT_F(mid + d, y, mid + d + segThick, y + barW), radiusX = rad, radiusY = rad };
-                    if (l.rect.left >= bx - 1f) dc.FillRoundedRectangle(ref l, _solidBrush.Object);
-                    if (r.rect.right <= bx + maxSize + 1f) dc.FillRoundedRectangle(ref r, _solidBrush.Object);
+                    var rl = new D2D_RECT_F(mid - d - segThick, y, mid - d, y + barW);
+                    var rr = new D2D_RECT_F(mid + d, y, mid + d + segThick, y + barW);
+                    if (rl.left >= bx - 1f) FillLedRect(dc, rl, rad, flat);
+                    if (rr.right <= bx + maxSize + 1f) FillLedRect(dc, rr, rad, flat);
                 }
                 else
                 {
                     float x = anchor == AudioVizAnchor.Top
                         ? bx + maxSize - (segIdx + 1) * segStep + (segStep - segThick)
                         : bx + segIdx * segStep;
-                    var rr = new D2D1_ROUNDED_RECT { rect = new D2D_RECT_F(x, y, x + segThick, y + barW), radiusX = rad, radiusY = rad };
-                    dc.FillRoundedRectangle(ref rr, _solidBrush.Object);
+                    FillLedRect(dc, new D2D_RECT_F(x, y, x + segThick, y + barW), rad, flat);
                 }
+            }
+        }
+
+        private void FillLedRect(ID2D1DeviceContext dc, D2D_RECT_F rect, float rad, bool flat)
+        {
+            if (flat)
+            {
+                dc.FillRectangle(ref rect, _solidBrush.Object);
+            }
+            else
+            {
+                var rr = new D2D1_ROUNDED_RECT { rect = rect, radiusX = rad, radiusY = rad };
+                dc.FillRoundedRectangle(ref rr, _solidBrush.Object);
             }
         }
 
@@ -1292,8 +1316,17 @@ namespace FluentMonitor
 
         private void SetBrushRgba(RgbaColor c, float alphaMul)
         {
+            float r = c.R / 255f;
+            float g = c.G / 255f;
+            float b = c.B / 255f;
             float a = Math.Clamp((c.A / 255f) * alphaMul, 0f, 1f);
-            _solidBrush.Object.SetColor(ColorF(c.R / 255f, c.G / 255f, c.B / 255f, a));
+            if (r == _lastBrushR && g == _lastBrushG && b == _lastBrushB && a == _lastBrushA)
+                return;
+            _lastBrushR = r;
+            _lastBrushG = g;
+            _lastBrushB = b;
+            _lastBrushA = a;
+            _solidBrush.Object.SetColor(ColorF(r, g, b, a));
         }
 
         private static D2D_RECT_F ComputeBarRect(
@@ -1552,7 +1585,9 @@ namespace FluentMonitor
         private bool EnsureGlowResources(ID2D1DeviceContext dc, int w, int h, float stdDev)
         {
             if (w <= 0 || h <= 0) return false;
-            if (_glowTargetBitmap == null || _glowTargetW != w || _glowTargetH != h)
+            int gw = Math.Max(4, (w + 1) / 2);
+            int gh = Math.Max(4, (h + 1) / 2);
+            if (_glowTargetBitmap == null || _glowTargetW != gw || _glowTargetH != gh || _glowSourceW != w || _glowSourceH != h)
             {
                 ReleaseCom(ref _glowBlurEffect);
                 ReleaseCom(ref _glowTargetBitmap);
@@ -1568,11 +1603,13 @@ namespace FluentMonitor
                     dpiY = 96f,
                     bitmapOptions = D2D1_BITMAP_OPTIONS.D2D1_BITMAP_OPTIONS_TARGET,
                 };
-                if (!dc.CreateBitmap(new D2D_SIZE_U((uint)w, (uint)h), IntPtr.Zero, 0, ref props, out ID2D1Bitmap1 bmp).IsSuccess || bmp == null)
+                if (!dc.CreateBitmap(new D2D_SIZE_U((uint)gw, (uint)gh), IntPtr.Zero, 0, ref props, out ID2D1Bitmap1 bmp).IsSuccess || bmp == null)
                     return false;
                 _glowTargetBitmap = new ComObject<ID2D1Bitmap1>(bmp);
-                _glowTargetW = w;
-                _glowTargetH = h;
+                _glowTargetW = gw;
+                _glowTargetH = gh;
+                _glowSourceW = w;
+                _glowSourceH = h;
             }
 
             if (_glowBlurEffect == null)
@@ -1580,10 +1617,12 @@ namespace FluentMonitor
                 if (!dc.CreateEffect(D2D1Constants.CLSID_D2D1GaussianBlur, out ID2D1Effect eff).IsSuccess || eff == null)
                     return false;
                 _glowBlurEffect = new ComObject<ID2D1Effect>(eff);
-                SetEffectUInt(eff, (uint)D2D1_GAUSSIANBLUR_PROP.D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, (uint)D2D1_BORDER_MODE.D2D1_BORDER_MODE_SOFT);
+                // 官方建議：SPEED 啟用激進預縮放＋線性濾波，HARD 避免邊界像素額外膨脹
+                SetEffectUInt(eff, (uint)D2D1_GAUSSIANBLUR_PROP.D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, (uint)D2D1_GAUSSIANBLUR_OPTIMIZATION.D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED);
+                SetEffectUInt(eff, (uint)D2D1_GAUSSIANBLUR_PROP.D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, (uint)D2D1_BORDER_MODE.D2D1_BORDER_MODE_HARD);
             }
 
-            SetEffectFloat(_glowBlurEffect.Object, (uint)D2D1_GAUSSIANBLUR_PROP.D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, MathF.Max(1f, stdDev));
+            SetEffectFloat(_glowBlurEffect.Object, (uint)D2D1_GAUSSIANBLUR_PROP.D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, MathF.Max(0.8f, stdDev * 0.5f));
             return true;
         }
 

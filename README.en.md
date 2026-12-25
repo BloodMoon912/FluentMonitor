@@ -6,16 +6,16 @@ Real-time performance monitoring that stays in the Windows taskbar. The overlay 
 taskbar; clicking an item opens a detail window with device and per-process data.
 
 <p align="center">
-  <img src="assets/header.png" alt="FluentMonitor 26.12.25">
+  <img src="assets/header.png" alt="FluentMonitor 26.12.26">
 </p>
 
-- **Version**: 26.12.25
+- **Version**: 26.12.26
 - **Platform**: Windows 10 1809+ / Windows 11 (x64)
 - **Interface languages**: Traditional Chinese, Simplified Chinese, English
 
 ## Download
 
-Portable build: download `FluentMonitor-26.12.25-x64.zip`, extract it anywhere (say
+Portable build: download `FluentMonitor-26.12.26-x64.zip`, extract it anywhere (say
 `D:\Apps\FluentMonitor`) and run `FluentMonitor.exe`.
 
 - Archive about 21 MiB; extracted about 22 MiB.
@@ -203,7 +203,7 @@ build, and outputs `dist/FluentMonitor-<version>-x64.zip` along with its `.sha25
 
 ## Release process
 
-1. Bump `<Version>` (four parts, e.g. `26.12.25.0`) and `<InformationalVersion>` (e.g. `26.12.25`) in
+1. Bump `<Version>` (four parts, e.g. `26.12.26.0`) and `<InformationalVersion>` (e.g. `26.12.26`) in
    `FluentMonitor.csproj`.
 2. Add a `## v<InformationalVersion>` section at the top of `CHANGELOG.md`.
 3. Push tag `v<InformationalVersion>`; GitHub Actions packages and publishes the Release automatically.

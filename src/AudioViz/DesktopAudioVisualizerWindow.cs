@@ -4,15 +4,16 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using DirectN;
+using Microsoft.Win32;
 
 namespace FluentMonitor
 {
     /// <summary>
-    /// 純桌面背景層音訊視覺化視窗（專用 STA 執行緒＋獨立高幀率節拍器）：
+    /// 純桌面背景層音訊視覺化視窗（專用 STA 執行緒＋獨立節拍器）：
     /// <list type="bullet">
     /// <item>透過 <see cref="AudioVizInterop.FindDesktopWorkerW"/> 嵌入桌面背景層（位於桌面圖示與所有普通視窗後方，完全點擊穿透且相容 Wallpaper Engine）。</item>
-    /// <item>使用 Direct3D 11（優先 WARP 軟體裝置以維持低常駐記憶體，失敗自動退回硬體加速，gotchas §72）＋ Direct2D 1.1 ＋ DirectComposition <c>Present(0, 0)</c> 非阻塞呈現。</item>
-    /// <item>支援多顯示器穩定 ID、全螢幕連續 2 次防抖暫停、靜音平緩淡出完全隱藏／靜止降幀、桌布變更重抓模糊與 Explorer 重啟自動復原。</item>
+    /// <item>使用 Direct3D 11 硬體加速（失敗自動回退單執行緒 WARP，避免 60 FPS 高斯光暈佔用多核 CPU 與推高電源用量）＋ Direct2D 1.1 ＋ DirectComposition <c>Present(0, 0)</c> 非阻塞呈現。</item>
+    /// <item>支援多顯示器穩定 ID、全螢幕與視窗矩形遮蔽防抖暫停（仿 Lively Wallpaper＋鎖定畫面即停）、靜音平緩淡出零喚醒休眠、桌布變更重抓模糊與 Explorer 重啟自動復原。</item>
     /// </list>
     /// </summary>
     internal sealed class DesktopAudioVisualizerWindow : IDisposable
@@ -31,6 +32,7 @@ namespace FluentMonitor
         private const uint WM_APP_CONFIG = 0x8011;
         private const uint WM_APP_STOP = 0x8012;
         private const uint WM_APP_RESTART = 0x8013;
+        private const uint WM_APP_SESSION_LOCK = 0x8014;
 
         private const int GWL_STYLE = -16;
         private const uint WS_CLIPSIBLINGS = 0x04000000;
@@ -52,18 +54,21 @@ namespace FluentMonitor
         private readonly Action<bool> _onFullscreenPauseChanged;
         private readonly AudioVizRenderer _renderer = new AudioVizRenderer();
         private readonly object _cfgLock = new object();
+        private readonly AutoResetEvent _pacerWake = new AutoResetEvent(false);
 
         private AudioVizConfig _config = new AudioVizConfig();
         private Thread _staThread;
         private Thread _pacerThread;
         private volatile bool _stopping;
         private volatile bool _fullscreenPaused;
+        private volatile bool _sessionLocked;
         private int _renderPending;
         private int _configPending;
         private IntPtr _watcherHwnd;
         private IntPtr _overlayHwnd;
         private IntPtr _workerWHwnd;
         private IntPtr _defViewSibling;
+        private SessionSwitchEventHandler _sessionSwitchHandler;
 
         // 裝置資源（僅由 STA 執行緒建立、使用與釋放）
         private IComObject<ID3D11Device> _d3dDevice;
@@ -90,8 +95,9 @@ namespace FluentMonitor
         private long _lastFrameQpc;
         private long _originQpc = Stopwatch.GetTimestamp();
         private float _visibilityAlpha = 1f;
-        private bool _clearedToTransparent;
+        private volatile bool _clearedToTransparent;
         private int _fsConsecutiveHits;
+        private string _pauseReason = "";
         private bool _needReconnect;
         private bool _fastReconnect;
         private string _restartReason;
@@ -121,10 +127,17 @@ namespace FluentMonitor
             _onFullscreenPauseChanged = onFullscreenPauseChanged;
         }
 
+        public void NotifyAudioActivity()
+        {
+            if (!_stopping && !_fullscreenPaused && !_sessionLocked)
+                _pacerWake.Set();
+        }
+
         public void UpdateConfig(AudioVizConfig config)
         {
             if (config == null) return;
             lock (_cfgLock) _config = config;
+            _pacerWake.Set();
             IntPtr w = _watcherHwnd;
             if (w != IntPtr.Zero && !_stopping && Interlocked.CompareExchange(ref _configPending, 1, 0) == 0)
             {
@@ -156,6 +169,8 @@ namespace FluentMonitor
 
             _stopping = false;
             _fullscreenPaused = false;
+            _sessionLocked = false;
+            SubscribeSessionSwitch();
             _staThread = new Thread(RunStaLoop)
             {
                 IsBackground = true,
@@ -168,6 +183,8 @@ namespace FluentMonitor
         public void Stop()
         {
             _stopping = true;
+            _pacerWake.Set();
+            UnsubscribeSessionSwitch();
             StopPacerThread();
             IntPtr w = _watcherHwnd;
             if (w != IntPtr.Zero)
@@ -181,6 +198,38 @@ namespace FluentMonitor
                 t.Join(2000);
             }
             _fullscreenPaused = false;
+            _sessionLocked = false;
+        }
+
+        private void SubscribeSessionSwitch()
+        {
+            if (_sessionSwitchHandler != null) return;
+            _sessionSwitchHandler = (s, e) =>
+            {
+                if (e.Reason == SessionSwitchReason.SessionLock || e.Reason == SessionSwitchReason.RemoteDisconnect)
+                {
+                    _sessionLocked = true;
+                    IntPtr w = _watcherHwnd;
+                    if (w != IntPtr.Zero) WindowInterop.PostMessageW(w, WM_APP_SESSION_LOCK, new IntPtr(1), IntPtr.Zero);
+                }
+                else if (e.Reason == SessionSwitchReason.SessionUnlock || e.Reason == SessionSwitchReason.RemoteConnect)
+                {
+                    _sessionLocked = false;
+                    IntPtr w = _watcherHwnd;
+                    if (w != IntPtr.Zero) WindowInterop.PostMessageW(w, WM_APP_SESSION_LOCK, IntPtr.Zero, IntPtr.Zero);
+                }
+            };
+            try { SystemEvents.SessionSwitch += _sessionSwitchHandler; } catch { }
+        }
+
+        private void UnsubscribeSessionSwitch()
+        {
+            var h = _sessionSwitchHandler;
+            _sessionSwitchHandler = null;
+            if (h != null)
+            {
+                try { SystemEvents.SessionSwitch -= h; } catch { }
+            }
         }
 
         public void Dispose() => Stop();
@@ -316,14 +365,14 @@ namespace FluentMonitor
                         _clearedToTransparent = false;
                         _renderer.ResetAnimationState();
 
-                        // 啟動時先檢查一次全螢幕狀態並先繪製首幀透明表面，再顯示視窗
-                        if (cfg.PauseOnFullscreen && AudioVizInterop.IsFullscreenActiveOnMonitor(_geo.MonitorHandle))
+                        // 啟動時先檢查一次全螢幕／遮蔽／鎖屏狀態並先繪製首幀透明表面，再顯示視窗
+                        if (EvaluatePauseReason(cfg, out string initPauseReason))
                         {
-                            SetFullscreenPaused(true);
+                            SetFullscreenPaused(true, initPauseReason);
                         }
                         else
                         {
-                            SetFullscreenPaused(false);
+                            SetFullscreenPaused(false, "");
                             RenderOnce();
                         }
 
@@ -331,7 +380,7 @@ namespace FluentMonitor
                         EnsureZOrderBehindDesktopIcons();
                         try { _dcompDevice?.Object?.Commit(); } catch { }
 
-                        WindowInterop.SetTimer(_watcherHwnd, (IntPtr)TimerIdHealthAndFullscreen, 1000, IntPtr.Zero);
+                        PowerInterop.SetCoalescableTimerOrFallback(_watcherHwnd, (IntPtr)TimerIdHealthAndFullscreen, 500, 100);
                         StartPacerThread();
                         Logger.Info($"桌面音樂條已就緒：{_geo.Width}x{_geo.Height} @({_geo.ScreenX},{_geo.ScreenY}) dpi={_geo.DpiScale:F2} (NoRedirectionBitmap)");
 
@@ -383,6 +432,7 @@ namespace FluentMonitor
         {
             var pt = _pacerThread;
             _pacerThread = null;
+            _pacerWake.Set();
             if (pt != null && pt.IsAlive && Thread.CurrentThread != pt)
             {
                 pt.Join(500);
@@ -396,10 +446,10 @@ namespace FluentMonitor
             while (!_stopping && _pacerThread == Thread.CurrentThread)
             {
                 IntPtr overlay = _overlayHwnd;
-                if (overlay == IntPtr.Zero || _fullscreenPaused)
+                if (overlay == IntPtr.Zero || _fullscreenPaused || _sessionLocked)
                 {
                     lastTickMs = 0;
-                    Thread.Sleep(50);
+                    _pacerWake.WaitOne(500);
                     continue;
                 }
 
@@ -407,12 +457,21 @@ namespace FluentMonitor
                 int fps = Math.Clamp(cfg.TargetFps, 15, 144);
                 int intervalMs = Math.Max(6, (int)Math.Round(1000.0 / fps));
 
-                // 靜音省電判定：淡出完全隱藏或超過靜音門檻後降至 5 FPS (200ms)
+                // 靜音省電判定：FadeOut 完全透明隱藏時直接阻塞等待音訊喚醒（真正 0 FPS）；
+                // IdleBars 或尚未淡完則維持平滑更新／200ms 省電間隔，不再每 20ms 空轉喚醒。
                 _analyzer.CopySnapshot(null, null, out float peak, out long lastAudible);
                 long nowMs = Environment.TickCount64;
                 bool silentLong = cfg.PauseWhenSilentSeconds > 0
                     && peak <= 0.002f
                     && (lastAudible == 0 || nowMs - lastAudible > cfg.PauseWhenSilentSeconds * 1000L);
+
+                if (silentLong && cfg.SilentBehavior == AudioVizSilentBehavior.FadeOut && _clearedToTransparent && _visibilityAlpha <= 0.002f)
+                {
+                    lastTickMs = 0;
+                    _pacerWake.WaitOne(1000);
+                    continue;
+                }
+
                 if (silentLong && (cfg.SilentBehavior == AudioVizSilentBehavior.IdleBars || _visibilityAlpha <= 0.002f))
                 {
                     intervalMs = 200;
@@ -421,7 +480,7 @@ namespace FluentMonitor
                 if (lastTickMs != 0 && (nowMs - lastTickMs) < intervalMs)
                 {
                     int remain = (int)(intervalMs - (nowMs - lastTickMs));
-                    Thread.Sleep(Math.Clamp(remain, 1, 20));
+                    if (remain > 0) _pacerWake.WaitOne(remain);
                     continue;
                 }
                 lastTickMs = nowMs;
@@ -468,6 +527,16 @@ namespace FluentMonitor
                             string reason;
                             lock (self._cfgLock) reason = self._restartReason ?? "手動重啟";
                             self.RequestStandaloneOverlayRestart(reason);
+                            return IntPtr.Zero;
+                        }
+
+                        case WM_APP_SESSION_LOCK:
+                        {
+                            bool locked = wParam != IntPtr.Zero;
+                            if (locked)
+                                self.SetFullscreenPaused(true, "鎖定畫面");
+                            else
+                                self.OnHealthAndFullscreenTick();
                             return IntPtr.Zero;
                         }
 
@@ -587,6 +656,37 @@ namespace FluentMonitor
 
         // ==================== 定期巡檢、設定熱更新與幾何計算 ====================
 
+        private bool EvaluatePauseReason(AudioVizConfig cfg, out string reason)
+        {
+            if (_sessionLocked)
+            {
+                reason = "鎖定畫面";
+                return true;
+            }
+            if (cfg.PauseOnFullscreen && AudioVizInterop.IsFullscreenActiveOnMonitor(_geo.MonitorHandle))
+            {
+                reason = "全螢幕應用";
+                return true;
+            }
+            if (cfg.PauseWhenOccluded && _geo.Width > 0 && _geo.Height > 0)
+            {
+                var visRect = new WindowInterop.RECT
+                {
+                    left = _geo.ScreenX + (int)MathF.Floor(_geo.ContentLeft),
+                    top = _geo.ScreenY + (int)MathF.Floor(_geo.ContentTop),
+                    right = _geo.ScreenX + (int)MathF.Ceiling(_geo.ContentLeft + _geo.ContentWidth),
+                    bottom = _geo.ScreenY + (int)MathF.Ceiling(_geo.ContentTop + _geo.ContentHeight),
+                };
+                if (AudioVizInterop.IsRectOccludedOnMonitor(_geo.MonitorHandle, visRect, _overlayHwnd))
+                {
+                    reason = "視窗遮擋桌面";
+                    return true;
+                }
+            }
+            reason = "";
+            return false;
+        }
+
         private void OnHealthAndFullscreenTick()
         {
             if (_stopping) return;
@@ -603,40 +703,36 @@ namespace FluentMonitor
             EnsureZOrderBehindDesktopIcons();
 
             AudioVizConfig cfg = SnapshotConfig();
-            if (cfg.PauseOnFullscreen)
+            if (EvaluatePauseReason(cfg, out string reason))
             {
-                if (AudioVizInterop.IsFullscreenActiveOnMonitor(_geo.MonitorHandle))
-                {
-                    if (++_fsConsecutiveHits >= 2)
-                        SetFullscreenPaused(true);
-                }
-                else
-                {
-                    _fsConsecutiveHits = 0;
-                    SetFullscreenPaused(false);
-                }
+                // 鎖定畫面立即暫停；全螢幕與遮蔽採連續 2 次命中（~1.0s）防抖
+                if (_sessionLocked || ++_fsConsecutiveHits >= 2)
+                    SetFullscreenPaused(true, reason);
             }
             else
             {
                 _fsConsecutiveHits = 0;
-                if (_fullscreenPaused) SetFullscreenPaused(false);
+                SetFullscreenPaused(false, "");
             }
         }
 
-        private void SetFullscreenPaused(bool paused)
+        private void SetFullscreenPaused(bool paused, string reason = "")
         {
             if (_fullscreenPaused == paused) return;
             _fullscreenPaused = paused;
-            Logger.Info(paused ? "桌面音樂條：偵測到全螢幕應用，自動暫停" : "桌面音樂條：退出全螢幕，恢復渲染");
+            _pauseReason = paused ? reason : "";
+            Logger.Info(paused ? $"桌面音樂條：偵測到{reason}，自動暫停" : "桌面音樂條：恢復桌面可見，恢復渲染");
             try { _onFullscreenPauseChanged?.Invoke(paused); } catch { }
 
             if (paused)
             {
                 ClearOverlayTransparent();
+                _renderer.ReleaseTransientOffscreenResources();
             }
             else
             {
                 _lastFrameQpc = Stopwatch.GetTimestamp();
+                _pacerWake.Set();
                 RenderOnce();
             }
         }
@@ -655,8 +751,8 @@ namespace FluentMonitor
             AudioVizConfig cfg = SnapshotConfig();
             bool handledRenderOrRestart = HandleDisplayOrGeometryChange(refreshWallpaper: cfg.BackgroundEnabled && cfg.BackgroundBlur > 0);
             if (_needReconnect) return;
-            if (!cfg.PauseOnFullscreen && _fullscreenPaused)
-                SetFullscreenPaused(false);
+            if (!cfg.PauseOnFullscreen && !cfg.PauseWhenOccluded && !_sessionLocked && _fullscreenPaused)
+                SetFullscreenPaused(false, "");
             if (!handledRenderOrRestart && !_fullscreenPaused)
                 RenderOnce();
         }
@@ -967,13 +1063,15 @@ namespace FluentMonitor
                 height = Math.Max(2, height);
 
                 IComObject<ID3D11DeviceContext> devCtx = null;
-                string driverUsed = "WARP";
+                string driverUsed = "HARDWARE";
                 try
                 {
-                    // gotchas §72：優先使用 WARP 軟體 D3D11（失敗才回退硬體加速），避免拉起整套 GPU 使用者態驅動 DLL 與執行緒池（單項可省 ~80–130 MB RAM）
+                    // 60 FPS＋霓虹光暈屬於 GPU 固定功能單元擅長負載（Microsoft WARP Guide）：
+                    // 改以硬體 D3D11 優先，將 60 FPS 高斯模糊與大量圓角光柵化自 CPU WARP 卸載至 GPU，
+                    // 關閉音樂條時即刻釋放裝置維持零常駐；僅於無硬體裝置時回退無執行緒池 WARP。
                     _d3dDevice = D3D11Functions.D3D11CreateDevice(
                         null,
-                        D3D_DRIVER_TYPE.D3D_DRIVER_TYPE_WARP,
+                        D3D_DRIVER_TYPE.D3D_DRIVER_TYPE_HARDWARE,
                         D3D11_CREATE_DEVICE_FLAG.D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                         out devCtx);
                 }
@@ -981,11 +1079,12 @@ namespace FluentMonitor
                 {
                     devCtx?.Dispose();
                     devCtx = null;
-                    driverUsed = "HARDWARE";
+                    driverUsed = "WARP";
                     _d3dDevice = D3D11Functions.D3D11CreateDevice(
                         null,
-                        D3D_DRIVER_TYPE.D3D_DRIVER_TYPE_HARDWARE,
-                        D3D11_CREATE_DEVICE_FLAG.D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        D3D_DRIVER_TYPE.D3D_DRIVER_TYPE_WARP,
+                        D3D11_CREATE_DEVICE_FLAG.D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                            | D3D11_CREATE_DEVICE_FLAG.D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
                         out devCtx);
                 }
                 finally

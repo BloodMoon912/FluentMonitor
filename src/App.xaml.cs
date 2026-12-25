@@ -884,6 +884,21 @@ namespace FluentMonitor
             foreach (var w in _pinned) w.Refresh();
         }
 
+        /// <summary>同步目前所有開啟／釘選的詳情欄位給 <see cref="SamplingController"/>，
+        /// 讓無詳情窗開啟時完全停用進程遍歷、PDH GPU、SCM、ICMP Ping 與 Clash 輪詢。</summary>
+        private void SyncActiveDetailMask()
+        {
+            int mask = 0;
+            if (_detail != null && _detail.IsOpen && _detail.Column >= 0 && _detail.Column <= 4)
+                mask |= (1 << _detail.Column);
+            foreach (var w in _pinned)
+            {
+                if (w != null && w.Column >= 0 && w.Column <= 4)
+                    mask |= (1 << w.Column);
+            }
+            _sampling.SetActiveDetailMask(mask);
+        }
+
         private TaskbarWindow _lastLightDismissSource;
         private int _lastLightDismissColumn = -1;
 
@@ -942,11 +957,13 @@ namespace FluentMonitor
                     if (ReferenceEquals(_detail, w)) _detail = null;
                     _pinned.Remove(w);
                     _taskbars.SetColumnClickEnabled(w.Column, true);
+                    SyncActiveDetailMask();
                     ScheduleDetailKeepOut();
                     ScheduleIdleTrim();
                 };
             }
             _detail.ShowColumn(column);
+            SyncActiveDetailMask();
             ScheduleDetailKeepOut();
         }
 
@@ -1045,6 +1062,7 @@ namespace FluentMonitor
             }
             // Pin/unpin moves the window (the band grows out of the top; unpin restores the
             // pre-pin spot) — a different keep-out for the floating widget either way.
+            SyncActiveDetailMask();
             ScheduleDetailKeepOut();
         }
 
@@ -1111,10 +1129,12 @@ namespace FluentMonitor
             if (d.CanPark)
             {
                 d.Park();
+                SyncActiveDetailMask();
                 return;
             }
 
             d.Close();
+            SyncActiveDetailMask();
         }
 
         // The flyout closed itself (click-outside, the popup's own Close, a toggle): park it as
@@ -1140,6 +1160,7 @@ namespace FluentMonitor
                 try { w.Close(); } catch (Exception ex) { Logger.Warn("释放多余详情窗口失败", ex); }
             }
 
+            SyncActiveDetailMask();
             ScheduleIdleTrim();
             ScheduleDetailKeepOut();
         }

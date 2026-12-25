@@ -297,6 +297,7 @@ namespace FluentMonitor
 
         public int TargetFps { get; init; } = 60;
         public bool PauseOnFullscreen { get; init; } = true;
+        public bool PauseWhenOccluded { get; init; } = true;
         public AudioVizSilentBehavior SilentBehavior { get; init; } = AudioVizSilentBehavior.FadeOut;
         public int PauseWhenSilentSeconds { get; init; } = 5;
 
@@ -392,6 +393,7 @@ namespace FluentMonitor
 
                 TargetFps = Math.Clamp(s.TargetFps ?? 60, 15, 144),
                 PauseOnFullscreen = s.PauseOnFullscreen != false,
+                PauseWhenOccluded = s.PauseWhenOccluded != false,
                 SilentBehavior = s.SilentBehavior ?? AudioVizSilentBehavior.FadeOut,
                 PauseWhenSilentSeconds = Math.Clamp(s.PauseWhenSilentSeconds ?? 5, 0, 60),
             };
@@ -443,6 +445,7 @@ namespace FluentMonitor
 
                 TargetFps = TargetFps == 60 ? (int?)null : TargetFps,
                 PauseOnFullscreen = PauseOnFullscreen ? (bool?)null : false,
+                PauseWhenOccluded = PauseWhenOccluded ? (bool?)null : false,
                 SilentBehavior = SilentBehavior == AudioVizSilentBehavior.FadeOut ? (AudioVizSilentBehavior?)null : SilentBehavior,
                 PauseWhenSilentSeconds = PauseWhenSilentSeconds == 5 ? (int?)null : PauseWhenSilentSeconds,
             };

@@ -86,6 +86,7 @@ namespace FluentMonitor
         private readonly AutoResetEvent _pollWake = new AutoResetEvent(false);
         private readonly Thread _pollThread;
         private volatile bool _stopping;
+        private volatile bool _active;
         // The latest published per-path rates (never null). One volatile read per
         // SystemSampler tick.
         private volatile IReadOnlyList<ClashProcessTraffic> _latest = Empty;
@@ -127,6 +128,19 @@ namespace FluentMonitor
             }
         }
 
+        /// <summary>Enable or pause background Clash/Mihomo HTTP polling. Only active while
+        /// the Network detail popup is open so idle taskbar operation makes zero HTTP requests.</summary>
+        public void SetActive(bool active)
+        {
+            if (_active == active) return;
+            _active = active;
+            if (active)
+            {
+                _pollDelayMs = ActivePollIntervalMs;
+                _pollWake.Set();
+            }
+        }
+
         /// <summary>The latest published per-process proxy rates (never null). One
         /// volatile read — cheap enough for the per-second SystemSampler tick.</summary>
         public IReadOnlyList<ClashProcessTraffic> Latest => _latest;
@@ -143,10 +157,22 @@ namespace FluentMonitor
 
         private void PollLoop()
         {
+            PowerInterop.SetCurrentThreadEcoQoS(true);
             try
             {
                 while (!_stopping)
                 {
+                    if (!_active)
+                    {
+                        if (_latest.Count != 0) _latest = Empty;
+                        _prevConn.Clear();
+                        _paths.Clear();
+                        _lastOkTicks = 0;
+                        _failCount = 0;
+                        _pollWake.WaitOne(Timeout.Infinite);
+                        continue;
+                    }
+
                     long started = Stopwatch.GetTimestamp();
                     try { PollOnce(); }
                     catch { /* never die — a bad cycle keeps the previous publication */ }

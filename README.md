@@ -6,16 +6,16 @@
 顯示裝置與各行程的即時資料。
 
 <p align="center">
-  <img src="assets/header.png" alt="FluentMonitor 26.12.25">
+  <img src="assets/header.png" alt="FluentMonitor 26.12.26">
 </p>
 
-- **版本**：26.12.25
+- **版本**：26.12.26
 - **平台**：Windows 10 1809 以上 / Windows 11（x64）
 - **介面語言**：繁體中文、简体中文、English
 
 ## 下載
 
-免安裝版：下載 `FluentMonitor-26.12.25-x64.zip`，解壓到任意資料夾（例如 `D:\Apps\FluentMonitor`），
+免安裝版：下載 `FluentMonitor-26.12.26-x64.zip`，解壓到任意資料夾（例如 `D:\Apps\FluentMonitor`），
 執行 `FluentMonitor.exe`。
 
 - 壓縮檔約 21 MiB，解壓後約 22 MiB。
@@ -165,8 +165,8 @@ pwsh -File tools\pack.ps1
 
 ## 發版流程
 
-1. 改 `FluentMonitor.csproj` 的 `<Version>`（四段，例如 `26.12.25.0`）與
-   `<InformationalVersion>`（例如 `26.12.25`）。
+1. 改 `FluentMonitor.csproj` 的 `<Version>`（四段，例如 `26.12.26.0`）與
+   `<InformationalVersion>`（例如 `26.12.26`）。
 2. 在 `CHANGELOG.md` 最上方寫 `## v<InformationalVersion>` 段落。
 3. 推送 `v<InformationalVersion>` tag，由 GitHub Actions 自動打包並建立 Release。
 

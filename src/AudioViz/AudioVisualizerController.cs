@@ -41,6 +41,8 @@ namespace FluentMonitor
             _media = media;
             _capture = new AudioCaptureEngine(_analyzer);
             _window = new DesktopAudioVisualizerWindow(_analyzer, _albumColors, OnFullscreenPauseChanged);
+            _analyzer.AudioActivity += _window.NotifyAudioActivity;
+            _capture.ExternalMusicBeeStreamRequested += OnExternalMusicBeeStreamRequested;
 
             if (_media != null)
             {
@@ -86,7 +88,6 @@ namespace FluentMonitor
             if (!wasActive)
             {
                 Logger.Info($"啟動桌面音樂條（風格={config.Shape}，色彩={config.ColorMode}，過濾={config.FilterMode}，AGC={config.AgcMode}）");
-                _media?.SetMusicBeeSpectrumStreaming(true);
                 _capture.Start();
                 _window.Start(config);
             }
@@ -95,7 +96,6 @@ namespace FluentMonitor
                 _window.UpdateConfig(config);
                 if (!_fullscreenPaused)
                 {
-                    _media?.SetMusicBeeSpectrumStreaming(true);
                     _capture.Start();
                 }
             }
@@ -127,6 +127,8 @@ namespace FluentMonitor
                 _disposed = true;
                 _active = false;
             }
+            _analyzer.AudioActivity -= _window.NotifyAudioActivity;
+            _capture.ExternalMusicBeeStreamRequested -= OnExternalMusicBeeStreamRequested;
             if (_media != null)
             {
                 try { _media.SetMusicBeeSpectrumStreaming(false); } catch { }
@@ -146,9 +148,16 @@ namespace FluentMonitor
                 _fullscreenPaused = paused;
                 shouldCapture = _active && !paused && !_disposed;
             }
-            _media?.SetMusicBeeSpectrumStreaming(shouldCapture);
+            if (!shouldCapture) _media?.SetMusicBeeSpectrumStreaming(false);
             if (shouldCapture) _capture.Start();
             else _capture.Stop();
+        }
+
+        private void OnExternalMusicBeeStreamRequested(bool need)
+        {
+            bool allowed;
+            lock (_lock) allowed = need && _active && !_fullscreenPaused && !_disposed;
+            _media?.SetMusicBeeSpectrumStreaming(allowed);
         }
 
         private void OnMusicBeeSpectrumReceived(float[] bins, int count, uint sampleRate)
@@ -178,7 +187,7 @@ namespace FluentMonitor
                 _albumColors.UpdateFromSnapshot(snap);
 
             string proc = ResolveMediaProcessName(snap);
-            _capture.UpdateFollowedMediaProcess(proc);
+            _capture.UpdateFollowedMediaProcess(proc, snap.HasMedia && snap.IsPlaying);
         }
 
         /// <summary>將 <see cref="MediaSnapshot"/> 的來源資訊對應至實際可執行檔名（供「跟隨目前媒體播放器」使用）。</summary>

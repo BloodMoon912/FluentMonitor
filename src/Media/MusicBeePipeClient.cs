@@ -84,8 +84,9 @@ namespace FluentMonitor
             _spectrumRequested = enabled;
             if (changed && _connected)
             {
-                SendCommand("spectrum", enabled ? 1 : 0);
-                Logger.Info($"MusicBeePipeClient 已傳送 spectrum={(enabled ? 1 : 0)}");
+                // arg=2 請求 v1.5.0 零配置二進位 PCM 訊框；舊版 v1.4.0 外掛判斷 arg!=0 仍自動回退 JSON
+                SendCommand("spectrum", enabled ? 2 : 0);
+                Logger.Info($"MusicBeePipeClient 已傳送 spectrum={(enabled ? 2 : 0)}");
             }
         }
 
@@ -130,7 +131,6 @@ namespace FluentMonitor
                     _connected = true;
                     Logger.Info("MusicBeePipeClient 已連線至 MusicBee 外掛");
 
-                    using var reader = new StreamReader(pipe, Encoding.UTF8, false, 8192, leaveOpen: true);
                     var writer = new StreamWriter(pipe, new UTF8Encoding(false), 1024, leaveOpen: true) { AutoFlush = true };
                     lock (_writeSync) _writer = writer;
                     Connected?.Invoke();
@@ -141,16 +141,37 @@ namespace FluentMonitor
                     SendCommand("sync");
                     if (_spectrumRequested)
                     {
-                        SendCommand("spectrum", 1);
-                        Logger.Info("MusicBeePipeClient 連線後自動傳送 spectrum=1");
+                        SendCommand("spectrum", 2);
+                        Logger.Info("MusicBeePipeClient 連線後自動傳送 spectrum=2");
                     }
 
+                    // 統一位元組緩衝讀取器：首字節 0x01 = v1.5.0 零配置二進位 PCM 訊框，
+                    // 首字節 '{'（文字行）= JSON 控制／狀態包（完全向下相容 v1.4.0 外掛）。
+                    byte[] rxBuf = new byte[65536];
+                    int rxLen = 0;
                     while (!ct.IsCancellationRequested && pipe.IsConnected)
                     {
-                        string line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
-                        if (line == null) break;
-                        if (line.Length == 0) continue;
-                        HandleMessage(line);
+                        if (rxLen == rxBuf.Length)
+                        {
+                            if (rxBuf.Length >= 4 * 1024 * 1024)
+                            {
+                                rxLen = 0;
+                                break;
+                            }
+                            Array.Resize(ref rxBuf, rxBuf.Length * 2);
+                        }
+
+                        int n = await pipe.ReadAsync(rxBuf, rxLen, rxBuf.Length - rxLen, ct).ConfigureAwait(false);
+                        if (n <= 0) break;
+                        rxLen += n;
+
+                        int consumed = ProcessPipeBuffer(rxBuf, rxLen);
+                        if (consumed > 0)
+                        {
+                            int remain = rxLen - consumed;
+                            if (remain > 0) Buffer.BlockCopy(rxBuf, consumed, rxBuf, 0, remain);
+                            rxLen = remain;
+                        }
                     }
                 }
                 catch (OperationCanceledException)
@@ -182,6 +203,66 @@ namespace FluentMonitor
                 catch (OperationCanceledException) { break; }
                 backoffMs = Math.Min(backoffMs + 500, 4000);
             }
+        }
+
+        private const byte BinaryPcmMagic = 0x01;
+        private const int BinaryPcmHeaderBytes = 8;
+
+        private int ProcessPipeBuffer(byte[] buf, int len)
+        {
+            int pos = 0;
+            while (pos < len)
+            {
+                byte first = buf[pos];
+                if (first == BinaryPcmMagic)
+                {
+                    if (len - pos < BinaryPcmHeaderBytes) break;
+                    byte ver = buf[pos + 1];
+                    int count = buf[pos + 2] | (buf[pos + 3] << 8);
+                    uint sr = (uint)(buf[pos + 4] | (buf[pos + 5] << 8) | (buf[pos + 6] << 16) | (buf[pos + 7] << 24));
+                    if (ver != 1 || count <= 0 || count > 8192)
+                    {
+                        pos++;
+                        continue;
+                    }
+                    int frameBytes = BinaryPcmHeaderBytes + count * 4;
+                    if (len - pos < frameBytes) break;
+
+                    HandleBinaryPcmFrame(buf, pos + BinaryPcmHeaderBytes, count, sr);
+                    pos += frameBytes;
+                }
+                else if (first == (byte)'\r' || first == (byte)'\n')
+                {
+                    pos++;
+                }
+                else
+                {
+                    int nl = Array.IndexOf(buf, (byte)'\n', pos, len - pos);
+                    if (nl < 0) break;
+                    int lineLen = nl - pos;
+                    if (lineLen > 0 && buf[pos + lineLen - 1] == (byte)'\r') lineLen--;
+                    if (lineLen > 0)
+                    {
+                        string line = Encoding.UTF8.GetString(buf, pos, lineLen);
+                        HandleMessage(line);
+                    }
+                    pos = nl + 1;
+                }
+            }
+            return pos;
+        }
+
+        private void HandleBinaryPcmFrame(byte[] buf, int payloadOffset, int count, uint sampleRate)
+        {
+            var handler = PcmReceived;
+            if (handler == null || count <= 0) return;
+            uint sr = Math.Clamp(sampleRate, 8000u, 384000u);
+            if (count > _spectrumFloatBuf.Length)
+                _spectrumFloatBuf = new float[Math.Max(count, _spectrumFloatBuf.Length * 2)];
+            Buffer.BlockCopy(buf, payloadOffset, _spectrumFloatBuf, 0, count * 4);
+            if (Interlocked.Exchange(ref _pcmRxLogged, 1) == 0)
+                Logger.Info($"MusicBeePipeClient 收到首幀二進位 BASS PCM：samples={count} sr={sr}");
+            handler(_spectrumFloatBuf, count, sr);
         }
 
         private void HandleMessage(string json)

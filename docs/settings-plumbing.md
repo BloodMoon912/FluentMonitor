@@ -428,7 +428,7 @@ count); 24 h stay in memory, older days are read back from `history\yyyy-MM-dd.c
 | 入口 | 右鍵選單群組 1 快捷開關（`menu.audioviz.show`）與 WinUI 3 設定頁獨立分頁「桌面音樂條」（`SettingsUi.AudioViz.cs`） |
 | 媒體連動 | `MediaBarEnabled=false` 但桌面音樂條開啟且使用 `AlbumArt`/`DynamicAlbum`/`FollowMediaPlayer` 時，`App.PushMediaBarSettings` 按需維持 `MediaController` 執行 |
 | 軟體篩選 | `filterMode`（`All`/`Whitelist`/`Blacklist`/`FollowMediaPlayer`）＋ `filterApps`（`.exe` 名稱清單）；Win11 優先透過 `ActivateAudioInterfaceAsync` + `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` 真・行程樹隔離擷取，不支援時自動降級為 `IAudioSessionManager2` 峰值門控 |
-| AGC 與風格 | `agcMode`（`Off`/`Gentle`/`Dynamic`/`Punchy`）＋ `agcTargetLevel`（50–95%）＋ `sensitivity` ＋ `eqPreset`；`shape`（13 種風格）、`colorMode`（9 種色彩）、`glowEnabled`/`glowIntensity`、`monitorId`（`TaskbarDisplayCatalog` 穩定 ID）、`background*`、`targetFps`、`pauseOnFullscreen`、`silentBehavior`（`FadeOut`/`IdleBars`） |
+| AGC 與風格 | `agcMode`（`Off`/`Gentle`/`Dynamic`/`Punchy`）＋ `agcTargetLevel`（50–95%）＋ `sensitivity` ＋ `eqPreset`；`shape`（13 種風格）、`colorMode`（9 種色彩）、`glowEnabled`/`glowIntensity`（1/2 解析度 `SPEED`/`HARD` 光暈）、`monitorId`（`TaskbarDisplayCatalog` 穩定 ID）、`background*`、`targetFps`、`pauseOnFullscreen`、`pauseWhenOccluded`（預設 `true`，精準矩形遮蔽暫停）、`silentBehavior`（`FadeOut`/`IdleBars`） |
 
 ## 23. 工作列時鐘自訂 — `TaskbarClock`（`taskbarClock` 巢狀區塊，預設關閉）
 

@@ -204,13 +204,14 @@ src/
                    LocalLyricsReader (.lrc / FLAC / MP3) · LyricsEngine (bilingual + disk cache + LRCLIB) ·
                    MusicBeePluginInstaller (one-click Plugins\ copy)
   AudioViz/        AudioVisualizerController (zero-resident coordinator, off by default) · AudioVizModels ·
-                   AudioCaptureEngine (MTA WASAPI device loopback + Win11 Process Loopback multi-app tree
-                   isolation + Win10 Audio Session gate fallback) · AudioSpectrumAnalyzer (2048-pt FFT,
-                   32 log bands, dual-layer AGC + Soft-Knee headroom + Spectral Flux + waveform) ·
+                   AudioCaptureEngine (MTA event-driven WASAPI device/Win11 Process Loopback +
+                   exclusive-mode on-demand MusicBee fallback + Win10 Session gate fallback) ·
+                   AudioSpectrumAnalyzer (2048-pt frame-aligned SIMD FFT, 32 log bands, dual-layer AGC +
+                   Soft-Knee headroom + Spectral Flux + waveform) ·
                    AlbumColorExtractor (MusicBee/SMTC dominant+secondary palette) ·
-                   DesktopAudioVisualizerWindow (STA WorkerW desktop background overlay, D3D11/D2D1/DComp
-                   Present(0,0), Wallpaper Engine compatible) · AudioVizRenderer (13 styles, 9 color modes,
-                   optional D2D Gaussian neon glow)
+                   DesktopAudioVisualizerWindow (STA WorkerW desktop overlay, Hardware D3D11/D2D1/DComp
+                   Present(0,0), Lively-style rect occlusion pause + lock-screen pause + zero-wake silence) ·
+                   AudioVizRenderer (13 styles, 9 color modes, 1/2-res SPEED/HARD D2D neon glow)
   TaskbarTweaks/   TaskbarClockModels · TaskbarClockFormatter (pure-local Win32 GetTimeFormatEx/GetDateFormatEx +
                    multi-timezone tokens) · TaskbarClockController (zero-resident when off; aligned 1s/1min timer) ·
                    TaskbarSeparatorModels · TaskbarSeparatorIconBuilder (4-frame DIB .ico + custom .ico + rotation/brightness/alpha) ·

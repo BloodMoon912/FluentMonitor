@@ -95,6 +95,7 @@ namespace FluentMonitor
         private readonly AutoResetEvent _pollWake = new AutoResetEvent(false);
         private readonly Thread _pollThread;
         private volatile bool _stopping;
+        private volatile bool _active;
         // 设置 → 采样项目 → 网络 → 公网 IP switch (default on) — written by SystemSampler's
         // per-tick hand-off, read by the poll thread. Off = NOTHING goes to the public
         // internet: neither the what-is-my-ip HTTP lookups nor the 公网延迟 ICMP probe
@@ -151,6 +152,15 @@ namespace FluentMonitor
             set => _publicIpLookupEnabled = value;
         }
 
+        /// <summary>Enable or pause background ICMP/HTTP polling. Only active while the
+        /// Network detail popup is open so idle taskbar operation sends zero pings/requests.</summary>
+        public void SetActive(bool active)
+        {
+            if (_active == active) return;
+            _active = active;
+            if (active) _pollWake.Set();
+        }
+
         /// <summary>The latest published set (never null). One volatile read — cheap enough
         /// for the per-second SystemSampler tick.</summary>
         public NetInfo Sample() => _latest;
@@ -173,10 +183,17 @@ namespace FluentMonitor
 
         private void PollLoop()
         {
+            PowerInterop.SetCurrentThreadEcoQoS(true);
             try
             {
                 while (!_stopping)
                 {
+                    if (!_active)
+                    {
+                        _pollWake.WaitOne(Timeout.Infinite);
+                        continue;
+                    }
+
                     long started = Stopwatch.GetTimestamp();
                     try { PollOnce(); }
                     catch { /* never die — stale values for one cycle beat an empty band */ }

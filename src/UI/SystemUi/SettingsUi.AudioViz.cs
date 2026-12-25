@@ -676,6 +676,8 @@ namespace FluentMonitor.UI.SystemUi
                     })),
                 Row("settings.audioviz.pause-fs.title", "settings.audioviz.pause-fs.desc",
                     Switch(cfg.PauseOnFullscreen, on => commit(s => s.PauseOnFullscreen = on ? (bool?)null : false, false))),
+                Row("settings.audioviz.pause-occluded.title", "settings.audioviz.pause-occluded.desc",
+                    Switch(cfg.PauseWhenOccluded, on => commit(s => s.PauseWhenOccluded = on ? (bool?)null : false, false))),
                 Row("settings.audioviz.silent-mode.title", "settings.audioviz.silent-mode.desc",
                     Combo(
                         new[] { "settings.audioviz.silent-mode.fade-out", "settings.audioviz.silent-mode.idle-bars" },

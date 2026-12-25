@@ -110,6 +110,9 @@ namespace FluentMonitor
         private bool _isLightTheme;
         private bool _animationsEnabled = true;
         private bool _animTimerRunning;
+        private uint _animTimerIntervalMs;
+        private bool _mediaNeedsAnim;
+        private bool _lyricsNeedsAnim;
         private bool _taskbarHiddenOrFs;
         private bool _needReconnect;
 
@@ -384,6 +387,22 @@ namespace FluentMonitor
             public bool DeviceLost;
         }
 
+        private sealed class CachedTextStrip : IDisposable
+        {
+            public string Key = "";
+            public IComObject<ID2D1Bitmap1> Bitmap;
+            public float LogicalWidth;
+            public float LogicalHeight;
+
+            public void Dispose()
+            {
+                ReleaseCom(ref Bitmap);
+                Key = "";
+                LogicalWidth = 0f;
+                LogicalHeight = 0f;
+            }
+        }
+
         private sealed class SurfaceSlot
         {
             public MediaBarSurfaceRole Role;
@@ -414,6 +433,10 @@ namespace FluentMonitor
             public IComObject<ID2D1Brush> BackdropBrush;
 
             public IComObject<ID2D1Bitmap1> CoverD2dBitmap;
+            public CachedTextStrip MediaTitleStrip;
+            public CachedTextStrip MediaArtistStrip;
+            public CachedTextStrip LyricMainStrip;
+            public CachedTextStrip LyricTransStrip;
             public IComObject<ID2D1LinearGradientBrush> EdgeFadeMask;
             public float EdgeFadeMaskLeftDip;
             public float EdgeFadeMaskWidthDip;
@@ -612,7 +635,7 @@ namespace FluentMonitor
                             continue;
                         }
 
-                        SetTimer(_watcherHwnd, (IntPtr)TimerIdLayout, 450, IntPtr.Zero);
+                        PowerInterop.SetCoalescableTimerOrFallback(_watcherHwnd, (IntPtr)TimerIdLayout, 1000, 150);
                         Logger.Info($"MediaTaskbarWindow 共用裝置就緒（單 STA 雙 HWND，{_mediaSlot.Dpi}dpi）");
 
                         while (GetMessage(out MSG msg, IntPtr.Zero, 0, 0) > 0)
@@ -861,7 +884,7 @@ namespace FluentMonitor
                             int id = wParam.ToInt32();
                             if (id == TimerIdAnim)
                             {
-                                self.RenderBothAndSyncTimer(force: false);
+                                self.RenderAnimatedSlotsAndSyncTimer();
                             }
                             else if (id == TimerIdLyricWake)
                             {
@@ -1333,6 +1356,19 @@ namespace FluentMonitor
             SyncAnimationTimer();
         }
 
+        private void RenderAnimatedSlotsAndSyncTimer()
+        {
+            if (_taskbarHiddenOrFs || _dev == null || _dev.DeviceLost)
+            {
+                StopAnimTimer();
+                return;
+            }
+            long now = Stopwatch.GetTimestamp();
+            if (_mediaNeedsAnim) RenderSlot(_mediaSlot, force: false, now);
+            if (_lyricsNeedsAnim) RenderSlot(_lyricsSlot, force: false, now);
+            SyncAnimationTimer();
+        }
+
         private void RenderSlot(SurfaceSlot slot, bool force, long now)
         {
             if (slot == null || !slot.WindowShown || _dev == null || _dev.DeviceLost || slot.D2dContext == null)
@@ -1348,28 +1384,32 @@ namespace FluentMonitor
             if (_watcherHwnd == IntPtr.Zero) return;
             if (_taskbarHiddenOrFs || _dev == null || _dev.DeviceLost)
             {
+                _mediaNeedsAnim = false;
+                _lyricsNeedsAnim = false;
                 StopAnimTimer();
                 KillTimer(_watcherHwnd, (IntPtr)TimerIdLyricWake);
                 return;
             }
 
             long now = Stopwatch.GetTimestamp();
-            bool needAnim = false;
+            bool mediaShortAnim = false;
+            bool mediaMarquee = false;
+            bool lyricsShortAnim = false;
+            bool lyricsMoving = false;
 
             if (_mediaSlot?.WindowShown == true)
             {
-                if (IsTransitionActive(_mediaHoverAlpha, _mediaHoverTarget)) needAnim = true;
-                if (IsTransitionActive(_controlsReveal, _controlsTarget)) needAnim = true;
-                if (_controlsHidePending) needAnim = true;
-                if (_mediaMarqueeMoving) needAnim = true; // 曲名／歌手跑馬燈捲動中
+                if (IsTransitionActive(_mediaHoverAlpha, _mediaHoverTarget)) mediaShortAnim = true;
+                if (IsTransitionActive(_controlsReveal, _controlsTarget)) mediaShortAnim = true;
+                if (_controlsHidePending) mediaShortAnim = true;
+                if (_mediaMarqueeMoving) mediaMarquee = true; // 曲名／歌手跑馬燈捲動中
             }
 
-            bool lyricsMoving = false;
             int nextLineWakeMs = 0;
             if (_lyricsSlot?.WindowShown == true)
             {
-                if (IsTransitionActive(_lyricSlotAlpha, _lyricSlotTarget)) needAnim = true;
-                if (_lineSwitching) needAnim = true;
+                if (IsTransitionActive(_lyricSlotAlpha, _lyricSlotTarget)) lyricsShortAnim = true;
+                if (_lineSwitching) lyricsShortAnim = true;
 
                 var snap = _media.LatestSnapshot ?? MediaSnapshot.Empty;
                 if (snap.HasMedia && snap.IsPlaying)
@@ -1382,7 +1422,6 @@ namespace FluentMonitor
                         if (_lyricSlotAlpha > 0.01f && (_measuredMainWidth > slotW + 1f || (hasBi && _measuredTransWidth > slotW + 1f)))
                         {
                             lyricsMoving = true;
-                            needAnim = true;
                         }
                         else if (lyric.RemainingMs > 0)
                         {
@@ -1410,7 +1449,7 @@ namespace FluentMonitor
                     }
                 }
 
-                // 空歌詞待機顏文字動畫：低頻喚醒（播放中 ~550ms、待機 ~850ms），不啟用 60fps 計時器
+                // 空歌詞待機顏文字動畫：低頻喚醒（播放中 ~550ms、待機 ~850ms），不啟用高頻計時器
                 if (_animationsEnabled && !_lyricsFadedByCollision && _lyricSlotAlpha < 0.995f)
                 {
                     int kaomojiWakeMs = (snap.HasMedia && snap.IsPlaying) ? KaomojiPlayingFrameMs : KaomojiIdleFrameMs;
@@ -1418,14 +1457,25 @@ namespace FluentMonitor
                 }
             }
 
-            if (needAnim)
+            _mediaNeedsAnim = mediaShortAnim || mediaMarquee;
+            _lyricsNeedsAnim = lyricsShortAnim || lyricsMoving;
+
+            // 短過渡（懸停／控制鈕／換句 83–167ms）維持 60 FPS (16ms)；常態長距離跑馬燈降為 30 FPS (33ms) 砍半喚醒
+            uint desiredInterval = (mediaShortAnim || lyricsShortAnim) ? 16u
+                                 : (mediaMarquee || lyricsMoving) ? 33u : 0u;
+
+            if (desiredInterval > 0u)
             {
-                if (!_animTimerRunning)
+                if (!_animTimerRunning || _animTimerIntervalMs != desiredInterval)
                 {
-                    SetTimer(_watcherHwnd, (IntPtr)TimerIdAnim, 16, IntPtr.Zero); // ≤60fps
+                    SetTimer(_watcherHwnd, (IntPtr)TimerIdAnim, desiredInterval, IntPtr.Zero);
                     _animTimerRunning = true;
+                    _animTimerIntervalMs = desiredInterval;
                 }
-                KillTimer(_watcherHwnd, (IntPtr)TimerIdLyricWake);
+                if (_lyricsNeedsAnim)
+                    KillTimer(_watcherHwnd, (IntPtr)TimerIdLyricWake);
+                else if (nextLineWakeMs > 0)
+                    SetTimer(_watcherHwnd, (IntPtr)TimerIdLyricWake, (uint)nextLineWakeMs, IntPtr.Zero);
             }
             else
             {
@@ -1443,6 +1493,7 @@ namespace FluentMonitor
             {
                 KillTimer(_watcherHwnd, (IntPtr)TimerIdAnim);
                 _animTimerRunning = false;
+                _animTimerIntervalMs = 0u;
             }
         }
 
@@ -1534,6 +1585,20 @@ namespace FluentMonitor
             if (!force && !_mediaMarqueeMoving && stateHash == s.LastRenderHash) return;
             s.LastRenderHash = stateHash;
 
+            // 預烘焙超寬跑馬燈文字條（切歌／主題／DPI 變動時光柵化一次，捲動每幀僅 DrawBitmap）
+            if (snap.HasMedia && tier != HeightTier.Mini)
+            {
+                float preLh = tier == HeightTier.Standard ? 16f : 14f;
+                string tText = snap.Title ?? "";
+                string aText = string.IsNullOrEmpty(snap.Artist) ? (snap.SourceDisplayName ?? "") : snap.Artist;
+                if (_mediaTitleOverflow && !string.IsNullOrEmpty(tText))
+                    EnsureTextStrip(s, ref s.MediaTitleStrip, $"mt|{tText}|{(int)tier}|{_isLightTheme}|{s.Dpi}",
+                        _dev.TitleScrollFormat, tText, _measuredMediaTitleWidth, preLh, s.PrimaryBrush, enableColorFont: false);
+                if (_mediaArtistOverflow && !string.IsNullOrEmpty(aText))
+                    EnsureTextStrip(s, ref s.MediaArtistStrip, $"ma|{aText}|{(int)tier}|{_isLightTheme}|{s.Dpi}",
+                        _dev.ArtistScrollFormat, aText, _measuredMediaArtistWidth, preLh, s.SecondaryBrush, enableColorFont: false);
+            }
+
             var ctx = s.D2dContext;
             float w = s.LogicalWidth;
             float h = s.LogicalHeight;
@@ -1597,28 +1662,8 @@ namespace FluentMonitor
 
             if (snap.HasMedia && s.CoverD2dBitmap != null)
             {
-                using var geom = _dev.D2dFactory.CreateRoundedRectangleGeometry(artRound);
-                IntPtr geomPtr = Marshal.GetComInterfaceForObject<ID2D1RoundedRectangleGeometry, ID2D1Geometry>(geom.Object);
-                try
-                {
-                    var layerParams = new D2D1_LAYER_PARAMETERS1
-                    {
-                        contentBounds = artRc,
-                        geometricMask = geomPtr,
-                        maskAntialiasMode = D2D1_ANTIALIAS_MODE.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                        maskTransform = D2D_MATRIX_3X2_F.Identity(),
-                        opacity = 1f,
-                        opacityBrush = IntPtr.Zero,
-                        layerOptions = D2D1_LAYER_OPTIONS1.D2D1_LAYER_OPTIONS1_NONE,
-                    };
-                    ctx.Object.PushLayer(ref layerParams, null);
-                    ctx.DrawBitmap(s.CoverD2dBitmap, 1f, D2D1_BITMAP_INTERPOLATION_MODE.D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, artRc);
-                    ctx.Object.PopLayer();
-                }
-                finally
-                {
-                    if (geomPtr != IntPtr.Zero) Marshal.Release(geomPtr);
-                }
+                // 封面已於 UploadCoverBitmap 一次性預烘焙抗鋸齒圓角透明邊緣，免去每幀 CreateRoundedRectangleGeometry + PushLayer
+                ctx.DrawBitmap(s.CoverD2dBitmap, 1f, D2D1_BITMAP_INTERPOLATION_MODE.D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, artRc);
                 // 1 px 內描邊（Divider 色）
                 var insetRc = new D2D1_ROUNDED_RECT
                 {
@@ -1690,7 +1735,7 @@ namespace FluentMonitor
                         float singleTop = SnapDip((h - titleLh) / 2f, scale);
                         DrawMediaTextLine(ctx, s, textLeft, singleTop, textAreaW, titleLh, titleText,
                             _dev.TitleFormat, _dev.TitleScrollFormat, _measuredMediaTitleWidth,
-                            _mediaTitleOverflow, (float)_mediaTitleMarquee.LastOffsetDip, showControls, s.PrimaryBrush, scale);
+                            _mediaTitleOverflow, (float)_mediaTitleMarquee.LastOffsetDip, showControls, s.PrimaryBrush, s.MediaTitleStrip, scale);
                     }
                     else
                     {
@@ -1698,10 +1743,10 @@ namespace FluentMonitor
                         float topY = SnapDip((h - totalH) / 2f, scale);
                         DrawMediaTextLine(ctx, s, textLeft, topY, textAreaW, titleLh, titleText,
                             _dev.TitleFormat, _dev.TitleScrollFormat, _measuredMediaTitleWidth,
-                            _mediaTitleOverflow, (float)_mediaTitleMarquee.LastOffsetDip, showControls, s.PrimaryBrush, scale);
+                            _mediaTitleOverflow, (float)_mediaTitleMarquee.LastOffsetDip, showControls, s.PrimaryBrush, s.MediaTitleStrip, scale);
                         DrawMediaTextLine(ctx, s, textLeft, topY + titleLh, textAreaW, artistLh, artistText,
                             _dev.ArtistFormat, _dev.ArtistScrollFormat, _measuredMediaArtistWidth,
-                            _mediaArtistOverflow, (float)_mediaArtistMarquee.LastOffsetDip, showControls, s.SecondaryBrush, scale);
+                            _mediaArtistOverflow, (float)_mediaArtistMarquee.LastOffsetDip, showControls, s.SecondaryBrush, s.MediaArtistStrip, scale);
                     }
                 }
 
@@ -1909,6 +1954,7 @@ namespace FluentMonitor
             float offset,
             bool showControls,
             IComObject<ID2D1Brush> brush,
+            CachedTextStrip cachedStrip,
             float scale)
         {
             if (string.IsNullOrEmpty(text)) return;
@@ -1924,6 +1970,7 @@ namespace FluentMonitor
                     return;
                 }
 
+                float snappedOff = SnapDip(offset, scale);
                 ctx.Object.PushAxisAlignedClip(ref bounds, D2D1_ANTIALIAS_MODE.D2D1_ANTIALIAS_MODE_ALIASED);
                 try
                 {
@@ -1931,10 +1978,19 @@ namespace FluentMonitor
                     int copies = _mediaScrollMode == LyricsScrollMode.Loop ? 2 : 1;
                     for (int copy = 0; copy < copies; copy++)
                     {
-                        float x = left - offset + copy * cycleW;
+                        float x = left - snappedOff + copy * cycleW;
                         if (x > left + width || x + textW < left) continue;
-                        DrawSingleText(ctx, _dev.DWriteFactory, scrollFormat, text,
-                            new D2D_RECT_F { left = x, top = top, right = x + textW + 2f, bottom = top + lineH }, brush, scale);
+                        if (cachedStrip?.Bitmap != null)
+                        {
+                            var dst = new D2D_RECT_F { left = x, top = top, right = x + cachedStrip.LogicalWidth, bottom = top + cachedStrip.LogicalHeight };
+                            var src = new D2D_RECT_F { left = 0f, top = 0f, right = cachedStrip.LogicalWidth, bottom = cachedStrip.LogicalHeight };
+                            ctx.DrawBitmap(cachedStrip.Bitmap, 1f, D2D1_BITMAP_INTERPOLATION_MODE.D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, dst, src);
+                        }
+                        else
+                        {
+                            DrawSingleText(ctx, _dev.DWriteFactory, scrollFormat, text,
+                                new D2D_RECT_F { left = x, top = top, right = x + textW + 2f, bottom = top + lineH }, brush, scale);
+                        }
                     }
                 }
                 finally
@@ -2142,6 +2198,23 @@ namespace FluentMonitor
             if (!force && !anyMoving && stateHash == s.LastRenderHash) return;
             s.LastRenderHash = stateHash;
 
+            // 預烘焙超寬歌詞跑馬燈條（換句／主題／DPI 變動時光柵化一次，捲動每幀僅 DrawBitmap，並以 opacity 處理淡入淡出）
+            if (_lyricSlotAlpha > 0.005f && newAlpha > 0.005f && _activeLyricText.Length > 0)
+            {
+                if (_measuredMainWidth > slotW - 1f)
+                {
+                    float mainH = hasBilingual ? 19f : 22f;
+                    var mainFmt = hasBilingual ? _dev.LyricBiMainFormat : _dev.LyricSingleFormat;
+                    EnsureTextStrip(s, ref s.LyricMainStrip, $"lm|{_activeLyricText}|{hasBilingual}|{(int)tier}|{_isLightTheme}|{s.Dpi}",
+                        mainFmt, _activeLyricText, _measuredMainWidth, mainH, s.PrimaryBrush, enableColorFont: true);
+                }
+                if (hasBilingual && _measuredTransWidth > slotW - 1f && _activeLyricTrans.Length > 0)
+                {
+                    EnsureTextStrip(s, ref s.LyricTransStrip, $"lt|{_activeLyricTrans}|{(int)tier}|{_isLightTheme}|{s.Dpi}",
+                        _dev.LyricBiTransFormat, _activeLyricTrans, _measuredTransWidth, 16f, s.SecondaryBrush, enableColorFont: true);
+                }
+            }
+
             var ctx = s.D2dContext;
             ctx.BeginDraw();
             ctx.Clear();
@@ -2159,7 +2232,7 @@ namespace FluentMonitor
                 float a = _lyricSlotAlpha * oldAlpha;
                 SetLyricAlphaBrushes(s.LyricOldMainBrush, s.LyricOldTransBrush, _isLightTheme, a);
                 bool prevBi = allowBilingual && _prevLyricTrans.Length > 0;
-                DrawLyricBlock(ctx, s, slotLeft, slotRight, h, oldDy, _prevLyricText, _prevLyricTrans, _prevMainWidth, _prevTransWidth, 0.0, 0.0, prevBi, s.LyricOldMainBrush, s.LyricOldTransBrush, scale);
+                DrawLyricBlock(ctx, s, slotLeft, slotRight, h, oldDy, _prevLyricText, _prevLyricTrans, _prevMainWidth, _prevTransWidth, 0.0, 0.0, prevBi, s.LyricOldMainBrush, s.LyricOldTransBrush, null, null, a, scale);
             }
 
             // 新句入場／常態（167ms, opacity 0→1, translateY +4→0）
@@ -2167,7 +2240,7 @@ namespace FluentMonitor
             {
                 float a = _lyricSlotAlpha * newAlpha;
                 SetLyricAlphaBrushes(s.LyricMainBrush, s.LyricTransBrush, _isLightTheme, a);
-                DrawLyricBlock(ctx, s, slotLeft, slotRight, h, newDy, _activeLyricText, _activeLyricTrans, _measuredMainWidth, _measuredTransWidth, mainOffset, transOffset, hasBilingual, s.LyricMainBrush, s.LyricTransBrush, scale);
+                DrawLyricBlock(ctx, s, slotLeft, slotRight, h, newDy, _activeLyricText, _activeLyricTrans, _measuredMainWidth, _measuredTransWidth, mainOffset, transOffset, hasBilingual, s.LyricMainBrush, s.LyricTransBrush, s.LyricMainStrip, s.LyricTransStrip, a, scale);
             }
 
             // 空歌詞待機賣萌顏文字（與歌詞 250ms 交叉淡入淡出）
@@ -2279,6 +2352,9 @@ namespace FluentMonitor
             bool bilingual,
             IComObject<ID2D1Brush> mainBrush,
             IComObject<ID2D1Brush> transBrush,
+            CachedTextStrip mainStrip,
+            CachedTextStrip transStrip,
+            float blockOpacity,
             float scale)
         {
             if (!bilingual)
@@ -2286,7 +2362,7 @@ namespace FluentMonitor
                 // 單行 15px/600 lh22 垂直置中
                 float y = SnapDip((h - 22f) / 2f + dy, scale);
                 var rc = new D2D_RECT_F { left = slotLeft, top = y, right = slotRight, bottom = y + 22f };
-                DrawLyricLineInSlot(ctx, s, _dev.LyricSingleFormat, mainText, mainW, rc, mainOff, mainBrush, scale);
+                DrawLyricLineInSlot(ctx, s, _dev.LyricSingleFormat, mainText, mainW, rc, mainOff, mainBrush, mainStrip, blockOpacity, scale);
             }
             else
             {
@@ -2294,8 +2370,8 @@ namespace FluentMonitor
                 float y = SnapDip((h - 35f) / 2f + dy, scale);
                 var rcMain = new D2D_RECT_F { left = slotLeft, top = y, right = slotRight, bottom = y + 19f };
                 var rcTrans = new D2D_RECT_F { left = slotLeft, top = y + 19f, right = slotRight, bottom = y + 35f };
-                DrawLyricLineInSlot(ctx, s, _dev.LyricBiMainFormat, mainText, mainW, rcMain, mainOff, mainBrush, scale);
-                DrawLyricLineInSlot(ctx, s, _dev.LyricBiTransFormat, transText, transW, rcTrans, transOff, transBrush, scale);
+                DrawLyricLineInSlot(ctx, s, _dev.LyricBiMainFormat, mainText, mainW, rcMain, mainOff, mainBrush, mainStrip, blockOpacity, scale);
+                DrawLyricLineInSlot(ctx, s, _dev.LyricBiTransFormat, transText, transW, rcTrans, transOff, transBrush, transStrip, blockOpacity, scale);
             }
         }
 
@@ -2308,6 +2384,8 @@ namespace FluentMonitor
             D2D_RECT_F slotRc,
             double marqueeOffsetDip,
             IComObject<ID2D1Brush> brush,
+            CachedTextStrip cachedStrip,
+            float stripOpacity,
             float scale)
         {
             float slotW = slotRc.right - slotRc.left;
@@ -2345,12 +2423,32 @@ namespace FluentMonitor
                     layerOptions = D2D1_LAYER_OPTIONS1.D2D1_LAYER_OPTIONS1_NONE,
                 };
 
+                float drawX = slotRc.left - SnapDip((float)marqueeOffsetDip, scale);
+                float drawY = SnapDip(slotRc.top, scale);
                 ctx.Object.PushLayer(ref layerParams, null);
-                using (var layout = _dev.DWriteFactory.CreateTextLayout(format, text, text.Length, textW + 16f, slotH))
+                if (cachedStrip?.Bitmap != null)
                 {
+                    float op = Math.Clamp(stripOpacity, 0f, 1f);
+                    var src = new D2D_RECT_F { left = 0f, top = 0f, right = cachedStrip.LogicalWidth, bottom = cachedStrip.LogicalHeight };
+                    if (drawX <= slotRc.right && drawX + cachedStrip.LogicalWidth >= slotRc.left)
+                    {
+                        var dst = new D2D_RECT_F { left = drawX, top = drawY, right = drawX + cachedStrip.LogicalWidth, bottom = drawY + cachedStrip.LogicalHeight };
+                        ctx.DrawBitmap(cachedStrip.Bitmap, op, D2D1_BITMAP_INTERPOLATION_MODE.D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, dst, src);
+                    }
+                    if (_scrollMode == LyricsScrollMode.Loop)
+                    {
+                        float x2 = drawX + textW + 48f;
+                        if (x2 <= slotRc.right && x2 + cachedStrip.LogicalWidth >= slotRc.left)
+                        {
+                            var dst2 = new D2D_RECT_F { left = x2, top = drawY, right = x2 + cachedStrip.LogicalWidth, bottom = drawY + cachedStrip.LogicalHeight };
+                            ctx.DrawBitmap(cachedStrip.Bitmap, op, D2D1_BITMAP_INTERPOLATION_MODE.D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, dst2, src);
+                        }
+                    }
+                }
+                else
+                {
+                    using var layout = _dev.DWriteFactory.CreateTextLayout(format, text, text.Length, textW + 16f, slotH);
                     layout.Object.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT.DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                    float drawX = slotRc.left - (float)marqueeOffsetDip;
-                    float drawY = SnapDip(slotRc.top, scale);
                     ctx.Object.DrawTextLayout(new D2D_POINT_2F(drawX, drawY), layout.Object, brush.Object, D2D1_DRAW_TEXT_OPTIONS.D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                     if (_scrollMode == LyricsScrollMode.Loop)
                     {
@@ -2364,6 +2462,87 @@ namespace FluentMonitor
             {
                 if (maskPtr != IntPtr.Zero) Marshal.Release(maskPtr);
             }
+        }
+
+        private void EnsureTextStrip(
+            SurfaceSlot s,
+            ref CachedTextStrip strip,
+            string key,
+            IComObject<IDWriteTextFormat> fmt,
+            string text,
+            float textW,
+            float lineH,
+            IComObject<ID2D1Brush> brush,
+            bool enableColorFont)
+        {
+            if (strip != null && strip.Bitmap != null && string.Equals(strip.Key, key, StringComparison.Ordinal))
+                return;
+
+            strip?.Dispose();
+            strip = null;
+            if (s?.D2dContext == null || s.BackBufferBitmap == null || _dev?.DWriteFactory == null || fmt == null || brush == null || string.IsNullOrEmpty(text))
+                return;
+
+            float scale = s.Dpi / (float)USER_DEFAULT_SCREEN_DPI;
+            float logicalW = Math.Max(4f, textW + 4f);
+            float logicalH = Math.Max(4f, lineH);
+            int pxW = (int)Math.Ceiling(logicalW * scale);
+            int pxH = (int)Math.Ceiling(logicalH * scale);
+            if (pxW <= 0 || pxH <= 0 || pxW > 4096 || pxH > 256)
+                return;
+
+            try
+            {
+                var props = new D2D1_BITMAP_PROPERTIES1
+                {
+                    pixelFormat = new D2D1_PIXEL_FORMAT
+                    {
+                        format = DXGI_FORMAT.DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode = D2D1_ALPHA_MODE.D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX = s.Dpi,
+                    dpiY = s.Dpi,
+                    bitmapOptions = D2D1_BITMAP_OPTIONS.D2D1_BITMAP_OPTIONS_TARGET,
+                };
+                if (!s.D2dContext.Object.CreateBitmap(new D2D_SIZE_U((uint)pxW, (uint)pxH), IntPtr.Zero, 0, ref props, out ID2D1Bitmap1 rawBmp).IsSuccess || rawBmp == null)
+                    return;
+
+                var bmp = new ComObject<ID2D1Bitmap1>(rawBmp);
+                try
+                {
+                    s.D2dContext.SetTarget(bmp);
+                    s.D2dContext.BeginDraw();
+                    s.D2dContext.Clear();
+                    using (var layout = _dev.DWriteFactory.CreateTextLayout(fmt, text, text.Length, logicalW + 8f, logicalH))
+                    {
+                        layout.Object.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT.DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        var opts = enableColorFont
+                            ? D2D1_DRAW_TEXT_OPTIONS.D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+                            : D2D1_DRAW_TEXT_OPTIONS.D2D1_DRAW_TEXT_OPTIONS_NONE;
+                        s.D2dContext.Object.DrawTextLayout(new D2D_POINT_2F(0f, 0f), layout.Object, brush.Object, opts);
+                    }
+                    var endHr = s.D2dContext.Object.EndDraw(IntPtr.Zero, IntPtr.Zero);
+                    s.D2dContext.SetTarget(s.BackBufferBitmap);
+                    if (endHr.IsError)
+                    {
+                        bmp.Dispose();
+                        return;
+                    }
+                    strip = new CachedTextStrip
+                    {
+                        Key = key,
+                        Bitmap = bmp,
+                        LogicalWidth = pxW / scale,
+                        LogicalHeight = pxH / scale,
+                    };
+                }
+                catch
+                {
+                    try { s.D2dContext.SetTarget(s.BackBufferBitmap); } catch { }
+                    bmp.Dispose();
+                }
+            }
+            catch { }
         }
 
         private void DrawControlGlyph(IComObject<ID2D1DeviceContext> ctx, SurfaceSlot s, D2D_RECT_F rc, string glyph, bool hovered, bool pressed, float scale)
@@ -2455,10 +2634,13 @@ namespace FluentMonitor
             IComObject<ID3D11DeviceContext> deviceContext = null;
             try
             {
+                // 加上 PREVENT_INTERNAL_THREADING_OPTIMIZATIONS 禁止 WARP 建置 16 條背景光柵化執行緒，
+                // 搭配離屏快取文字條與預烘焙圓角封面，30 FPS 下單緒同步貼圖耗時微乎其微。
                 dev.D3dDevice = D3D11Functions.D3D11CreateDevice(
                     null,
                     D3D_DRIVER_TYPE.D3D_DRIVER_TYPE_WARP,
-                    D3D11_CREATE_DEVICE_FLAG.D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    D3D11_CREATE_DEVICE_FLAG.D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                        | D3D11_CREATE_DEVICE_FLAG.D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
                     out deviceContext);
             }
             catch
@@ -2763,6 +2945,10 @@ namespace FluentMonitor
         {
             if (s == null) return;
             ReleaseCom(ref s.CoverD2dBitmap);
+            s.MediaTitleStrip?.Dispose(); s.MediaTitleStrip = null;
+            s.MediaArtistStrip?.Dispose(); s.MediaArtistStrip = null;
+            s.LyricMainStrip?.Dispose(); s.LyricMainStrip = null;
+            s.LyricTransStrip?.Dispose(); s.LyricTransStrip = null;
             if (s.D2dContext == null || bytes == null || bytes.Length == 0) return;
 
             try
@@ -2770,16 +2956,34 @@ namespace FluentMonitor
                 using var ms = new MemoryStream(bytes);
                 using var src = Image.FromStream(ms);
                 const int sz = 96;
-                using var bmp = new Bitmap(sz, sz, PixelFormat.Format32bppPArgb);
-                using (var g = Graphics.FromImage(bmp))
+                using var scaled = new Bitmap(sz, sz, PixelFormat.Format32bppPArgb);
+                using (var gs = Graphics.FromImage(scaled))
                 {
-                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                    g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
-                    g.Clear(Color.Transparent);
+                    gs.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                    gs.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                    gs.Clear(Color.Transparent);
                     float sc = Math.Max((float)sz / src.Width, (float)sz / src.Height);
                     float dw = src.Width * sc;
                     float dh = src.Height * sc;
-                    g.DrawImage(src, (sz - dw) / 2f, (sz - dh) / 2f, dw, dh);
+                    gs.DrawImage(src, (sz - dw) / 2f, (sz - dh) / 2f, dw, dh);
+                }
+
+                // 一次性預烘焙抗鋸齒圓角（4 DIP / 32 DIP → 12px @ 96px），每幀只需單純 DrawBitmap
+                using var bmp = new Bitmap(sz, sz, PixelFormat.Format32bppPArgb);
+                using (var g = Graphics.FromImage(bmp))
+                using (var path = new System.Drawing.Drawing2D.GraphicsPath())
+                using (var brush = new TextureBrush(scaled))
+                {
+                    g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                    g.Clear(Color.Transparent);
+                    const float d = 24f; // 圓角半徑 12px × 2
+                    path.AddArc(0f, 0f, d, d, 180f, 90f);
+                    path.AddArc(sz - d, 0f, d, d, 270f, 90f);
+                    path.AddArc(sz - d, sz - d, d, d, 0f, 90f);
+                    path.AddArc(0f, sz - d, d, d, 90f, 90f);
+                    path.CloseFigure();
+                    g.FillPath(brush, path);
                 }
 
                 var rect = new Rectangle(0, 0, sz, sz);
@@ -2921,6 +3125,10 @@ namespace FluentMonitor
             ReleaseCom(ref s.HoverGradientMask);
             s.HoverGradientMaskWidthDip = 0f;
             ReleaseCom(ref s.CoverD2dBitmap);
+            s.MediaTitleStrip?.Dispose(); s.MediaTitleStrip = null;
+            s.MediaArtistStrip?.Dispose(); s.MediaArtistStrip = null;
+            s.LyricMainStrip?.Dispose(); s.LyricMainStrip = null;
+            s.LyricTransStrip?.Dispose(); s.LyricTransStrip = null;
             ReleaseCom(ref s.BackBufferBitmap);
             ReleaseCom(ref s.BackBufferSurface);
             ReleaseCom(ref s.PrimaryBrush);

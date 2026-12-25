@@ -27,6 +27,7 @@ namespace MusicBeePlugin
         private readonly object _spectrumSync = new object();
         private volatile bool _stopping;
         private volatile bool _spectrumEnabled;
+        private volatile bool _spectrumBinary;
         private Thread _serverThread;
         private Timer _posTimer;
         private Timer _spectrumTimer;
@@ -35,6 +36,7 @@ namespace MusicBeePlugin
         private readonly BassAudioTap _bassTap = new BassAudioTap();
         private readonly float[] _fftBuf = new float[2048];
         private byte[] _audioBytes = new byte[4096 * 4];
+        private byte[] _binaryFrameBuf = new byte[8 + 4096 * 4];
         private volatile int _cachedSampleRate = 44100;
         private NamedPipeServerStream _activePipe;
         private StreamWriter _activeWriter;
@@ -52,7 +54,7 @@ namespace MusicBeePlugin
             _about.TargetApplication = "";
             _about.Type = PluginType.General;
             _about.VersionMajor = 1;
-            _about.VersionMinor = 4;
+            _about.VersionMinor = 5;
             _about.Revision = 0;
             _about.MinInterfaceVersion = MinInterfaceVersion;
             _about.MinApiRevision = MinApiRevision;
@@ -260,20 +262,21 @@ namespace MusicBeePlugin
                         }
                         break;
                     case "spectrum":
-                        SetSpectrumEnabled(arg != 0);
+                        SetSpectrumEnabled(arg != 0, binary: arg >= 2);
                         break;
                 }
             }
             catch { }
         }
 
-        private void SetSpectrumEnabled(bool enabled)
+        private void SetSpectrumEnabled(bool enabled, bool binary = false)
         {
             bool sendAck = false;
             lock (_spectrumSync)
             {
                 bool want = enabled && !_stopping;
                 _spectrumEnabled = want;
+                _spectrumBinary = want && binary;
                 if (want)
                 {
                     Interlocked.Exchange(ref _spectrumDiagSent, 0);
@@ -297,7 +300,7 @@ namespace MusicBeePlugin
                     if (_mbApi.NowPlaying_GetSpectrumData != null)
                         _bassTap.Bind(_mbApi.NowPlaying_GetSpectrumData);
                     string ps = _mbApi.Player_GetPlayState != null ? _mbApi.Player_GetPlayState().ToString() : "null";
-                    SendSpectrumDiag($"ack spectrum=1 playState={ps} bassTap={_bassTap.Status} apiRev={_mbApi.ApiRevision}");
+                    SendSpectrumDiag($"ack spectrum={(binary ? 2 : 1)} playState={ps} bassTap={_bassTap.Status} apiRev={_mbApi.ApiRevision}");
                 }
                 catch (Exception ex)
                 {
@@ -308,7 +311,7 @@ namespace MusicBeePlugin
 
         private void SendSpectrumDiag(string msg)
         {
-            string line = "{\"type\":\"spectrum_diag\",\"ver\":\"1.4.0\",\"msg\":\"" + EscapeJson(msg) + "\"}";
+            string line = "{\"type\":\"spectrum_diag\",\"ver\":\"1.5.0\",\"msg\":\"" + EscapeJson(msg) + "\"}";
             lock (_clientSync)
             {
                 try { _activeWriter?.WriteLine(line); } catch { }
@@ -331,18 +334,12 @@ namespace MusicBeePlugin
                 if (!_bassTap.IsBound && _mbApi.NowPlaying_GetSpectrumData != null)
                     _bassTap.Bind(_mbApi.NowPlaying_GetSpectrumData);
 
-                // 優先路徑：直接從 MusicBee 內部 BASS 混音器讀取原始 32-bit 浮點 PCM（相容 WASAPI 獨佔／ASIO，與非獨佔模式走完全相同的 FFT／AGC／示波器管線）
+                // 優先路徑：直接從 MusicBee 內部 BASS 混音器讀取原始 32-bit 浮點 PCM（相容 WASAPI 獨佔／ASIO）
                 if (_bassTap.IsBound && _bassTap.TryReadMonoDelta(out float[] monoSamples, out int sampleCount, out int sampleRate, out int chans, out bool decoding))
                 {
                     if (sampleCount > 0)
                     {
                         int byteLen = sampleCount * 4;
-                        if (_audioBytes.Length < byteLen)
-                            _audioBytes = new byte[Math.Max(byteLen, _audioBytes.Length * 2)];
-                        Buffer.BlockCopy(monoSamples, 0, _audioBytes, 0, byteLen);
-                        string b64 = Convert.ToBase64String(_audioBytes, 0, byteLen);
-                        string line = "{\"type\":\"pcm\",\"sr\":" + sampleRate + ",\"n\":" + sampleCount + ",\"d\":\"" + b64 + "\"}";
-
                         if (Interlocked.Exchange(ref _spectrumDiagSent, 1) == 0)
                         {
                             float pk = 0f;
@@ -351,8 +348,42 @@ namespace MusicBeePlugin
                                 float a = Math.Abs(monoSamples[i]);
                                 if (a > pk) pk = a;
                             }
-                            SendSpectrumDiag($"mode=BASS_PCM sr={sampleRate} ch={chans} decoding={decoding} frames={sampleCount} peak={pk:F4}");
+                            SendSpectrumDiag($"mode={(_spectrumBinary ? "BASS_PCM_BIN" : "BASS_PCM")} sr={sampleRate} ch={chans} decoding={decoding} frames={sampleCount} peak={pk:F4}");
                         }
+
+                        if (_spectrumBinary && sampleCount <= 8192)
+                        {
+                            int totalBytes = 8 + byteLen;
+                            if (_binaryFrameBuf.Length < totalBytes)
+                                _binaryFrameBuf = new byte[Math.Max(totalBytes, _binaryFrameBuf.Length * 2)];
+                            _binaryFrameBuf[0] = 0x01; // Binary PCM magic
+                            _binaryFrameBuf[1] = 0x01; // Version 1
+                            _binaryFrameBuf[2] = (byte)(sampleCount & 0xFF);
+                            _binaryFrameBuf[3] = (byte)((sampleCount >> 8) & 0xFF);
+                            uint srU = (uint)Math.Max(8000, sampleRate);
+                            _binaryFrameBuf[4] = (byte)(srU & 0xFF);
+                            _binaryFrameBuf[5] = (byte)((srU >> 8) & 0xFF);
+                            _binaryFrameBuf[6] = (byte)((srU >> 16) & 0xFF);
+                            _binaryFrameBuf[7] = (byte)((srU >> 24) & 0xFF);
+                            Buffer.BlockCopy(monoSamples, 0, _binaryFrameBuf, 8, byteLen);
+
+                            if (Monitor.TryEnter(_clientSync, 0))
+                            {
+                                try
+                                {
+                                    _activeWriter?.Flush();
+                                    _activePipe?.Write(_binaryFrameBuf, 0, totalBytes);
+                                }
+                                finally { Monitor.Exit(_clientSync); }
+                            }
+                            return;
+                        }
+
+                        if (_audioBytes.Length < byteLen)
+                            _audioBytes = new byte[Math.Max(byteLen, _audioBytes.Length * 2)];
+                        Buffer.BlockCopy(monoSamples, 0, _audioBytes, 0, byteLen);
+                        string b64 = Convert.ToBase64String(_audioBytes, 0, byteLen);
+                        string line = "{\"type\":\"pcm\",\"sr\":" + sampleRate + ",\"n\":" + sampleCount + ",\"d\":\"" + b64 + "\"}";
 
                         if (Monitor.TryEnter(_clientSync, 0))
                         {

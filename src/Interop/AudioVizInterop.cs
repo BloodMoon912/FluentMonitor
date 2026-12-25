@@ -593,6 +593,9 @@ namespace FluentMonitor
         [DllImport("dwmapi.dll")]
         private static extern int DwmGetWindowAttribute(IntPtr hwnd, uint dwAttribute, out WindowInterop.RECT pvAttribute, int cbAttribute);
 
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hwnd, uint dwAttribute, out int pvAttribute, int cbAttribute);
+
         [DllImport("shell32.dll")]
         private static extern int SHQueryUserNotificationState(out int pquns);
 
@@ -646,9 +649,27 @@ namespace FluentMonitor
         private const uint SMTO_NORMAL = 0x0000;
         private const uint SPI_GETDESKWALLPAPER = 0x0073;
         private const uint DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+        private const uint DWMWA_CLOAKED = 14;
+        private const uint LWA_COLORKEY = 0x00000001;
         private const uint SRCCOPY = 0x00CC0020;
         public const uint LWA_ALPHA = 0x00000002;
         public const uint WS_EX_TRANSPARENT = 0x00000020;
+
+        // 仿 Lively Wallpaper (WindowClassExclusions.cs)：不視為遮蔽桌面的 Shell／桌面殼層視窗類名
+        private static readonly HashSet<string> OcclusionExcludedClasses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Progman",
+            "WorkerW",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "NotifyIconOverflowWindow",
+            "Windows.UI.Core.CoreWindow",
+            "MultitaskingViewFrame",
+            "XamlExplorerHostIslandWindow",
+            "WindowsDashboard",
+            "RainmeterMeterWindow",
+            "_cls_desk_",
+        };
 
         /// <summary>
         /// 尋找供桌面背景層嵌入的 <c>WorkerW</c>（或 <c>Progman</c>）。
@@ -768,6 +789,120 @@ namespace FluentMonitor
                 && rc.top <= mi.rcMonitor.top
                 && rc.right >= mi.rcMonitor.right
                 && rc.bottom >= mi.rcMonitor.bottom;
+        }
+
+        /// <summary>
+        /// 精準偵測桌面音樂條的螢幕矩形是否已被同螢幕之可見不透明頂層視窗完全遮蔽
+        /// （仿 Lively Wallpaper 9 道過濾管線：含 <c>DWMWA_CLOAKED</c> 排除其他虛擬桌面、
+        /// <c>DWMWA_EXTENDED_FRAME_BOUNDS</c> 扣除隱形陰影邊框、單窗快速命中與 16×4 網格多窗並集覆蓋）。
+        /// </summary>
+        public static bool IsRectOccludedOnMonitor(IntPtr targetMonitor, WindowInterop.RECT targetRect, IntPtr ownOverlayHwnd)
+        {
+            if (targetMonitor == IntPtr.Zero) return false;
+            int rw = targetRect.right - targetRect.left;
+            int rh = targetRect.bottom - targetRect.top;
+            if (rw <= 2 || rh <= 2) return false;
+
+            const int GridX = 16;
+            const int GridY = 4;
+            ulong coveredMask = 0UL; // 64 bit 剛好對應 16×4 = 64 個取樣點，零堆積配置
+            bool fullyCovered = false;
+            uint ownPid = WindowInterop.GetCurrentProcessId();
+            var clsBuf = new StringBuilder(128);
+
+            EnumWindowsProc cb = (hwnd, lParam) =>
+            {
+                if (hwnd == IntPtr.Zero || hwnd == ownOverlayHwnd) return true;
+                if (!WindowInterop.IsWindowVisible(hwnd) || WindowInterop.IsIconic(hwnd)) return true;
+                if (WindowInterop.GetAncestor(hwnd, WindowInterop.GA_ROOT) != hwnd) return true;
+
+                // 排除自身行程的浮窗／選單
+                WindowInterop.GetWindowThreadProcessId(hwnd, out uint wPid);
+                if (wPid == ownPid) return true;
+
+                // DWMWA_CLOAKED != 0：其他虛擬桌面、背景凍結 UWP 或隱藏 Shell 視窗
+                if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+                    return true;
+
+                uint exStyle = (uint)WindowInterop.GetWindowLongPtr(hwnd, WindowInterop.GWL_EXSTYLE);
+                if ((exStyle & WindowInterop.WS_EX_TOOLWINDOW) != 0) return true;
+                if ((exStyle & WS_EX_TRANSPARENT) != 0) return true;
+                if ((exStyle & WindowInterop.WS_EX_NOACTIVATE) != 0 && (exStyle & WindowInterop.WS_EX_APPWINDOW) == 0)
+                    return true;
+
+                // 若為 Layered 視窗，僅不透明（alpha >= 250 且無 colorkey 鏤空）才視為實心遮蔽
+                if ((exStyle & WindowInterop.WS_EX_LAYERED) != 0)
+                {
+                    if (WindowInterop.GetLayeredWindowAttributes(hwnd, out uint _, out byte alpha, out uint lwaFlags))
+                    {
+                        if ((lwaFlags & LWA_COLORKEY) != 0) return true;
+                        if ((lwaFlags & LWA_ALPHA) != 0 && alpha < 250) return true;
+                    }
+                    else
+                    {
+                        // UpdateLayeredWindow 管理的每像素透明視窗（桌寵／自繪浮層）不視為實心遮蔽
+                        return true;
+                    }
+                }
+
+                if (WindowInterop.GetWindowTextLengthW(hwnd) == 0) return true;
+
+                clsBuf.Clear();
+                if (WindowInterop.GetClassNameW(hwnd, clsBuf, clsBuf.Capacity) > 0
+                    && OcclusionExcludedClasses.Contains(clsBuf.ToString()))
+                {
+                    return true;
+                }
+
+                if (WindowInterop.MonitorFromWindow(hwnd, WindowInterop.MONITOR_DEFAULTTONEAREST) != targetMonitor)
+                    return true;
+
+                if (DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out WindowInterop.RECT wrc, Marshal.SizeOf<WindowInterop.RECT>()) != 0)
+                {
+                    if (!WindowInterop.GetWindowRect(hwnd, out wrc)) return true;
+                }
+
+                // 與音樂條矩形完全無交集則跳過
+                if (wrc.right <= targetRect.left || wrc.left >= targetRect.right
+                    || wrc.bottom <= targetRect.top || wrc.top >= targetRect.bottom)
+                {
+                    return true;
+                }
+
+                // 快速路徑：單一可見實心視窗（含最大化視窗）完整覆蓋音樂條矩形
+                if (wrc.left <= targetRect.left && wrc.top <= targetRect.top
+                    && wrc.right >= targetRect.right && wrc.bottom >= targetRect.bottom)
+                {
+                    fullyCovered = true;
+                    return false;
+                }
+
+                // 多視窗並集網格覆蓋（左右分割／多視窗拼貼蓋滿音樂條）
+                for (int gy = 0; gy < GridY; gy++)
+                {
+                    int py = targetRect.top + (int)((gy + 0.5) * rh / GridY);
+                    if (py < wrc.top || py >= wrc.bottom) continue;
+                    for (int gx = 0; gx < GridX; gx++)
+                    {
+                        int bit = gy * GridX + gx;
+                        if ((coveredMask & (1UL << bit)) != 0UL) continue;
+                        int px = targetRect.left + (int)((gx + 0.5) * rw / GridX);
+                        if (px >= wrc.left && px < wrc.right)
+                            coveredMask |= (1UL << bit);
+                    }
+                }
+
+                if (coveredMask == ulong.MaxValue)
+                {
+                    fullyCovered = true;
+                    return false;
+                }
+                return true;
+            };
+
+            EnumWindows(cb, IntPtr.Zero);
+            GC.KeepAlive(cb);
+            return fullyCovered;
         }
 
         /// <summary>讀取目前 Windows 系統強調色（ARGB，Alpha=0xFF）。</summary>
